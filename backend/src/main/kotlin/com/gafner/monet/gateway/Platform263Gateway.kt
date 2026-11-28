@@ -23,6 +23,7 @@ import com.intellij.openapi.actionSystem.ex.ActionManagerEx
 import com.intellij.openapi.application.ApplicationInfo
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.EDT
+import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.application.PathManager
 import com.intellij.openapi.diagnostic.logger
 import com.intellij.openapi.extensions.ExtensionPoint
@@ -35,16 +36,24 @@ import com.intellij.openapi.wm.ToolWindowEP
 import com.intellij.openapi.wm.ToolWindowManager
 import com.intellij.platform.buildData.productInfo.ProductInfoLayoutItemKind
 import com.intellij.platform.ide.productInfo.IdeProductInfo
+import com.intellij.util.lang.ZipFilePool
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.jetbrains.annotations.TestOnly
 import java.io.IOException
+import java.lang.invoke.MethodHandle
+import java.lang.invoke.MethodHandleProxies
+import java.lang.invoke.MethodHandles
+import java.lang.invoke.MethodType
 import java.nio.file.Files
 import java.nio.file.InvalidPathException
 import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.time.Instant
+import java.util.concurrent.Callable
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.FutureTask
 import kotlin.coroutines.cancellation.CancellationException
 
 private val LOG = logger<Platform263Gateway>()
@@ -71,7 +80,9 @@ class Platform263Gateway : PlatformGateway {
   override fun inPluginSetNotLoaded(pluginId: String): Boolean {
     requireCustomization(pluginId)
     val descriptor = PluginManagerCore.getPlugin(PluginId.getId(pluginId)) as? PluginMainDescriptor ?: return false
-    return !PluginManagerCore.isLoaded(descriptor)
+    // A build for another IDE branch (left from before an IDE upgrade) is in the set too, but only as the incompatible jar the IDE
+    // refused at startup: it is not a disabled plugin, and the startup check replaces it live (findings §18.23).
+    return !PluginManagerCore.isLoaded(descriptor) && !PluginManagerCore.isIncompatible(descriptor)
   }
 
   override fun reasonCannotLoad(jar: Path): String? {
@@ -102,17 +113,27 @@ class Platform263Gateway : PlatformGateway {
     // all inside one EDT block: the id is enabled on disk only while the synchronous uninstall call runs, never while this
     // coroutine waits for the EDT.
     val id = PluginId.getId(pluginId)
-    val done = withContext(Dispatchers.EDT) {
-      val disabledWhileLoaded = PluginManagerCore.isLoaded(descriptor) && isDisabled(pluginId)
-      if (disabledWhileLoaded) PluginEnabler.HEADLESS.enableById(setOf(id))
-      try {
-        // Unload (when loaded), then delete the jar; false means the IDE scheduled the delete for the next start instead.
-        PluginInstaller.uninstallDynamicPlugin(descriptor)
-      }
-      finally {
-        if (disabledWhileLoaded) PluginEnabler.HEADLESS.disableById(setOf(id))
+    val disabledWhileLoaded = withContext(Dispatchers.EDT) { PluginManagerCore.isLoaded(descriptor) && isDisabled(pluginId) }
+    // Unload (when loaded), then delete the jar; false means the IDE scheduled the delete for the next start instead.
+    val done = if (!disabledWhileLoaded) {
+      onEdtWithoutOurFrames(UNINSTALL.bindTo(descriptor)) as Boolean
+    }
+    else {
+      // Rare (a restart is pending anyway): this path keeps the flag change and the uninstall in one EDT block, with our frame on
+      // the EDT's stack while it runs.
+      withContext(Dispatchers.EDT) {
+        val lifted = PluginManagerCore.isLoaded(descriptor) && isDisabled(pluginId)
+        if (lifted) PluginEnabler.HEADLESS.enableById(setOf(id))
+        try {
+          PluginInstaller.uninstallDynamicPlugin(descriptor)
+        }
+        finally {
+          if (lifted) PluginEnabler.HEADLESS.disableById(setOf(id))
+        }
       }
     }
+    // The deleted jar's cached copy would otherwise stay mapped for the rest of the session (findings §18.23).
+    if (done) evictFromClassLoaderPool(descriptor.pluginPath)
     return if (done) UninstallResult.UNINSTALLED else UninstallResult.NEEDS_RESTART
   }
 
@@ -138,7 +159,10 @@ class Platform263Gateway : PlatformGateway {
       Files.copy(jar, pluginsDir().resolve(jar.fileName.toString()), StandardCopyOption.REPLACE_EXISTING)
       return InstallResult.Disabled
     }
-    val ok = withContext(Dispatchers.EDT) { PluginInstaller.installAndLoadDynamicPlugin(jar, descriptor) }
+    // The installed copy keeps the file name of every earlier build of this id: the IDE's class-loader zip cache must not hand the
+    // new class loader the old build's classes (findings §18.23).
+    evictFromClassLoaderPool(pluginsDir().resolve(jar.fileName.toString()))
+    val ok = onEdtWithoutOurFrames(MethodHandles.insertArguments(INSTALL, 0, jar, descriptor)) as Boolean
     return when {
       !ok -> InstallResult.NeedsRestart("the IDE asked for a restart")
       loaded(pluginId) != null -> InstallResult.Loaded
@@ -434,6 +458,59 @@ class Platform263Gateway : PlatformGateway {
     }
   }
 
+  /**
+   * Runs [call] (a method handle of a platform method, bound to all its arguments) on the EDT so that no class of ours is on the
+   * EDT's stack while it runs, and returns its result. The platform's install and uninstall turn the file-based index off and on
+   * again, and its storages keep the stack of their `close()` (`MMappedFileStorage.closeStackTrace`, a static path from the core
+   * class loader through the VFS) for the life of the IDE: a class of ours on that stack pins Monet's class loader, so our own
+   * unload never frees it (findings §18.23). So the EDT runs a `FutureTask` of a JDK-made proxy of [call] (hidden frames, as in
+   * `PlatformUiQuiescer.initializeActualsOffStack`); only the waiting caller's stack, on another thread, has our frames. Not
+   * cancellable once it runs on the EDT, as before.
+   */
+  private suspend fun onEdtWithoutOurFrames(call: MethodHandle): Any? = withContext(Dispatchers.IO) {
+    val task = FutureTask(MethodHandleProxies.asInterfaceInstance(Callable::class.java, call.asType(MethodType.methodType(Any::class.java))))
+    ApplicationManager.getApplication().invokeAndWait(task, ModalityState.nonModal())
+    try {
+      task.get()
+    }
+    catch (e: ExecutionException) {
+      throw e.cause ?: e
+    }
+  }
+
+  /**
+   * Drops [jar] from the zip cache every plugin class loader reads its jars through (`ZipFilePool.PATH_CLASSLOADER_POOL`; in 263 a
+   * `ZipFilePoolImpl` that keeps each opened jar by its path for the whole session and has no call to forget one). A customization
+   * is always installed as the same `monet-<hash12>.jar`, so without this the class loader of a new build is handed the old build's
+   * cached jar and runs the old classes (findings §18.23, seen only in a real IDE: light tests run without that cache). The entry's
+   * old copy stays reachable from the old class loader as long as that lives, and only from it. Does nothing when the IDE has no
+   * such cache; when its shape is not the expected one it logs a warning and does nothing.
+   */
+  private fun evictFromClassLoaderPool(jar: Path) {
+    val pool = ZipFilePool.PATH_CLASSLOADER_POOL ?: return
+    val field = generateSequence<Class<*>>(pool.javaClass) { it.superclass }
+      .firstNotNullOfOrNull { c -> c.declaredFields.firstOrNull { it.name == "pool" && Map::class.java.isAssignableFrom(it.type) } }
+    if (field == null) {
+      LOG.warn("the IDE's class-loader zip cache (${pool.javaClass.name}) has no map field 'pool': a re-applied customization may run its previous classes")
+      return
+    }
+    try {
+      field.isAccessible = true
+      val map = field.get(pool) as MutableMap<*, *>
+      val target = jar.toAbsolutePath().normalize()
+      val keys = map.keys.filter { it is Path && it.toAbsolutePath().normalize() == target }
+      for (key in keys) map.remove(key)
+      if (keys.isNotEmpty()) LOG.info("dropped $target from the IDE's class-loader zip cache")
+    }
+    catch (e: ReflectiveOperationException) {
+      LOG.warn("cannot drop $jar from the IDE's class-loader zip cache: a re-applied customization may run its previous classes", e)
+    }
+    catch (e: RuntimeException) {
+      if (e is ProcessCanceledException || e is CancellationException) throw e
+      LOG.warn("cannot drop $jar from the IDE's class-loader zip cache: a re-applied customization may run its previous classes", e)
+    }
+  }
+
   private fun isLoadedAtAll(pluginId: String): Boolean =
     (PluginManagerCore.getPlugin(PluginId.getId(pluginId)) as? PluginMainDescriptor)?.let { PluginManagerCore.isLoaded(it) } ?: false
 
@@ -477,6 +554,18 @@ class Platform263Gateway : PlatformGateway {
 
     /** A made-up host nothing serves (spec §6.5, `.invalid` is reserved, RFC 2606): no update is ever found there. */
     const val UPDATE_HOST = "updates.monet.invalid"
+
+    /** `PluginInstaller.installAndLoadDynamicPlugin(Path, IdeaPluginDescriptorImpl)`, for [onEdtWithoutOurFrames]. */
+    val INSTALL: MethodHandle = MethodHandles.publicLookup().findStatic(
+      PluginInstaller::class.java, "installAndLoadDynamicPlugin",
+      MethodType.methodType(Boolean::class.javaPrimitiveType, Path::class.java, IdeaPluginDescriptorImpl::class.java),
+    )
+
+    /** `PluginInstaller.uninstallDynamicPlugin(PluginMainDescriptor)`, for [onEdtWithoutOurFrames]. */
+    val UNINSTALL: MethodHandle = MethodHandles.publicLookup().findStatic(
+      PluginInstaller::class.java, "uninstallDynamicPlugin",
+      MethodType.methodType(Boolean::class.javaPrimitiveType, PluginMainDescriptor::class.java),
+    )
 
     /**
      * The plugin ids (main plugins, content modules and their sub-descriptors) whose loaded state differs between [current] and

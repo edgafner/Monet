@@ -1,0 +1,9 @@
+<idea-plugin>
+  <name>UI test status widget</name>
+  <dependencies>
+    <plugin id="com.intellij.modules.platform"/>
+  </dependencies>
+  <extensions defaultExtensionNs="com.intellij">
+    <statusBarWidgetFactory id="monet.uitest.status" implementation="uitest.sw.Factory"/>
+  </extensions>
+</idea-plugin>

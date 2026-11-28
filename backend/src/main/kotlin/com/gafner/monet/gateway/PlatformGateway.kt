@@ -28,7 +28,8 @@ interface PlatformGateway {
    * Whether the IDE's plugin set has a descriptor for the customization [pluginId] that is not loaded: true for a customization the
    * IDE found disabled at startup (findings §18.20). That descriptor stays in the set for the whole session, so the platform's
    * install and uninstall calls would collide with it: callers never install or uninstall such an id live, they stage it for
-   * the next restart.
+   * the next restart. False for a descriptor the IDE refused at startup as incompatible (a build for another IDE branch, left from
+   * before an IDE upgrade): that one does not block a live install, and the startup check rebuilds and loads it (findings §18.23).
    */
   fun inPluginSetNotLoaded(pluginId: String): Boolean
 

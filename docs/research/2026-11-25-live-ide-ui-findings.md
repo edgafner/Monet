@@ -940,6 +940,83 @@ Task 16, kept as `EngineEndToEndTest` and `PlatformUiQuiescerTest`. Command:
   nothing in 2 runs of 6 (the record's time was 1 ms after the read). `CustomizationLogTap` therefore does its class
   lookups on that log thread, never on the caller's; the test waits for the record.
 
+### 18.23 The real IDE: IDE Starter tests (2026-11-28, IU 263.8311.100 and RustRover 263.7307.349)
+
+Task 23, kept as `src/uiTest/kotlin/com/gafner/monet/ui/*` (Starter + Driver 263.8311.100) and the test bridge
+`backend/.../testbridge/MonetTestBridge.kt` (refuses unless `-Dmonet.testBridge=true`). Each test launches its own sandboxed
+IDE with the built zip, `-Didea.is.internal=true` and a temporary `user.home`. Commands: `./gradlew uiTest --no-scan` and
+`./gradlew uiTestRustRover --no-scan`. Never put Starter's folder name (`ide-tests`) on the same command line: its
+KillOutdatedProcesses killed one of these Gradle runs (exit 143) when a cleanup command in the same shell line named it.
+
+- **The IDE's own unload check, read here.** 263.8311.100 IU uses `AwaitClassloaderUnloadAsyncPostReconfiguration` (registry
+  `dynamic.plugins.support.await.classloader.unload.strategy`, default `asyncPostReconfiguration`): 3 s after an unload whose
+  class loaders are not collected at once it tries GC for up to 15 s, then logs `WARN - #c.i.i.p.AwaitClassloaderUnloadStrategy -
+  Plugins that were expected to unload but are still referenced:` followed by one descriptor per line, and shows "Restart
+  advised" / "'<name>' plugin didn't unload fully, …" (group "Plugin Update Results", project null). So the tests wait 25 s after
+  the last unload (that, and Monet's own 20 s weak-reference check, plus margin).
+- **New: a re-applied customization ran its OLD classes (fixed in the gateway).** Plugin class loaders read their jars through
+  `ZipFilePool.PATH_CLASSLOADER_POOL` (`PathClassLoader`'s resource-file factory), which in the IDE is a `ZipFilePoolImpl` that keeps
+  every opened jar by its `Path` for the whole session and has no call to forget one. A customization is always installed as the
+  same `monet-<hash12>.jar`, so the new build's loader was handed the old build's cached (mapped) jar: the descriptor said version
+  2, the classes answered "v1" (tool window and Compose fixtures alike, with and without hide-before-unload). Light tests never
+  saw it: they run without that cache (§18.20). `Platform263Gateway` now drops the jar's entry from the pool's map (reflection on
+  its private `pool` field; a warning and no change if the shape differs) before every install and after every uninstall. With
+  it, every changed apply in these tests runs the new code (`callStatic` → "v2").
+- **(c) Visible tool window, the negative control: no leak without hide-before-unload.** Apply, show the tool window, restart
+  (it comes back visible from the saved layout, checked), apply a changed version with `setSkipHideBeforeUnload(true)`, remove:
+  no "still referenced" line, no "Restart advised", no note — for the Swing fixture and for the Compose/Jewel one. The detectors
+  do work: with the old build's `Marker` class pinned from the test bridge on purpose, all three fire (the log line naming
+  `com.gafner.monet.c.a80ea2e8e990, version=1`, the notification, and the note "old version still in memory; a restart frees it").
+  So spike finding 2 (263.8311.30) does not reproduce on 263.8311.100 with these fixtures, and `negativeControlWithoutHideFails`
+  is `@Disabled` with that reason until a ruling: the positive leak test (2 fixtures) passes, but it cannot show that hiding is
+  what frees the build.
+- **(d) Monet's own unload with the link running: leaked, fixed.** First run: port closed, run file gone, no compiler process,
+  but the IDE listed `Monet.backend`, `com.gafner.monet` and `Monet.shared` as still referenced. Its heap analysis
+  (`ide.plugins.analyze.snapshot`, `AnalyzeClassloaderReferencesGraph`): `Global JNI → PathClassLoader → FSRecordsImpl.
+  fileIdIndexedStorages → FastLongFileAttributeAccessor → MappedFileStorageHelper → MMappedFileStorage.closeStackTrace
+  (Exception) → backtrace → Class → PluginClassLoader (Monet)`. The platform's install and uninstall turn the file-based index
+  off and on; a storage closed then keeps the stack of its `close()` for the life of the IDE, and our coroutine's frame was on
+  the EDT's stack under `PluginInstaller`. The gateway now runs `installAndLoadDynamicPlugin` and `uninstallDynamicPlugin` as a
+  `FutureTask` of a JDK-made proxy of a method handle through `invokeAndWait` (no Monet frame on the EDT's stack, as the Compose
+  warm-up in §18.21); the rare "loaded but disabled on disk" uninstall keeps the old one-block path. After it: "Successfully
+  unloaded plugin com.gafner.monet (no strong references to classloader in .hprof file)", and `ownPluginUnloadsCleanlyWithLinkRunning`
+  passes (port refused, run file gone, no `K2JVMCompiler` descendant of the IDE, no line naming Monet).
+- **(b) An old-branch build after an IDE upgrade: 263 keeps the incompatible descriptor in the plugin set.** With the installed
+  jar rewritten to `since-build="253"` / `until-build="253.*"` and the record's `builtForBranch` to 253, the IDE refuses the jar
+  at startup but `PluginManagerCore.getPlugin(id)` still returns it, not loaded, so `inPluginSetNotLoaded` was true and the
+  rebuild ended "restart needed: a restart finishes switching it on" (every post-upgrade rebuild would have). `inPluginSetNotLoaded`
+  now excludes `PluginManagerCore.isIncompatible(descriptor)`. Then the rebuild installs and loads live (state "loaded",
+  `builtForBranch` 263, the installed jar's `since-build` 263, one descriptor), and the next changed apply swaps live too.
+- **(a) A customization found disabled at startup, then switched on without a restart.** As planned: state "switched off in Plugins
+  settings", `wanted=false`, not loaded, one descriptor; after `DisabledPluginsState.enable` the apply ends `RESTART_NEEDED`
+  ("a restart finishes switching it on"), no exception, still one descriptor; after the restart it is loaded. A *failed live load*
+  leaving a descriptor behind was not set up in the real IDE here (no throwing fixture); every replace and remove in these tests
+  left exactly one descriptor or none.
+- **(e) A platform-built popup from a customization's action is neither closed nor freed.** A customization action that shows
+  `JBPopupFactory.createActionGroupPopup` with its own actions: the popup stayed showing across a changed apply (2 showing
+  windows before and after), and the old build was reported still referenced (log line and note). `closeOwnedWindows` only closes
+  windows whose own class, dialog wrapper class or popup content class is the customization's; this popup's content is the
+  platform's list. Not changed here (Task 16's "close only what the customization owns" ruling): needs a ruling (for example,
+  cancel every showing `JBPopup` before a swap).
+- **Settings is non-modal by default in 263.8311.100.** `ShowSettingsUtil` opens it as `NonModalWindowWrapper$FloatDialog`
+  (MODELESS, title "Settings – <project>") through `SettingsNonModalDialogFactory` (advanced setting
+  `ide.ui.non.modal.settings.window`). Such a window on another page does not block an apply (LOADED, 3.7 s); on the Plugins page
+  it blocks at once (1.6 s; baseline apply 3.6 s). With `-Dide.ui.non.modal.settings.window=false` Settings is a modal dialog:
+  the apply ends BLOCKED "a dialog is open in the IDE (Settings)" after 12.0 s (10 s wait + the build), and on the Plugins page
+  BLOCKED "(Settings, the Plugins page)" after 2.3 s.
+- **Update source (§6.5).** `platform.enable.plugin.update.source.feature` is on. Under `idea.is.internal=true` the IDE also
+  switches the notice off (`platform.disable.plugin.update.sources.ui.and.filtering.for.internal.users`, default true), so the test
+  IDE sets that key false. Then, after an apply and the IDE's own check run again (`PluginsMissingUpdateSourceNotifier.notify`),
+  the one "Cannot update plugin" notice names only the control plugin dropped in by hand: "Unable to identify where UI-test Control
+  Plugin was installed from." Neither Monet nor the customization is named. No such notice was showing right after startup.
+- **Restarts.** Two applied customizations come back loaded with the same applied hash and `lastLoadedAt` (nothing compiled or
+  installed again), report "loaded: <name>", and no dialog is open. A source edited while the IDE is stopped: still the applied
+  build running ("v1"), `changedSinceApply` true, the startup note "Changed since the last apply".
+- **RustRover.** `uiTestRustRover` launches RustRover 2026.3.1.1 (263.7307.349), downloaded by Starter into its own folders
+  (`RustRover-2026.3.1.1-aarch64.dmg`), driven by the 263.8311.100 Starter/Driver jars: the Compose/Jewel tool-window fixture
+  compiles with the bundled compiler and loads (LOADED, the tool window shows). The RustRover installed on this machine was not
+  touched.
+
 ---
 
 ## Sources

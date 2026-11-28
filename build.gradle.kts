@@ -185,8 +185,8 @@ abstract class MonetUiTestJvmArguments : CommandLineArgumentProvider {
 // MonetStarterSupport configures (Task 23).
 // Never put the path component `ide-tests` on the command line of a `uiTest` run: Starter's KillOutdatedProcesses SIGTERMs every
 // process that has it in its arguments, the invoking shell included.
-tasks.register<Test>("uiTest") {
-    description = "Launches IntelliJ IDEA with the built Monet zip and drives it (IDE Starter). Never part of `check`."
+// Both UI-test tasks share this configuration; they differ only in the product and in which classes they run.
+fun Test.configureUiTest() {
     group = "verification"
 
     testClassesDirs = uiTestSourceSet.output.classesDirs
@@ -226,6 +226,22 @@ tasks.register<Test>("uiTest") {
         showStandardStreams = true
         exceptionFormat = TestExceptionFormat.FULL
     }
+}
+
+tasks.register<Test>("uiTest") {
+    description = "Launches IntelliJ IDEA with the built Monet zip and drives it (IDE Starter). Never part of `check`."
+    configureUiTest()
+    // RustRover has its own task: a second product download, and a build of its own.
+    filter { excludeTestsMatching("*RustRoverCompileTest*") }
+}
+
+// RustRover 2026.3.1.1 (263.7307.349), downloaded by Starter into its own folders (never the RustRover installed on this machine),
+// driven by the 263.8311.100 Starter/Driver jars of this classpath.
+tasks.register<Test>("uiTestRustRover") {
+    description = "Launches RustRover with the built Monet zip and compiles and loads a Compose customization there (IDE Starter). Never part of `check`."
+    configureUiTest()
+    systemProperty("monet.uiTest.product", "RR")
+    filter { includeTestsMatching("*RustRoverCompileTest*") }
 }
 
 // ---- Connector tooling (development only, never shipped) ---------------------------------------------------------------
