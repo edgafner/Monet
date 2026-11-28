@@ -1,0 +1,179 @@
+package com.gafner.monet.engine
+
+import com.gafner.monet.gateway.UninstallResult
+import com.gafner.monet.snapshot.SnapshotCopier
+import com.gafner.monet.store.AppliedStore
+import com.gafner.monet.store.CustomizationId
+import com.gafner.monet.store.IdeStateFile
+import com.gafner.monet.store.MonetPaths
+import com.gafner.monet.store.RecordStore
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import java.nio.file.Files
+import java.nio.file.Path
+import java.security.MessageDigest
+import java.time.Instant
+import kotlin.io.path.ExperimentalPathApi
+import kotlin.io.path.appendText
+import kotlin.io.path.createDirectories
+import kotlin.io.path.deleteRecursively
+import kotlin.io.path.exists
+import kotlin.io.path.listDirectoryEntries
+import kotlin.io.path.name
+import kotlin.io.path.writeText
+import kotlin.test.AfterTest
+import kotlin.test.BeforeTest
+import kotlin.test.Test
+import kotlin.test.assertContains
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+@OptIn(ExperimentalPathApi::class)
+class LifecycleTest {
+  private lateinit var tmp: Path
+  private lateinit var paths: MonetPaths
+  private lateinit var sourceDir: Path
+  private lateinit var gw: FakePlatformGateway
+  private lateinit var ui: FakeUiQuiescer
+  private lateinit var compiler: FakeCompiler
+  private lateinit var records: RecordStore
+  private lateinit var applied: AppliedStore
+  private lateinit var ideState: IdeStateFile
+  private lateinit var otherIde: IdeStateFile
+  private lateinit var pipeline: ApplyPipeline
+  private lateinit var lc: Lifecycle
+  private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+  private val id = CustomizationId.parse("health-panel")!!
+  private var now: Instant = Instant.parse("2026-11-28T10:15:30Z")
+
+  @BeforeTest
+  fun setUp() {
+    tmp = Files.createTempDirectory("monet-lifecycle-")
+    paths = MonetPaths(tmp.resolve("home"), tmp.resolve("private"), tmp.resolve("config"))
+    gw = FakePlatformGateway(tmp.resolve("plugins"))
+    ui = FakeUiQuiescer()
+    compiler = FakeCompiler()
+    records = RecordStore()
+    applied = AppliedStore(paths)
+    ideState = IdeStateFile(paths, OWN_IDE)
+    otherIde = IdeStateFile(paths, "RustRover2026.3")
+    pipeline = ApplyPipeline(gw, compiler, PluginPackager(gw), SnapshotCopier(), records, applied, ui, paths, ideState, scope)
+    lc = Lifecycle(gw, records, applied, ui, paths, ideState, pipeline, clock = { now })
+    create()
+  }
+
+  @AfterTest
+  fun tearDown() {
+    scope.cancel()
+    tmp.deleteRecursively()
+  }
+
+  /** Writes the source folder, as the engine's create does (through MonetPaths: ~/.monet must be 0700). */
+  private fun create() {
+    sourceDir = paths.ensureSecureDir(paths.customizations.resolve(id.value))
+    sourceDir.resolve("plugin.xml").writeText(HEALTH)
+    sourceDir.resolve("src").createDirectories().resolve("A.kt").writeText("class A\n")
+  }
+
+  private suspend fun apply(): Report = pipeline.apply(id).also { assertEquals(Outcome.LOADED, it.outcome) }
+
+  private val hash: String get() = records.get(id)!!.appliedHash!!
+
+  /** A test body; the Lifecycle calls are suspend functions. */
+  private fun t(body: suspend () -> Unit) {
+    runBlocking { body() }
+  }
+
+  private fun ownStateFileIds(): Set<String> {
+    val root = Json.parseToJsonElement(Files.readString(paths.state.resolve("$OWN_IDE.json"))) as JsonObject
+    return (root["ids"] as JsonArray).map { (it as JsonPrimitive).content }.toSet()
+  }
+
+  private fun sha(p: Path): String = MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(p)).joinToString("") { "%02x".format(it) }
+
+  @Test fun disableUninstallsAndKeepsSnapshot() = t {
+    apply()
+    val applyHash = hash
+    val r = lc.disable(id)
+    assertEquals(Outcome.DISABLED, r.outcome); assertEquals("uninstall", gw.swapCalls.last()); assertEquals("afterUninstall", ui.calls.last())
+    assertFalse(records.get(id)!!.wanted); assertNotNull(applied.snapshotDir(id, applyHash))
+    assertNull(gw.installedJar(id.pluginId)); assertTrue(applied.inFlight().isEmpty())
+  }
+
+  @Test fun disableOfNotInstalledIsStillOff() = t {
+    apply()
+    gw.uninstallResult = UninstallResult.NOT_INSTALLED
+    val r = lc.disable(id)
+    assertEquals(Outcome.DISABLED, r.outcome); assertFalse(records.get(id)!!.wanted)
+  }
+
+  @Test fun enableReinstallsAppliedBuildWithoutCompiling() = t {
+    apply(); lc.disable(id); compiler.calls = 0
+    assertEquals(Outcome.ENABLED, lc.enable(id).outcome)
+    assertEquals(0, compiler.calls); assertEquals(sha(applied.currentJar(id)!!), sha(gw.lastInstalledJar!!))
+    assertTrue(records.get(id)!!.wanted); assertTrue(applied.inFlight().isEmpty())
+  }
+
+  @Test fun enableAfterSourceChangeSaysSo() = t {
+    apply(); lc.disable(id)
+    sourceDir.resolve("src/A.kt").appendText("//x")
+    assertEquals("Changed since the last apply", lc.enable(id).note)
+  }
+
+  @Test fun removeMovesSourceToTimestampedTrash() = t {
+    apply()
+    assertEquals(Outcome.REMOVED, lc.remove(id, false).outcome)
+    assertTrue(paths.trash.listDirectoryEntries().single().name.matches(Regex("health-panel-\\d{8}T\\d{6}")))
+    assertNull(records.get(id)); assertNull(applied.currentJar(id)); assertFalse(sourceDir.exists()); assertNull(gw.installedJar(id.pluginId))
+  }
+
+  @Test fun removeKeepsSourceWhenAnotherIdeHasItOn() = t {
+    apply(); otherIde.writeOnIds(setOf("health-panel"))
+    val r = lc.remove(id, everywhere = false)
+    assertTrue(sourceDir.exists()); assertContains(r.message, "RustRover2026.3")
+    // This IDE's part is done all the same.
+    assertNull(records.get(id)); assertNull(applied.currentJar(id))
+  }
+
+  @Test fun removeEverywhereTrashesAnyway() = t {
+    apply(); otherIde.writeOnIds(setOf("health-panel"))
+    lc.remove(id, true)
+    assertFalse(sourceDir.exists()); assertEquals(1, paths.trash.listDirectoryEntries().size)
+  }
+
+  @Test fun removeTwiceDoesNotCollide() = t {
+    apply(); lc.remove(id, false)
+    create(); apply()
+    now = now.plusSeconds(1)
+    lc.remove(id, false)
+    assertEquals(2, paths.trash.listDirectoryEntries().size); assertFalse(sourceDir.exists())
+  }
+
+  @Test fun ideStateFileTracksOnIds() = t {
+    apply(); assertEquals(setOf("health-panel"), ownStateFileIds())
+    lc.disable(id); assertEquals(emptySet(), ownStateFileIds())
+  }
+
+  private companion object {
+    const val OWN_IDE = "IntelliJIdea2026.3"
+    val HEALTH =
+      """
+      <idea-plugin>
+        <name>Health Panel</name>
+        <extensions defaultExtensionNs="com.intellij">
+          <toolWindow id="Health" factoryClass="health.Factory" anchor="right"/>
+        </extensions>
+      </idea-plugin>
+      """.trimIndent()
+  }
+}
