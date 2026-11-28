@@ -15,23 +15,28 @@ import kotlin.io.path.deleteRecursively
  * ```
  * <root>/<hash12>/builds/<treeHash>/snapshot/        the copied source
  * <root>/<hash12>/builds/<treeHash>/monet-<hash12>.jar
- * <root>/<hash12>/{current,lastgood,inflight,pending}   one-line marker files
+ * <root>/<hash12>/{current,lastgood,inflight,pending}   one- or two-line marker files
  * <root>/<hash12>/staging/<uuid>/                    where a snapshot is copied before [commit]
  * ```
  *
- * Markers are small files written with `replaceSecureFile`. `current` and `lastgood` hold a tree hash; `inflight` (an
- * uninstall for a replace is under way) and `pending` (an install waits for a restart) hold the customization id on the first
- * line and the jar path on the second, since the folder name is only the hash of the id. All folders are 0700, files 0600.
+ * Markers are small files written with `replaceSecureFile` (forced to disk). `current` and `lastgood` hold a tree hash.
+ * `inflight` and `pending` hold the customization id on the first line and the tree hash of a stored build on the second
+ * (never an absolute path, so the store can move with the IDE config): `inflight` is the build that startup installs after
+ * the old plugin was uninstalled for a replace (spec 6.3 step 6), `pending` a build that waits for a restart. [prune] keeps
+ * every build a mark names. All folders are 0700 and files 0600; every folder is made through [paths].
+ *
+ * Only write calls create folders: reading, listing and clearing never do.
+ *
+ * @param root normally `paths.applied`
  */
-class AppliedStore(private val root: Path) {
-  // [root] is a managed root of this helper: every folder from it down is created 0700 and checked, links refused.
-  private val paths = MonetPaths(root, root, root)
+class AppliedStore(private val paths: MonetPaths, private val root: Path = paths.applied) {
+  private fun idDir(id: CustomizationId): Path = root.resolve(id.hash12)
 
-  private fun idDir(id: CustomizationId): Path = paths.ensureSecureDir(root.resolve(id.hash12))
+  private fun buildPath(id: CustomizationId, hash: String): Path = idDir(id).resolve(BUILDS).resolve(checkedHash(hash))
 
-  private fun buildsDir(id: CustomizationId): Path = paths.ensureSecureDir(idDir(id).resolve(BUILDS))
+  private fun secureIdDir(id: CustomizationId): Path = paths.ensureSecureDir(idDir(id))
 
-  private fun buildDir(id: CustomizationId, hash: String): Path = buildsDir(id).resolve(checkedHash(hash))
+  private fun secureBuildsDir(id: CustomizationId): Path = paths.ensureSecureDir(idDir(id).resolve(BUILDS))
 
   /** A fresh, not yet existing folder for [SnapshotCopier][com.gafner.monet.snapshot.SnapshotCopier] to copy into; [commit] takes it over. */
   fun newStagingDir(id: CustomizationId): Path = paths.ensureSecureDir(idDir(id).resolve(STAGING)).resolve(UUID.randomUUID().toString())
@@ -42,8 +47,8 @@ class AppliedStore(private val root: Path) {
    */
   fun commit(snapshot: Snapshot, jar: Path): Path {
     val id = snapshot.id
-    val build = buildDir(id, snapshot.hash)
-    val tmp = buildsDir(id).resolve("${build.fileName}.${UUID.randomUUID()}.tmp")
+    val build = buildPath(id, snapshot.hash)
+    val tmp = secureBuildsDir(id).resolve("${build.fileName}.${UUID.randomUUID()}.tmp")
     paths.ensureSecureDir(tmp)
     try {
       moveOrCopyTree(snapshot.dir, tmp.resolve(SNAPSHOT))
@@ -61,7 +66,7 @@ class AppliedStore(private val root: Path) {
 
   /** Makes [hash] the current build; the build that was current becomes the last good one. */
   fun setCurrent(id: CustomizationId, hash: String) {
-    val dir = idDir(id)
+    val dir = secureIdDir(id)
     val old = readMarker(dir.resolve(CURRENT))?.lineSequence()?.firstOrNull()
     if (old != null && old != hash) writeMarker(dir.resolve(LAST_GOOD), old)
     writeMarker(dir.resolve(CURRENT), checkedHash(hash))
@@ -75,53 +80,88 @@ class AppliedStore(private val root: Path) {
 
   /** The stored snapshot of build [hash], or null when there is none. */
   fun snapshotDir(id: CustomizationId, hash: String): Path? =
-    buildDir(id, hash).resolve(SNAPSHOT).takeIf { Files.isDirectory(it, LinkOption.NOFOLLOW_LINKS) }
+    buildPath(id, hash).resolve(SNAPSHOT).takeIf { Files.isDirectory(it, LinkOption.NOFOLLOW_LINKS) }
 
-  /** Marks that the plugin at [jar] is being uninstalled for a replace: a crash now leaves the mark, so startup can put it back. */
-  fun markInFlight(id: CustomizationId, jar: Path) = writeMarker(idDir(id).resolve(IN_FLIGHT), "$id\n$jar")
+  /**
+   * Marks that the build at [jar] is the one to install after the old plugin was uninstalled for a replace: a crash in between
+   * leaves the mark, so startup can install it. [jar] must be a jar this store returned ([commit], [currentJar], [lastGoodJar]);
+   * only its tree hash is written.
+   */
+  fun markInFlight(id: CustomizationId, jar: Path) = writeMark(id, IN_FLIGHT, jar)
 
   fun inFlight(): List<Pair<CustomizationId, Path>> = listMarks(IN_FLIGHT)
 
-  fun clearInFlight(id: CustomizationId) = Files.deleteIfExists(idDir(id).resolve(IN_FLIGHT)).let { }
+  fun clearInFlight(id: CustomizationId) {
+    Files.deleteIfExists(idDir(id).resolve(IN_FLIGHT))
+  }
 
-  /** Marks that the plugin at [jar] is waiting for a restart to take effect. */
-  fun markPending(id: CustomizationId, jar: Path) = writeMarker(idDir(id).resolve(PENDING), "$id\n$jar")
+  /** Marks that the build at [jar] (a stored jar, as for [markInFlight]) waits for a restart to take effect. */
+  fun markPending(id: CustomizationId, jar: Path) = writeMark(id, PENDING, jar)
 
   fun pending(): List<Pair<CustomizationId, Path>> = listMarks(PENDING)
 
-  fun clearPending(id: CustomizationId) = Files.deleteIfExists(idDir(id).resolve(PENDING)).let { }
+  fun clearPending(id: CustomizationId) {
+    Files.deleteIfExists(idDir(id).resolve(PENDING))
+  }
 
   /** Removes everything stored for [id]. */
   fun drop(id: CustomizationId) {
-    deleteTree(root.resolve(id.hash12))
+    deleteTree(idDir(id))
   }
 
   /**
-   * Keeps the newest [keep] builds, and always the current and the last good one (so the result can hold more than [keep]
-   * when those are old). Leftover staging folders are removed as well.
+   * Keeps the newest [keep] builds, and always the current one, the last good one and every build an in-flight or pending mark
+   * names (so the result can hold more than [keep]). Leftover staging folders and half-written `.tmp` folders under `builds` are
+   * removed. When a marker of [id] exists but cannot be read, nothing is deleted. Not to be called while a [commit] for the
+   * same id runs (its `.tmp` folder would be taken for a leftover).
    */
   fun prune(id: CustomizationId, keep: Int = 3) {
-    val dir = root.resolve(id.hash12)
+    val dir = idDir(id)
     if (!Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) return
-    val protected = setOfNotNull(currentHash(id), hashMarker(id, LAST_GOOD))
-    val builds = Files.newDirectoryStream(buildsDir(id)).use { entries ->
-      entries.filter { Files.isDirectory(it, LinkOption.NOFOLLOW_LINKS) && !it.fileName.toString().endsWith(".tmp") }
+    val protected = HashSet<String>()
+    for (name in listOf(CURRENT, LAST_GOOD, IN_FLIGHT, PENDING)) {
+      val file = dir.resolve(name)
+      if (!Files.exists(file, LinkOption.NOFOLLOW_LINKS)) continue
+      val text = try {
+        if (Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) Files.readString(file) else return
+      }
+      catch (_: IOException) {
+        return
+      }
+      val hash = text.trim().lines().last()
+      if (!HASH.matches(hash)) return
+      protected += hash
     }
-    val (kept, others) = builds.partition { it.fileName.toString() in protected }
-    val room = (keep - kept.size).coerceAtLeast(0)
-    val newestFirst = others.sortedWith(compareByDescending<Path> { Files.getLastModifiedTime(it) }.thenByDescending { it.fileName.toString() })
-    for (build in newestFirst.drop(room)) deleteTree(build)
+    val buildsDir = dir.resolve(BUILDS)
+    if (Files.isDirectory(buildsDir, LinkOption.NOFOLLOW_LINKS)) {
+      val all = Files.newDirectoryStream(buildsDir).use { it.toList() }
+      for (leftover in all.filter { it.fileName.toString().endsWith(".tmp") }) deleteTree(leftover)
+      val builds = all.filter { Files.isDirectory(it, LinkOption.NOFOLLOW_LINKS) && !it.fileName.toString().endsWith(".tmp") }
+      val (kept, others) = builds.partition { it.fileName.toString() in protected }
+      val room = (keep - kept.size).coerceAtLeast(0)
+      val newestFirst = others.sortedWith(compareByDescending<Path> { Files.getLastModifiedTime(it) }.thenByDescending { it.fileName.toString() })
+      for (build in newestFirst.drop(room)) deleteTree(build)
+    }
     deleteTree(dir.resolve(STAGING))
   }
 
   private fun hashMarker(id: CustomizationId, name: String): String? =
-    readMarker(root.resolve(id.hash12).resolve(name))?.lineSequence()?.firstOrNull()?.takeIf { HASH.matches(it) }
+    readMarker(idDir(id).resolve(name))?.lineSequence()?.firstOrNull()?.takeIf { HASH.matches(it) }
 
   private fun jarOf(id: CustomizationId, hash: String?): Path? {
     if (hash == null) return null
-    return root.resolve(id.hash12).resolve(BUILDS).resolve(hash).resolve(id.jarName).takeIf { Files.isRegularFile(it, LinkOption.NOFOLLOW_LINKS) }
+    return buildPath(id, hash).resolve(id.jarName).takeIf { Files.isRegularFile(it, LinkOption.NOFOLLOW_LINKS) }
   }
 
+  private fun writeMark(id: CustomizationId, name: String, jar: Path) {
+    val hash = jar.parent?.fileName?.toString()
+    require(hash != null && HASH.matches(hash) && jar.normalize() == buildPath(id, hash).resolve(id.jarName).normalize()) {
+      "not a jar of this store: $jar"
+    }
+    writeMarker(secureIdDir(id).resolve(name), "$id\n$hash")
+  }
+
+  /** The marks named [name], with each jar resolved against this store's root. A mark that is not ours or not readable is skipped. */
   private fun listMarks(name: String): List<Pair<CustomizationId, Path>> {
     if (!Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)) return emptyList()
     val result = ArrayList<Pair<CustomizationId, Path>>()
@@ -131,8 +171,8 @@ class AppliedStore(private val root: Path) {
         val id = lines.getOrNull(0)?.let { CustomizationId.parse(it) } ?: continue
         // The folder name must be the hash of the id inside, else the mark is not ours.
         if (id.hash12 != dir.fileName.toString()) continue
-        val jar = lines.getOrNull(1)?.takeIf { it.isNotEmpty() } ?: continue
-        result += id to Path.of(jar)
+        val hash = lines.getOrNull(1)?.takeIf { HASH.matches(it) } ?: continue
+        result += id to buildPath(id, hash).resolve(id.jarName)
       }
     }
     return result.sortedBy { it.first.value }

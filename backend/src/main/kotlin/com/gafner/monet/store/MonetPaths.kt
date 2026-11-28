@@ -12,6 +12,7 @@ import java.nio.file.attribute.PosixFileAttributes
 import java.nio.file.attribute.PosixFilePermission
 import java.nio.file.attribute.PosixFilePermissions
 import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
 import java.util.UUID
 
 /** A folder that is not what Monet requires (a link, someone else's, or not mode 0700). Monet refuses to use it. */
@@ -95,12 +96,15 @@ class MonetPaths(home: Path, privateRoot: Path, ideConfig: Path) {
     }
   }
 
-  /** Writes [bytes] to a new 0600 temp file next to [file], then moves it over [file]. No temp file is left behind. */
+  /**
+   * Writes [bytes] to a new 0600 temp file next to [file], forces it to disk, then moves it over [file] (and, best effort,
+   * forces the folder). No temp file is left behind.
+   */
   fun replaceSecureFile(file: Path, bytes: ByteArray) {
     val temp = file.resolveSibling("${file.fileName}.${UUID.randomUUID()}.tmp")
     var moved = false
     try {
-      createSecureFile(temp, bytes)
+      writeAndForce(temp, bytes)
       try {
         Files.move(temp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
       }
@@ -108,9 +112,33 @@ class MonetPaths(home: Path, privateRoot: Path, ideConfig: Path) {
         Files.move(temp, file, StandardCopyOption.REPLACE_EXISTING)
       }
       moved = true
+      forceFolder(file.parent)
     }
     finally {
       if (!moved) Files.deleteIfExists(temp)
+    }
+  }
+
+  private fun writeAndForce(file: Path, bytes: ByteArray) {
+    Files.newByteChannel(
+      file,
+      setOf(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE),
+      PosixFilePermissions.asFileAttribute(FILE_PERMISSIONS),
+    ).use { channel ->
+      val buffer = ByteBuffer.wrap(bytes)
+      while (buffer.hasRemaining()) channel.write(buffer)
+      (channel as? FileChannel)?.force(true)
+    }
+  }
+
+  /** Best effort: makes the rename durable. Some platforms cannot open a folder for reading; then the rename is still atomic. */
+  private fun forceFolder(dir: Path?) {
+    if (dir == null) return
+    try {
+      FileChannel.open(dir, StandardOpenOption.READ).use { it.force(true) }
+    }
+    catch (_: IOException) {
+      // Not supported here: nothing more to do.
     }
   }
 

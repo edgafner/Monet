@@ -38,14 +38,22 @@ data class CustomizationRecord(
 @State(name = "MonetRecords", storages = [Storage(StoragePathMacros.NON_ROAMABLE_FILE)])
 class RecordStore : SerializablePersistentStateComponent<RecordStore.State>(State()) {
   /**
+   * @property versions the last version handed out per customization id; separate from [records] so counting never creates
+   *   a record and removing a record never makes a version go backwards.
    * @property linkAllowed `null`: never asked, or "Not now" (serve `/v1/state` only); `false`: switched off (server stopped,
    *   run file removed); `true`: allowed.
    */
-  data class State(@JvmField val records: Map<String, CustomizationRecord> = emptyMap(), @JvmField @OptionTag val linkAllowed: Boolean? = null)
+  data class State(
+    @JvmField val records: Map<String, CustomizationRecord> = emptyMap(),
+    @JvmField val versions: Map<String, Int> = emptyMap(),
+    @JvmField @OptionTag val linkAllowed: Boolean? = null,
+  )
 
   fun get(id: CustomizationId): CustomizationRecord? = state.records[id.value]
 
+  /** Stores [r] under its id. Throws [IllegalArgumentException] when that id is not a valid customization id. */
   fun put(r: CustomizationRecord) {
+    require(CustomizationId.parse(r.id) != null) { "not a customization id: '${r.id}'" }
     updateState { it.copy(records = it.records + (r.id to r)) }
   }
 
@@ -55,13 +63,12 @@ class RecordStore : SerializablePersistentStateComponent<RecordStore.State>(Stat
 
   fun all(): List<CustomizationRecord> = state.records.values.toList()
 
-  /** Raises the stored version of [id] by one and returns it; a missing record starts at 1. */
+  /** Raises the version counter of [id] by one and returns it (1 for an id never counted). Never creates or changes a record. */
   fun nextVersion(id: CustomizationId): Int {
     var next = 0
     updateState {
-      val old = it.records[id.value] ?: CustomizationRecord(id = id.value)
-      next = old.version + 1
-      it.copy(records = it.records + (id.value to old.copy(version = next)))
+      next = (it.versions[id.value] ?: 0) + 1
+      it.copy(versions = it.versions + (id.value to next))
     }
     return next
   }

@@ -8,9 +8,18 @@ class RecordStoreTest : MonetLightTestCase() {
   private val id = CustomizationId.parse("my-theme")!!
   private val records: RecordStore get() = service<RecordStore>()
 
+  private val saved: RecordStore.State by lazy { records.state }
+
+  override fun setUp() {
+    super.setUp()
+    // The app service outlives the test (and the counter survives remove): start from an empty state, restore the old one after.
+    saved
+    records.loadState(RecordStore.State())
+  }
+
   override fun tearDown() {
     try {
-      records.remove(id)
+      records.loadState(saved)
     }
     finally {
       super.tearDown()
@@ -27,9 +36,12 @@ class RecordStoreTest : MonetLightTestCase() {
       val copy = RecordStore().also { it.loadState(records.state) }
       assertEquals(rec, copy.get(id))
       // And through the XML the platform writes to disk, which is what really has to survive.
-      val xml = XmlSerializer.serialize(records.state)
-      val fromXml = RecordStore().also { it.loadState(XmlSerializer.deserialize(xml, RecordStore.State::class.java)) }
+      records.nextVersion(id)
+      records.nextVersion(id)
+      val xml2 = XmlSerializer.serialize(records.state)
+      val fromXml = RecordStore().also { it.loadState(XmlSerializer.deserialize(xml2, RecordStore.State::class.java)) }
       assertEquals(rec, fromXml.get(id))
+      assertEquals(3, fromXml.nextVersion(id))
     }
   }
 
@@ -49,10 +61,15 @@ class RecordStoreTest : MonetLightTestCase() {
     }
   }
 
-  fun testVersionCounterIncreases() {
+  fun testVersionCounterIncreasesWithoutCreatingARecord() {
     run {
       assertEquals(1, records.nextVersion(id))
       assertEquals(2, records.nextVersion(id))
+      assertTrue(records.all().isEmpty())
+      records.put(CustomizationRecord(id = id.value))
+      records.remove(id)
+      assertEquals(3, records.nextVersion(id))
+      assertTrue(records.all().isEmpty())
     }
   }
 }

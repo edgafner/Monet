@@ -10,13 +10,10 @@ import java.nio.file.Files
 import java.nio.file.Path
 
 /**
- * `<state>/<ideKey>.json`: the customization ids this IDE wants, so another IDE can tell that a customization it is about
+ * `<state>/<ideKey>.json` ([stateDir] is normally `paths.state`): the customization ids this IDE wants, so another IDE can tell that a customization it is about
  * to remove is still wanted elsewhere. [ideKey] is the IDE's config folder name (for example `IntelliJIdea2026.3`).
  */
-class IdeStateFile(private val stateDir: Path, private val ideKey: String) {
-  // The state folder is a managed root of this helper: created 0700, checked, and every file in it is written 0600.
-  private val paths = MonetPaths(stateDir, stateDir, stateDir)
-
+class IdeStateFile(private val paths: MonetPaths, private val ideKey: String, private val stateDir: Path = paths.state) {
   fun writeOnIds(ids: Set<String>) {
     paths.ensureSecureDir(stateDir)
     val json = JsonObject(mapOf("ids" to JsonArray(ids.sorted().map { JsonPrimitive(it) })))
