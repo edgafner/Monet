@@ -1,0 +1,144 @@
+package com.gafner.monet.descriptor
+
+import com.gafner.monet.descriptor.DescriptorResult.Invalid
+import com.gafner.monet.descriptor.DescriptorResult.Ok
+import com.gafner.monet.store.CustomizationId
+import kotlin.test.Test
+import kotlin.test.assertContains
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertTrue
+
+class DescriptorRulesTest {
+  private val id = CustomizationId.parse("health-panel")!!
+  private val ctx = DescriptorContext(
+    id = id,
+    version = 7,
+    ideBranch = "263",
+    availablePlugins = setOf("com.intellij.modules.platform", "com.intellij.modules.lang"),
+    availableModules = COMPOSE_MODULES.toSet(),
+    composeEnabled = true,
+  )
+
+  private val base = """<idea-plugin><name>Health Panel</name><description>Shows health.</description><dependencies><plugin id="com.intellij.modules.platform"/></dependencies></idea-plugin>"""
+  private val noDeps = """<idea-plugin><name>Health Panel</name></idea-plugin>"""
+  private val composeBase = base.replace(
+    "</dependencies>",
+    COMPOSE_MODULES.joinToString("") { """<module name="$it"/>""" } + "</dependencies>",
+  )
+  private val withListenerAndPostStartup = withChild(
+    """<applicationListeners><listener class="a.L" topic="a.T"/></applicationListeners>""" +
+      """<extensions defaultExtensionNs="com.intellij"><postStartupActivity implementation="a.P"/><toolWindow id="Health" factoryClass="a.F"/></extensions>""",
+  )
+
+  private fun apply(xml: String, c: DescriptorContext = ctx) = DescriptorRules.apply(xml, c)
+  private fun withChild(child: String) = base.replace("</idea-plugin>", "$child</idea-plugin>")
+  private fun withRootAttr(attr: String) = base.replace("<idea-plugin>", "<idea-plugin $attr>")
+  private fun withExtension(ext: String) = withChild("""<extensions defaultExtensionNs="com.intellij">$ext</extensions>""")
+  private fun depOn(pluginId: String) = base.replace("</dependencies>", """<plugin id="$pluginId"/></dependencies>""")
+
+  @Test
+  fun baseIsOk() {
+    assertIs<Ok>(apply(base))
+  }
+
+  @Test
+  fun setsEngineFields() {
+    val ok = apply(base) as Ok
+    assertContains(ok.xml, "<id>com.gafner.monet.c.${id.hash12}</id>")
+    assertContains(ok.xml, "<version>7</version>")
+    assertContains(ok.xml, """since-build="263"""")
+    assertContains(ok.xml, """until-build="263.*"""")
+    assertContains(ok.xml, """strict-until-build="263.*"""")
+    assertContains(ok.xml, "<name>Customization: Health Panel</name>")
+    assertContains(ok.xml, "<vendor>Monet</vendor>")
+    assertEquals("Health Panel", ok.name)
+  }
+
+  @Test
+  fun addsPlatformDependencyWhenMissing() {
+    val ok = apply(noDeps) as Ok
+    assertContains(ok.xml, """<plugin id="com.intellij.modules.platform"/>""")
+    assertEquals(listOf("com.intellij.modules.platform"), ok.declaredPlugins)
+  }
+
+  @Test
+  fun overridesClaudesIdAndVersion() {
+    val ok = apply(base.replace("<name>", "<id>com.gafner.monet</id><version>99</version><name>")) as Ok
+    assertFalse(ok.xml.contains("com.gafner.monet<"))
+    assertFalse(ok.xml.contains("<version>99"))
+  }
+
+  @Test
+  fun refusesEachForbiddenConstruct() = mapOf(
+    withChild("""<xi:include xmlns:xi="http://www.w3.org/2001/XInclude" href="x.xml"/>""") to "xi:include",
+    withChild("""<depends optional="true" config-file="x.xml">com.intellij.modules.lang</depends>""") to "config-file",
+    withChild("""<content><module name="x"/></content>""") to "content",
+    withChild("""<module value="com.example.alias"/>""") to "module value",
+    withRootAttr("""package="a.b"""") to "package",
+    withChild("""<incompatible-with>com.example</incompatible-with>""") to "incompatible-with",
+    withChild("""<product-descriptor code="X" release-date="20260101" release-version="1"/>""") to "product-descriptor",
+    withRootAttr("""require-restart="true"""") to "require-restart",
+    withRootAttr("""implementation-detail="true"""") to "implementation-detail",
+    withRootAttr("""use-idea-classloader="true"""") to "use-idea-classloader",
+    withRootAttr("""foo="x"""") to "foo",
+    withChild("""<application-components><component><implementation-class>a.B</implementation-class></component></application-components>""") to "application-components",
+    withChild("""<project-components><component><implementation-class>a.B</implementation-class></component></project-components>""") to "project-components",
+    withChild("""<actions><group text="x"/></actions>""") to "group without id",
+    withExtension("""<applicationService serviceImplementation="a.B" overrides="true"/>""") to "overrides",
+    withExtension("""<httpRequestHandler implementation="a.B"/>""") to "httpRequestHandler",
+    withExtension("""<jbProtocolCommand implementation="a.B"/>""") to "jbProtocolCommand",
+    withExtension("""<appStarter implementation="a.B"/>""") to "appStarter",
+  ).forEach { (xml, named) ->
+    val p = (apply(xml) as Invalid).problems
+    assertTrue(p.any { it.startsWith("refused: ") && it.contains(named) }, "$named -> $p")
+  }
+
+  @Test
+  fun refusesDoctypeAndEntities() {
+    val p = (apply("""<!DOCTYPE x [<!ENTITY e SYSTEM "file:///etc/passwd">]><idea-plugin><name>&e;</name></idea-plugin>""") as Invalid).problems
+    assertTrue(p.single().startsWith("refused: DOCTYPE"), "$p")
+  }
+
+  @Test
+  fun refusesDependencyOnAnotherCustomization() {
+    val p = (apply(depOn("com.gafner.monet.c.abcdef123456")) as Invalid).problems
+    assertTrue(p.single().startsWith("refused: dependency on another customization"), "$p")
+    // our own plugin's id is not a customization
+    assertIs<Ok>(apply(depOn("com.gafner.monet"), ctx.copy(availablePlugins = ctx.availablePlugins + "com.gafner.monet")))
+  }
+
+  @Test
+  fun missingDependencyRefusedByName() {
+    val r = apply(depOn("org.jetbrains.kotlin"), ctx.copy(availablePlugins = setOf("com.intellij.modules.platform"))) as Invalid
+    assertTrue(r.problems.single().contains("org.jetbrains.kotlin"))
+  }
+
+  @Test
+  fun composeDisabledRefused() {
+    assertContains((apply(composeBase, ctx.copy(composeEnabled = false)) as Invalid).problems.single(), "Compose UI plugin is disabled")
+    assertIs<Ok>(apply(composeBase))
+  }
+
+  @Test
+  fun marksRunsOnItsOwn() {
+    val ok = apply(withListenerAndPostStartup) as Ok
+    assertEquals(listOf("a.L"), ok.listeners)
+    assertTrue(ok.extensions.single { it.qualifiedName == "com.intellij.postStartupActivity" }.runsOnItsOwn)
+    assertFalse(ok.extensions.single { it.qualifiedName == "com.intellij.toolWindow" }.runsOnItsOwn)
+    assertEquals(listOf("Health"), ok.toolWindowIds)
+  }
+
+  @Test
+  fun collectsToolWindowAndActionIds() {
+    val ok = apply(
+      withExtension("""<toolWindow id="Health" factoryClass="a.F"/>""").replace(
+        "</idea-plugin>",
+        """<actions><action id="x.say" class="a.Say" text="Say"/></actions></idea-plugin>""",
+      ),
+    ) as Ok
+    assertEquals(listOf("Health"), ok.toolWindowIds)
+    assertEquals(listOf("x.say"), ok.actionIds)
+  }
+}

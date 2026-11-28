@@ -1,0 +1,378 @@
+package com.gafner.monet.descriptor
+
+import com.gafner.monet.store.CustomizationId
+import org.w3c.dom.Document
+import org.w3c.dom.Element
+import org.w3c.dom.Node
+import org.xml.sax.InputSource
+import org.xml.sax.SAXException
+import org.xml.sax.SAXParseException
+import java.io.IOException
+import java.io.StringReader
+import java.io.StringWriter
+import javax.xml.XMLConstants
+import javax.xml.parsers.DocumentBuilderFactory
+import javax.xml.transform.OutputKeys
+import javax.xml.transform.TransformerFactory
+import javax.xml.transform.dom.DOMSource
+import javax.xml.transform.stream.StreamResult
+
+/** Extension points that open the IDE to the network or to outside commands (spec §6.1). */
+val REFUSED_EXTENSION_POINTS: Set<String> = setOf(
+  "com.intellij.httpRequestHandler",
+  "com.intellij.jbProtocolCommand",
+  "com.intellij.appStarter",
+)
+
+/** The fixed Compose/Jewel dependency block (spec §6.2). */
+val COMPOSE_MODULES: List<String> = listOf(
+  "intellij.libraries.compose.runtime.desktop",
+  "intellij.libraries.compose.foundation.desktop",
+  "intellij.libraries.skiko",
+  "intellij.platform.compose",
+  "intellij.platform.jewel.foundation",
+  "intellij.platform.jewel.ui",
+  "intellij.platform.jewel.ideLafBridge",
+)
+
+/** What the rules need to know about this customization and this IDE. */
+data class DescriptorContext(
+  val id: CustomizationId,
+  /** The apply counter written as `<version>`. */
+  val version: Int,
+  /** The running IDE's branch, e.g. `263`. */
+  val ideBranch: String,
+  val availablePlugins: Set<String>,
+  val availableModules: Set<String>,
+  val composeEnabled: Boolean,
+)
+
+/** One extension the descriptor registers. [runsOnItsOwn]: it does work without the user asking (startup activities, preloaded services). */
+data class ExtensionUse(
+  val qualifiedName: String,
+  val implementation: String?,
+  val attributes: Map<String, String>,
+  val runsOnItsOwn: Boolean,
+)
+
+sealed interface DescriptorResult {
+  /**
+   * @property xml the rewritten descriptor, engine fields set.
+   * @property name the descriptor's name as Claude wrote it, without the `Customization: ` prefix (the [xml] has the prefix).
+   */
+  data class Ok(
+    val xml: String,
+    val name: String,
+    val declaredPlugins: List<String>,
+    val declaredModules: List<String>,
+    val extensions: List<ExtensionUse>,
+    val listeners: List<String>,
+    val toolWindowIds: List<String>,
+    val actionIds: List<String>,
+  ) : DescriptorResult
+
+  /** Every problem message starts with `refused: `. */
+  data class Invalid(val problems: List<String>) : DescriptorResult
+}
+
+/**
+ * The descriptor allowlist (spec §6.1). Claude writes `plugin.xml`; this parses it without DTDs, entities or XInclude,
+ * keeps only the allowed elements, sets the engine-owned fields itself, and reports what the descriptor contributes.
+ */
+object DescriptorRules {
+  private const val PLATFORM_PLUGIN = "com.intellij.modules.platform"
+  private const val NAME_PREFIX = "Customization: "
+  private const val XINCLUDE_NS = "http://www.w3.org/2001/XInclude"
+  private const val CUSTOMIZATION_PREFIX = CustomizationId.PLUGIN_ID_PREFIX
+
+  /** Elements the engine writes itself; whatever Claude wrote for them is dropped without comment. */
+  private val ENGINE_OWNED = setOf("id", "version", "vendor", "idea-version")
+
+  private val RUNS_ON_ITS_OWN = setOf("com.intellij.postStartupActivity", "com.intellij.backgroundPostStartupActivity")
+  private val SERVICES = setOf("com.intellij.applicationService", "com.intellij.projectService")
+
+  fun apply(rawXml: String, ctx: DescriptorContext): DescriptorResult {
+    val doc = try {
+      parse(rawXml)
+    } catch (e: SAXParseException) {
+      return Invalid(listOf(parseProblem(e)))
+    } catch (e: SAXException) {
+      return Invalid(listOf(parseProblem(e)))
+    } catch (e: IOException) {
+      return Invalid(listOf("refused: not well-formed XML: ${e.message}"))
+    }
+
+    val problems = mutableListOf<String>()
+    val root = doc.documentElement
+    if (root.localName != "idea-plugin") {
+      return Invalid(listOf("refused: the root element must be <idea-plugin>, not <${root.nodeName}>"))
+    }
+
+    for (i in 0 until root.attributes.length) {
+      val n = root.attributes.item(i).nodeName
+      if (n == "xmlns" || n.startsWith("xmlns:")) continue
+      problems += "refused: attribute $n on <idea-plugin> (the engine writes those itself)"
+    }
+    checkEverywhere(root, problems)
+
+    var name: String? = null
+    val kept = mutableListOf<Element>()
+    val plugins = linkedSetOf<String>()
+    val modules = linkedSetOf<String>()
+    val extensions = mutableListOf<ExtensionUse>()
+    val listeners = mutableListOf<String>()
+    val toolWindowIds = mutableListOf<String>()
+    val actionIds = mutableListOf<String>()
+
+    for (el in root.childElements()) {
+      if (isXInclude(el)) continue // already reported by checkEverywhere
+      when (val n = el.localName) {
+        in ENGINE_OWNED -> Unit
+        "name" -> if (name == null) name = el.textContent.trim()
+        "description", "resource-bundle" -> kept += el
+        "extensions" -> { kept += el; readExtensions(el, extensions, toolWindowIds, problems) }
+        "actions" -> { kept += el; readActions(el, actionIds, problems) }
+        "applicationListeners", "projectListeners" -> { kept += el; readListeners(el, listeners, problems) }
+        "dependencies" -> readDependencies(el, plugins, modules, problems)
+        "depends" ->
+          problems += if (el.hasAttribute("config-file")) {
+            "refused: <depends config-file=\"${el.getAttribute("config-file")}\"> would load a second descriptor"
+          } else {
+            "refused: <depends> is not allowed; declare it in <dependencies> with <plugin id>"
+          }
+        "content" -> problems += "refused: <content> (content modules) is not allowed"
+        "module" ->
+          problems += if (el.hasAttribute("value")) "refused: <module value> declares an alias and is not allowed" else "refused: <module> is not allowed here; use <dependencies>"
+        else -> problems += "refused: <$n> is not allowed in a customization descriptor"
+      }
+    }
+
+    if (name.isNullOrBlank()) problems += "refused: the descriptor needs a non-empty <name>"
+
+    // dependencies: the engine adds the platform; everything else has to exist in this IDE
+    plugins.add(PLATFORM_PLUGIN)
+    val composeUsed = modules.any { it in COMPOSE_MODULES }
+    if (composeUsed && !ctx.composeEnabled) problems += "refused: this customization uses Compose, but the Compose UI plugin is disabled in this IDE"
+    for (p in plugins) {
+      if (p != PLATFORM_PLUGIN && p !in ctx.availablePlugins) problems += "refused: this customization needs the plugin $p, which this IDE does not have"
+    }
+    for (m in modules) {
+      if (m in COMPOSE_MODULES && !ctx.composeEnabled) continue // reported once above
+      if (m !in ctx.availableModules) problems += "refused: this customization needs the module $m, which this IDE does not have"
+    }
+
+    if (problems.isNotEmpty()) return DescriptorResult.Invalid(problems.distinct())
+
+    val shownName = name!!.removePrefix(NAME_PREFIX).trim()
+    val orderedPlugins = plugins.toList()
+    val orderedModules = modules.toList()
+    rebuild(doc, root, ctx, shownName, orderedPlugins, orderedModules, kept)
+    return DescriptorResult.Ok(
+      xml = serialize(doc),
+      name = shownName,
+      declaredPlugins = orderedPlugins,
+      declaredModules = orderedModules,
+      extensions = extensions,
+      listeners = listeners,
+      toolWindowIds = toolWindowIds,
+      actionIds = actionIds,
+    )
+  }
+
+  private fun Invalid(problems: List<String>) = DescriptorResult.Invalid(problems)
+
+  // ---- parsing ----
+
+  private fun parse(rawXml: String): Document {
+    val factory = DocumentBuilderFactory.newInstance()
+    factory.isNamespaceAware = true
+    factory.isXIncludeAware = false
+    factory.isExpandEntityReferences = false
+    factory.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true)
+    factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
+    factory.setFeature("http://xml.org/sax/features/external-general-entities", false)
+    factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false)
+    factory.setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false)
+    factory.setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "")
+    factory.setAttribute(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "")
+    val builder = factory.newDocumentBuilder()
+    builder.setEntityResolver { _, _ -> InputSource(StringReader("")) } // never fetch anything
+    builder.setErrorHandler(null) // fatal errors still throw; no noise on stderr
+    return builder.parse(InputSource(StringReader(rawXml.removePrefix("﻿").trimStart())))
+  }
+
+  private fun parseProblem(e: SAXException): String {
+    val msg = e.message.orEmpty()
+    return if (msg.contains("DOCTYPE")) {
+      "refused: DOCTYPE and entity declarations are not allowed in a descriptor"
+    } else {
+      "refused: not well-formed XML: $msg"
+    }
+  }
+
+  // ---- checks ----
+
+  private fun isXInclude(el: Element) = el.namespaceURI == XINCLUDE_NS || el.nodeName.startsWith("xi:")
+
+  /** Things that are refused wherever they sit in the tree. */
+  private fun checkEverywhere(root: Element, problems: MutableList<String>) {
+    fun walk(el: Element) {
+      if (isXInclude(el)) problems += "refused: xi:include is not allowed (<${el.nodeName}>)"
+      if (el.getAttribute("overrides").equals("true", ignoreCase = true)) {
+        problems += "refused: overrides=\"true\" on <${el.nodeName}> would replace something that is not ours"
+      }
+      el.childElements().forEach(::walk)
+    }
+    walk(root)
+  }
+
+  private fun readDependencies(el: Element, plugins: MutableSet<String>, modules: MutableSet<String>, problems: MutableList<String>) {
+    for (d in el.childElements()) {
+      if (isXInclude(d)) continue
+      when (d.localName) {
+        "plugin" -> {
+          val pid = d.getAttribute("id").trim()
+          when {
+            pid.isEmpty() -> problems += "refused: <plugin> in <dependencies> needs an id"
+            pid.startsWith(CUSTOMIZATION_PREFIX, ignoreCase = true) -> problems += "refused: dependency on another customization ($pid)"
+            else -> plugins += pid
+          }
+        }
+        "module" -> {
+          val mn = d.getAttribute("name").trim()
+          if (mn.isEmpty()) problems += "refused: <module> in <dependencies> needs a name" else modules += mn
+        }
+        else -> problems += "refused: <${d.nodeName}> in <dependencies>; only <plugin id> and <module name> are allowed"
+      }
+    }
+  }
+
+  private fun readExtensions(
+    el: Element,
+    out: MutableList<ExtensionUse>,
+    toolWindowIds: MutableList<String>,
+    problems: MutableList<String>,
+  ) {
+    val ns = when {
+      el.hasAttribute("defaultExtensionNs") -> el.getAttribute("defaultExtensionNs")
+      el.hasAttribute("xmlns") -> el.getAttribute("xmlns")
+      else -> ""
+    }.trim()
+    for (e in el.childElements()) {
+      if (isXInclude(e)) continue
+      val local = e.localName
+      val qn = if (ns.isEmpty()) local else "$ns.$local"
+      if (qn in REFUSED_EXTENSION_POINTS) {
+        problems += "refused: extension point $qn opens the IDE to the network or to outside commands"
+        continue
+      }
+      val attrs = linkedMapOf<String, String>()
+      for (i in 0 until e.attributes.length) {
+        val a = e.attributes.item(i)
+        if (a.nodeName == "xmlns" || a.nodeName.startsWith("xmlns:")) continue
+        attrs[a.nodeName] = a.nodeValue
+      }
+      val impl = listOf("implementation", "serviceImplementation", "class", "instance", "factoryClass").firstNotNullOfOrNull { attrs[it] }
+      val own = qn in RUNS_ON_ITS_OWN || (qn in SERVICES && attrs["preload"]?.equals("false", ignoreCase = true) == false)
+      out += ExtensionUse(qn, impl, attrs, own)
+      if (qn == "com.intellij.toolWindow") attrs["id"]?.takeIf { it.isNotBlank() }?.let { toolWindowIds += it }
+    }
+  }
+
+  private fun readActions(el: Element, actionIds: MutableList<String>, problems: MutableList<String>) {
+    fun walk(e: Element) {
+      if (isXInclude(e)) return
+      when (e.localName) {
+        "action" -> e.getAttribute("id").trim().takeIf { it.isNotEmpty() }?.let { actionIds += it }
+        "group" -> {
+          val gid = e.getAttribute("id").trim()
+          if (gid.isEmpty()) problems += "refused: group without id (every <group> needs an id)" else actionIds += gid
+        }
+      }
+      e.childElements().forEach(::walk)
+    }
+    el.childElements().forEach(::walk)
+  }
+
+  private fun readListeners(el: Element, listeners: MutableList<String>, problems: MutableList<String>) {
+    for (l in el.childElements()) {
+      if (isXInclude(l)) continue
+      val cls = l.getAttribute("class").trim()
+      when {
+        l.localName != "listener" -> problems += "refused: <${l.nodeName}> in <${el.nodeName}>; only <listener> is allowed"
+        cls.isEmpty() -> problems += "refused: <listener> in <${el.nodeName}> needs a class"
+        else -> listeners += cls
+      }
+    }
+  }
+
+  // ---- writing ----
+
+  private fun rebuild(
+    doc: Document,
+    root: Element,
+    ctx: DescriptorContext,
+    shownName: String,
+    plugins: List<String>,
+    modules: List<String>,
+    kept: List<Element>,
+  ) {
+    while (root.firstChild != null) root.removeChild(root.firstChild)
+    fun text(tag: String, value: String) = doc.createElement(tag).also { it.textContent = value }
+
+    root.appendChild(text("id", ctx.id.pluginId))
+    root.appendChild(text("name", NAME_PREFIX + shownName))
+    root.appendChild(text("version", ctx.version.toString()))
+    root.appendChild(text("vendor", "Monet"))
+    root.appendChild(
+      doc.createElement("idea-version").also {
+        it.setAttribute("since-build", ctx.ideBranch)
+        it.setAttribute("until-build", "${ctx.ideBranch}.*")
+        it.setAttribute("strict-until-build", "${ctx.ideBranch}.*")
+      },
+    )
+    root.appendChild(
+      doc.createElement("dependencies").also { deps ->
+        plugins.forEach { p -> deps.appendChild(doc.createElement("plugin").also { it.setAttribute("id", p) }) }
+        modules.forEach { m -> deps.appendChild(doc.createElement("module").also { it.setAttribute("name", m) }) }
+      },
+    )
+    kept.forEach { stripBlankText(it); root.appendChild(it) }
+  }
+
+  /** Indentation text between child elements would be doubled by the indenting serializer. */
+  private fun stripBlankText(el: Element) {
+    if (el.childElements().isNotEmpty()) {
+      var c = el.firstChild
+      while (c != null) {
+        val next = c.nextSibling
+        if (c.nodeType == Node.TEXT_NODE && c.textContent.isBlank()) el.removeChild(c)
+        c = next
+      }
+    }
+    el.childElements().forEach(::stripBlankText)
+  }
+
+  private fun serialize(doc: Document): String {
+    doc.xmlStandalone = true
+    val t = TransformerFactory.newInstance().apply {
+      setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true)
+    }.newTransformer()
+    t.setOutputProperty(OutputKeys.ENCODING, "UTF-8")
+    t.setOutputProperty(OutputKeys.INDENT, "yes")
+    t.setOutputProperty("{http://xml.apache.org/xslt}indent-amount", "2")
+    val out = StringWriter()
+    t.transform(DOMSource(doc), StreamResult(out))
+    return out.toString()
+  }
+
+  private fun Element.childElements(): List<Element> {
+    val result = mutableListOf<Element>()
+    var c = firstChild
+    while (c != null) {
+      if (c.nodeType == Node.ELEMENT_NODE) result += c as Element
+      c = c.nextSibling
+    }
+    return result
+  }
+}
