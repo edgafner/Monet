@@ -323,7 +323,9 @@ class ApplyPipeline(
       val failure = when (load) {
         is Load.Threw -> "the install failed: ${load.message}"
         is Load.Answered -> when (val r = load.result) {
-          InstallResult.Loaded -> verify(pluginId, plan)
+          // 263 catches and logs what a plugin throws while it loads (its listeners, its extensions' instances) and still loads
+          // it: an error attributed to it during the load is a failed load too (spec 6.7), and the last good build goes back.
+          InstallResult.Loaded -> verify(pluginId, plan) ?: loadErrors.firstOrNull()?.let { "it threw while loading: ${it.message}" }
           InstallResult.Disabled -> return switchedOffAfterInstall(id, hash, plan, token, oldLoader, loadErrors)
           // The pre-flight said Clear and any old jar is already gone: this is a load failure, not "restart needed".
           is InstallResult.NeedsRestart -> "the IDE did not load it (${r.reason})"

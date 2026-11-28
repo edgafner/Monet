@@ -275,6 +275,16 @@ class ApplyPipelineTest {
     assertEquals(Outcome.LOAD_FAILED, r.outcome); assertEquals(true, r.oldVersionBack); assertEquals(listOf(loadErr), r.loadErrors)
   }
 
+  // Spec 6.7: an exception while loading puts the last good version back. 263 catches and logs what a plugin throws while it
+  // loads (its listeners, its extensions' instances), so the install still answers "loaded": the attributed error decides.
+  @Test fun errorAttributedDuringTheLoadIsALoadFailure() {
+    apply(); gw.nextInstallErrors = listOf(loadErr)
+    val r = apply("h2")
+    assertEquals(Outcome.LOAD_FAILED, r.outcome); assertEquals(true, r.oldVersionBack); assertEquals(listOf(loadErr), r.loadErrors)
+    assertContains(r.message, "load boom"); assertEquals(loadErr.stack, r.stack)
+    assertEquals(hashes["h1"], records.get(id)!!.appliedHash)
+  }
+
   @Test fun idDisabledAtIdeStartupIsNotInstalledLive() {
     gw.inPluginSetNotLoaded += id.pluginId
     val r = apply()

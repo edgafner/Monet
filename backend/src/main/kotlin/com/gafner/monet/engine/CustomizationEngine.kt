@@ -1,0 +1,341 @@
+package com.gafner.monet.engine
+
+import com.gafner.monet.compiler.Compiler
+import com.gafner.monet.compiler.CompilerLocator
+import com.gafner.monet.compiler.KotlinCompilerRunner
+import com.gafner.monet.descriptor.COMPOSE_MODULES
+import com.gafner.monet.gateway.AttributedError
+import com.gafner.monet.gateway.Platform263Gateway
+import com.gafner.monet.snapshot.SnapshotCopier
+import com.gafner.monet.snapshot.TreeHash
+import com.gafner.monet.store.AppliedStore
+import com.gafner.monet.store.CustomizationId
+import com.gafner.monet.store.CustomizationRecord
+import com.gafner.monet.store.IdeStateFile
+import com.gafner.monet.store.MonetPaths
+import com.gafner.monet.store.MonetPathsService
+import com.gafner.monet.store.RecordStore
+import com.intellij.ide.plugins.PluginManagerCore
+import com.intellij.openapi.Disposable
+import com.intellij.openapi.application.PathManager
+import com.intellij.openapi.components.Service
+import com.intellij.openapi.components.service
+import com.intellij.openapi.diagnostic.logger
+import com.intellij.openapi.extensions.PluginId
+import com.intellij.openapi.progress.ProcessCanceledException
+import com.intellij.openapi.util.Disposer
+import com.intellij.openapi.util.text.StringUtil
+import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.CoroutineName
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.async
+import kotlinx.serialization.Serializable
+import java.io.IOException
+import java.nio.file.FileAlreadyExistsException
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Path
+import java.time.Instant
+import kotlin.time.Duration
+
+private val LOG = logger<CustomizationEngine>()
+
+/**
+ * One row of `customization_list` (spec 6.4) and of the tool window.
+ *
+ * @property id the customization id; for an "unknown customization" (a built plugin with our prefix and no record) its plugin id
+ * @property state one of "loaded", "restart to apply", "compile failed", "load failed", "disabled",
+ *   "switched off in Plugins settings", "needs Apply", "unknown customization", "not applied"
+ * @property sourcePath the source folder, or "" when there is none
+ * @property onInOtherIdes the other IDEs (their config folder names) that have it on
+ * @property lastJob the id of its last job that ran to its end in this IDE session, and [lastReport] that job's report
+ * @property changedSinceApply the source folder differs from the applied snapshot
+ * @property note the record's note (for example "old version still in memory; a restart frees it")
+ */
+@Serializable
+data class CustomizationView(
+  val id: String,
+  val name: String?,
+  val state: String,
+  val sourcePath: String,
+  val contributions: List<Contribution>,
+  val onInOtherIdes: List<String>,
+  val lastJob: String?,
+  val lastReport: Report?,
+  val changedSinceApply: Boolean,
+  val note: String?,
+)
+
+/**
+ * The engine (spec 6): the one job queue, and everything around it in the running IDE.
+ *
+ * The pipeline, the lifecycle and the stores are cheap and are built for each job from [MonetPathsService]'s paths of that moment
+ * (so a light test's temporary roots apply to every job). The gateway, the UI quiescer, the log tap and the notifier live as long
+ * as the service. [cs] is the service's scope: it runs the queue and the pipeline's "was the old version freed" checks, and is
+ * cancelled when our plugin unloads.
+ *
+ * Compose housekeeping (findings §18.21): Compose's statics are initialized off our stack once, when the engine starts and before
+ * its first job runs ([PlatformUiQuiescer.warmUpCompose]); `Snapshot.sendApplyNotifications()` follows every uninstall
+ * ([PlatformUiQuiescer.afterUninstall]).
+ */
+@Service(Service.Level.APP)
+class CustomizationEngine(private val cs: CoroutineScope) : Disposable {
+  private val gw = Platform263Gateway()
+
+  /** The engine's own quiescer. Public for Task 23's negative control and the light tests. */
+  val uiQuiescer: PlatformUiQuiescer = PlatformUiQuiescer(gw)
+
+  private val tap = CustomizationLogTap()
+  private val notifier = LoadNotifier(disable = { submitDisable(it) }, snapshotOf = ::appliedSnapshotOf)
+
+  /** Located on first use: the compiler folder is under our plugin's folder, which the plugin set knows once we are loaded. */
+  private val compiler: Compiler by lazy { KotlinCompilerRunner(CompilerLocator(ourPluginPath())) }
+
+  /** Awaited by every job. Never fails: a failed warm-up only means a Compose build's loader may outlive its unload. */
+  private val warmUp = cs.async(CoroutineName("monet-compose-warm-up")) {
+    try {
+      uiQuiescer.warmUpCompose()
+    }
+    catch (e: Exception) {
+      if (e is CancellationException || e is ProcessCanceledException) throw e
+      LOG.warn("the Compose warm-up failed", e)
+    }
+  }
+
+  private val queue = EngineQueue(cs) { key -> run(key) }
+
+  init {
+    Disposer.register(this, notifier)
+    tap.install()
+    refreshTap()
+  }
+
+  fun submitApply(id: CustomizationId): JobId = queue.submit(JobKey(id, JobKind.APPLY, sourceHash(id)))
+
+  fun submitDisable(id: CustomizationId): JobId = queue.submit(JobKey(id, JobKind.DISABLE, null))
+
+  fun submitEnable(id: CustomizationId): JobId = queue.submit(JobKey(id, JobKind.ENABLE, null))
+
+  fun submitRemove(id: CustomizationId, everywhere: Boolean): JobId = queue.submit(JobKey(id, JobKind.REMOVE, null, everywhere))
+
+  fun submitReconcile(): JobId = queue.submit(JobKey(null, JobKind.RECONCILE, null))
+
+  /** See [EngineQueue.await]. */
+  suspend fun await(job: JobId, max: Duration): JobState = queue.await(job, max)
+
+  /** Every source folder and every record of this IDE, then each built plugin with our prefix that has neither. */
+  fun list(): List<CustomizationView> {
+    val paths = paths()
+    val records = records()
+    val applied = AppliedStore(paths)
+    val ideState = IdeStateFile(paths, ideKey())
+    val pending = applied.pending().mapTo(HashSet()) { it.first }
+    val ids = (sourceIds(paths) + records.all().mapNotNull { CustomizationId.parse(it.id) }).distinct().sortedBy { it.value }
+    val views = ids.map { view(it, records.get(it), paths, ideState, pending) }
+    val known = ids.mapTo(HashSet()) { it.pluginId }
+    val unknown = gw.installedCustomizations().filter { it.id !in known }.map {
+      CustomizationView(
+        id = it.id, name = it.name.removePrefix(NAME_PREFIX), state = UNKNOWN, sourcePath = "", contributions = emptyList(),
+        onInOtherIdes = emptyList(), lastJob = null, lastReport = null, changedSinceApply = false, note = null,
+      )
+    }
+    return views + unknown
+  }
+
+  /**
+   * Creates the source folder of [id] with a starter `plugin.xml` named [name] (with the fixed Compose/Jewel block when
+   * [compose]) and an empty `src/`. Returns the folder.
+   *
+   * @throws FileAlreadyExistsException when the folder exists
+   * @throws IllegalArgumentException when [name] is blank
+   */
+  fun create(id: CustomizationId, name: String, compose: Boolean): Path {
+    require(name.isNotBlank()) { "the name must not be blank" }
+    val paths = paths()
+    paths.ensureSecureDir(paths.customizations)
+    val dir = paths.customizations.resolve(id.value)
+    if (Files.exists(dir, LinkOption.NOFOLLOW_LINKS)) throw FileAlreadyExistsException(dir.toString())
+    paths.ensureSecureDir(dir)
+    paths.ensureSecureDir(dir.resolve("src"))
+    paths.createSecureFile(dir.resolve("plugin.xml"), starterXml(name.trim(), compose).toByteArray(Charsets.UTF_8))
+    return dir
+  }
+
+  /**
+   * What the IDE attributes to [id] since its last load: the load errors of its last job's report (read by the pipeline right
+   * after the load: 263 attributes errors only while a build is loaded, so a rolled-back build's errors are found nowhere else),
+   * the IDE's error pool since the record's `lastLoadedAt`, and the log records of its classes since then; without duplicates
+   * (same time and message).
+   */
+  fun errors(id: CustomizationId): List<AttributedError> {
+    val since = records().get(id)?.lastLoadedAt ?: 0L
+    val fromReport = queue.lastResult(id)?.second?.loadErrors.orEmpty()
+    val fromPool = gw.errorsOf(id.pluginId, Instant.ofEpochMilli(since))
+    val tapped = tap.recordsOf(id).filter { it.timeMillis >= since }
+    return (fromReport + fromPool + tapped).distinctBy { it.timeMillis to it.message }
+  }
+
+  /**
+   * Switches hide-before-unload off ([skip]) or on again, for Task 23's negative control.
+   *
+   * @throws IllegalStateException unless the system property `monet.testBridge` is `true`
+   */
+  fun setSkipHideForTests(skip: Boolean) {
+    check(System.getProperty(TEST_BRIDGE_PROPERTY) == "true") { "hide-before-unload can only be switched off with -D$TEST_BRIDGE_PROPERTY=true" }
+    uiQuiescer.skipHideForTests = skip
+  }
+
+  override fun dispose() {
+    tap.uninstall()
+  }
+
+  // ---- jobs ----
+
+  private suspend fun run(key: JobKey): Report {
+    // Before any customization code runs: Compose's statics must not be first touched from a customization's stack.
+    warmUp.await()
+    val paths = paths()
+    val records = records()
+    val applied = AppliedStore(paths)
+    val ideState = IdeStateFile(paths, ideKey())
+    val pipeline = ApplyPipeline(gw, compiler, PluginPackager(gw), SnapshotCopier(), records, applied, uiQuiescer, paths, ideState, cs)
+    val lifecycle = Lifecycle(gw, records, applied, uiQuiescer, paths, ideState, pipeline, Instant::now)
+    val report = try {
+      when (key.kind) {
+        JobKind.APPLY -> pipeline.apply(requireNotNull(key.id))
+        JobKind.DISABLE -> lifecycle.disable(requireNotNull(key.id))
+        JobKind.ENABLE -> lifecycle.enable(requireNotNull(key.id))
+        JobKind.REMOVE -> lifecycle.remove(requireNotNull(key.id), key.everywhere)
+        // Task 22 replaces this branch.
+        JobKind.RECONCILE -> Report(Outcome.LOADED, "*", "nothing to reconcile yet")
+      }
+    }
+    finally {
+      refreshTap()
+    }
+    val id = key.id
+    if (key.kind == JobKind.APPLY && id != null && report.outcome == Outcome.LOADED) notifier.loaded(id, report)
+    return report
+  }
+
+  /** The loaders of the customizations this IDE has records of and that are loaded now, for the log tap. */
+  private fun refreshTap() {
+    val loaders = LinkedHashMap<CustomizationId, ClassLoader>()
+    for (record in records().all()) {
+      val id = CustomizationId.parse(record.id) ?: continue
+      gw.classLoaderOf(id.pluginId)?.let { loaders[id] = it }
+    }
+    tap.setOwners(loaders)
+  }
+
+  // ---- views ----
+
+  private fun view(
+    id: CustomizationId,
+    record: CustomizationRecord?,
+    paths: MonetPaths,
+    ideState: IdeStateFile,
+    pending: Set<CustomizationId>,
+  ): CustomizationView {
+    val last = queue.lastResult(id)
+    val report = last?.second
+    val source = paths.sourceDirOf(id)
+    val sourceHash = source?.let(::hashOrNull)
+    val contributions = record?.contributions?.map { Contribution(it.kind, it.name, it.runsOnItsOwn) } ?: report?.contributions.orEmpty()
+    return CustomizationView(
+      id = id.value,
+      name = record?.name ?: report?.name,
+      state = stateOf(id, record, report, id in pending),
+      sourcePath = source?.toString() ?: "",
+      contributions = contributions,
+      onInOtherIdes = ideState.othersHaving(id.value),
+      lastJob = last?.first?.value,
+      lastReport = report,
+      changedSinceApply = record?.appliedHash != null && sourceHash != null && sourceHash != record.appliedHash,
+      note = record?.note,
+    )
+  }
+
+  /**
+   * The state shows what the IDE has now, the last job's failure only when nothing of it is running (spec 6.7: a compile error
+   * or a failed load leaves the running version as it is).
+   */
+  private fun stateOf(id: CustomizationId, record: CustomizationRecord?, last: Report?, pending: Boolean): String {
+    val pluginId = id.pluginId
+    val loaded = gw.loaded(pluginId) != null
+    return when {
+      pending || (!loaded && last?.outcome == Outcome.RESTART_NEEDED) -> "restart to apply"
+      record != null && (gw.isDisabled(pluginId) || gw.inPluginSetNotLoaded(pluginId)) -> "switched off in Plugins settings"
+      record != null && !record.wanted -> "disabled"
+      loaded -> "loaded"
+      last?.outcome == Outcome.COMPILE_FAILED -> "compile failed"
+      last?.outcome == Outcome.LOAD_FAILED -> "load failed"
+      record != null -> "needs Apply"
+      else -> "not applied"
+    }
+  }
+
+  // ---- helpers ----
+
+  private fun paths(): MonetPaths = service<MonetPathsService>().paths
+
+  private fun records(): RecordStore = service<RecordStore>()
+
+  /** This IDE's key in `~/.monet/state/`: its config folder name, such as `IntelliJIdea2026.3`. */
+  private fun ideKey(): String = PathManager.getConfigDir().fileName.toString()
+
+  private fun sourceHash(id: CustomizationId): String? = paths().sourceDirOf(id)?.let(::hashOrNull)
+
+  private fun hashOrNull(dir: Path): String? =
+    try {
+      TreeHash.of(dir)
+    }
+    catch (e: IOException) {
+      LOG.info("cannot hash $dir", e)
+      null
+    }
+
+  private fun sourceIds(paths: MonetPaths): List<CustomizationId> {
+    val dir = paths.customizations
+    if (!Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) return emptyList()
+    return try {
+      Files.newDirectoryStream(dir).use { entries ->
+        entries.filter { Files.isDirectory(it, LinkOption.NOFOLLOW_LINKS) }.mapNotNull { CustomizationId.parse(it.fileName.toString()) }
+      }
+    }
+    catch (e: IOException) {
+      LOG.info("cannot list $dir", e)
+      emptyList()
+    }
+  }
+
+  private fun appliedSnapshotOf(id: CustomizationId): Path? {
+    val hash = records().get(id)?.appliedHash ?: return null
+    return AppliedStore(paths()).snapshotDir(id, hash)
+  }
+
+  private fun ourPluginPath(): Path =
+    checkNotNull(PluginManagerCore.getPlugin(PluginId.getId(OWN_PLUGIN_ID))) { "our own plugin $OWN_PLUGIN_ID is not in the plugin set" }.pluginPath
+
+  companion object {
+    private const val OWN_PLUGIN_ID = "com.gafner.monet"
+    private const val TEST_BRIDGE_PROPERTY = "monet.testBridge"
+    private const val NAME_PREFIX = "Customization: "
+    private const val UNKNOWN = "unknown customization"
+
+    fun getInstance(): CustomizationEngine = service()
+
+    /** The starter descriptor of [create]: the name, the platform (and the fixed Compose/Jewel block), an empty extensions block. */
+    fun starterXml(name: String, compose: Boolean): String = buildString {
+      appendLine("<idea-plugin>")
+      appendLine("  <name>${StringUtil.escapeXmlEntities(name)}</name>")
+      appendLine("  <dependencies>")
+      appendLine("    <plugin id=\"com.intellij.modules.platform\"/>")
+      if (compose) COMPOSE_MODULES.forEach { appendLine("    <module name=\"$it\"/>") }
+      appendLine("  </dependencies>")
+      appendLine("  <extensions defaultExtensionNs=\"com.intellij\">")
+      appendLine("  </extensions>")
+      appendLine("</idea-plugin>")
+    }
+  }
+}

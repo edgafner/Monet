@@ -885,6 +885,60 @@ Command: `./gradlew :test --no-scan --tests '*PluginPackagerTest*' --tests '*Com
   succeeds (`UNINSTALLED`, and §18.20's replace still works); only that loader's memory is not freed.
 - **Result: the light tier can cover Compose recipes,** with the two steps above written into the engine. The proof was
   not weakened: the test still requires `Loaded`, a real render (pixels > 0) and a collected class loader within 10 s.
+- **In the engine (Task 16, 2026-11-28).** Both steps live in `engine/PlatformUiQuiescer.kt`. (a) `warmUpCompose()` runs
+  once when the engine service starts, and the queue waits for it before its first job. It finds `Actuals_skikoKt`
+  through the platform's Compose loader without initializing it (`Class.forName(…, false, loader)`), then calls its
+  no-op `removePost(null)` on a **new thread whose stack holds only JDK frames**: the `Runnable` is
+  `MethodHandleProxies.asInterfaceInstance(Runnable, mh)` of a method handle from `MethodHandles.publicLookup()`
+  (`removePost` is not caller-sensitive, so no class of ours is bound into the handle), run through a `FutureTask` on
+  a plain `Thread`. `Snapshot`'s statics are initialized the same way (`Snapshot.Companion.getCurrent()`). (b)
+  `afterUninstall` calls `Snapshot.sendApplyNotifications()` on the EDT after every uninstall of a customization.
+  **How "none of Monet's classes" was proved** (inside `EngineEndToEndTest.testReplacedComposeCustomizationIsCollected`,
+  after it asserts that the replaced Compose build's loader is collected with no test-side housekeeping): the test
+  defines a fresh copy of `Actuals_skikoKt` in a throwaway loader and keeps it reachable (as the platform keeps the real
+  one), and initializes it through the production `initializeActualsOffStack`, called from a class `w.Caller` of a
+  second throwaway loader that stands for ours. That caller loader is collected (GCWatcher, 10 s), and the kept
+  exception's stack is `[Actuals_skikoKt, Unsafe ×2, DirectMethodHandle ×3, Executors$RunnableAdapter, FutureTask,
+  Thread]`: no `com.gafner.monet.*` frame, no `w.*` frame. The control: a second copy initialized by `Class.forName(…,
+  true, …)` from `w.Caller`'s own stack has `w.Caller` (and the test's frames) in that stack, and its caller loader is
+  **not** collected within 3 s, so the GC check does see such a pin. Clearing the exception's stack trace was not used:
+  `setStackTrace` does not drop the hidden backtrace that holds the classes, and reaching that field needs
+  `--add-opens java.base/java.lang`.
+
+### 18.22 Engine service, UI quiescer, throwing loads (2026-11-28, light tests on IU 263.8311.100)
+
+Task 16, kept as `EngineEndToEndTest` and `PlatformUiQuiescerTest`. Command:
+`./gradlew :test --no-scan --tests '*EngineEndToEndTest*' --tests '*PlatformUiQuiescerTest*'` → 13 tests, 0 failures.
+
+- **Modal probe: confirmed.** On the EDT in any modality (`Dispatchers.EDT + ModalityState.any().asContextElement()`),
+  `ModalityState.current()` is `ApplicationImpl.getCurrentModalityState()` = `LaterInvocator.getCurrentModalityState()`,
+  which is not `nonModal()` while any modal entity is entered, with or without a window. Light tests are headless (no AWT
+  dialog can be shown), so the test enters one with `LaterInvocator.enterModal(Object)`; `waitForQuiet(300 ms)` answered
+  `Blocked("a dialog")` after 0.3 s (no showing modal `Dialog`, so no title). Pitfall: leaving it again needs an EDT
+  dispatch **in any modality** too; a plain `withContext(Dispatchers.EDT)` waits behind the modal state forever (seen as
+  a hung `tearDown`).
+- **Plugins page (approach, checked in the real IDE by Task 23):** a showing `Dialog` or a window for which
+  `SettingsNonModalDialog.isSettingsWindow(w)` is true, containing a showing `SettingsEditor` whose
+  `getSelectedConfigurableId()` is `PluginManagerConfigurable.ID` (`"preferences.pluginManager"`), or a showing component
+  of `com.intellij.ide.plugins.newui` (the page opened on its own through `ShowSettingsUtil`). `getSelectedConfigurableId`
+  is public on `SettingsEditor` in 263 (javap).
+- **Tool windows in light tests:** the headless `ToolWindowHeadlessManagerImpl.MockToolWindow` is never visible and its
+  `show`/`hide` do nothing, so the tests replace the light project's `ToolWindowManager` with a subclass of the headless
+  manager whose one test tool window keeps its visibility.
+- **A plugin that throws while it loads still loads in 263.** `DynamicPluginsSupportImpl` wraps the
+  `DynamicPluginListener` publications in `runSafe` (catch, `LOG.error`), and `ExtensionPointImpl` catches and logs what
+  an extension listener throws; `PluginInstaller.installAndLoadDynamicPlugin` returns true. So the pipeline now treats an
+  error the IDE attributes to the new build during its load (`Report.loadErrors`) as a failed load (spec 6.7: "the last
+  good version is back"), and rolls back. The test's v2 declares a `DynamicPluginListener` whose constructor throws: the
+  IDE instantiates it to send `pluginLoaded`. In a light test `LOG.error` does not reach the error pool (no
+  `DialogAppender`), so the test installs a `LoggedErrorProcessor` that adds the error to `MessagePool` and waits, as the
+  IDE's appender does. Open: in the IDE both `DialogAppender` and `MessagePool.addErrorMessage` are asynchronous, so
+  `errorsOf` read right after the load can miss an error that is still on its way (gateway follow-up: await
+  `DialogAppender`'s and `MessagePool`'s pending jobs before reading).
+- **Log records reach the root handlers later, on the platform's log thread.** `JulLogger` hands them over through
+  `AsyncLogKt.log`, in order. Seen as a test that read `errors(id)` right after the customization's `warn` and found
+  nothing in 2 runs of 6 (the record's time was 1 ms after the read). `CustomizationLogTap` therefore does its class
+  lookups on that log thread, never on the caller's; the test waits for the record.
 
 ---
 

@@ -4,4 +4,9 @@
         <module name="intellij.platform.kernel.backend"/>
         <module name="Monet.shared"/>
     </dependencies>
+
+    <extensions defaultExtensionNs="com.intellij">
+        <!-- The engine's balloons (LoadNotifier). -->
+        <notificationGroup id="Monet" displayType="BALLOON"/>
+    </extensions>
 </idea-plugin>
