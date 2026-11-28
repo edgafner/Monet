@@ -1,8 +1,8 @@
 import { describe, test } from 'node:test'; import assert from 'node:assert/strict'
 import { readdirSync } from 'node:fs'
 import { checkVersions, Link, LinkError } from '../../claude-plugin/hooks/lib/link.ts'
-import { callTool } from '../../claude-plugin/hooks/lib/wait.ts'
-import { CONTRACT_DIR, fakeIde, fakeIo, nodeResponseMac, OTHER_TOKEN_HEX, readJson, runInfo, TOKEN_HEX, TOOLS_JSON, type FakeHandler, type FakeIo } from './fake-io.ts'
+import { ANSWER_PATH_KEYS, callTool } from '../../claude-plugin/hooks/lib/wait.ts'
+import { CONTRACT_DIR, fakeIde, fakeIo, nodeResponseMac, OTHER_TOKEN_HEX, readJson, runInfo, TOKEN_HEX, TOOLS_JSON, WORK_FOLDER, type FakeHandler, type FakeIo } from './fake-io.ts'
 
 const run = runInfo()
 const DONE = { job: 'job-1', state: 'done', report: { outcome: 'LOADED', id: 'x' } }
@@ -147,7 +147,7 @@ describe('link', () => {
     const deadline = 1_790_000_000_000 + 60_000
     for (const bad of [noSignature, macUnderOtherToken, macForOtherNonce, rightNonceHeaderWrongMac, unsignedRefusal, notConnected, neverAnswers]) {
       const io: FakeIo = fakeIo(bad)
-      await assert.rejects(callTool(new Link(io, run, 's1'), 'customization_apply', { id: 'x' }, deadline), (e: unknown) => {
+      await assert.rejects(callTool(new Link(io, run, 's1'), 'customization_apply', { id: 'x' }, deadline, WORK_FOLDER), (e: unknown) => {
         assert.ok(e instanceof LinkError, String(e))
         assert.match(e.message, /IDE not reachable/)
         // Never the token or a signature in a message.
@@ -218,6 +218,20 @@ describe('link', () => {
     const perTool = files.filter((f) => f.name.startsWith('tools/'))
     assert.equal(perTool.length, toolNames.length, 'one contract file per tool in tools.json')
     assert.deepEqual(perTool.map((f) => f.name.slice('tools/'.length, -'.json'.length)).sort(), toolNames)
+    // The connector checks answer paths under ANSWER_PATH_KEYS only: no recorded answer may carry a path under any other key.
+    const looksLikePath = (v: string) => v.startsWith('/') || v.startsWith('<work>') || v.startsWith('~/') || /^[A-Za-z]:[\\/]/.test(v)
+    const pathKeys = new Set<string>()
+    const walk = (v: unknown, key: string | null, where: string): void => {
+      if (Array.isArray(v)) v.forEach((x) => walk(x, key, where))
+      else if (v !== null && typeof v === 'object') for (const [k, x] of Object.entries(v)) walk(x, k, where)
+      else if (typeof v === 'string' && looksLikePath(v)) {
+        assert.ok(key !== null && ANSWER_PATH_KEYS.has(key), `${where}: a path under "${key}", which the answer-path check does not read`)
+        pathKeys.add(key!)
+      }
+    }
+    for (const f of files) f.doc.exchanges.forEach((e: any, i: number) => walk(e.answer.body, null, `${f.name} #${i + 1}`))
+    assert.ok(pathKeys.has('sourcePath') && pathKeys.has('path'), `the contracts exercise the path keys: ${[...pathKeys]}`)
+
     let exchanges = 0
     for (const f of files) exchanges += await replay(f.name, f.doc, rs)
     assert.ok(files.some((f) => f.doc.exchanges.some((e: any) => e.repeatWhileRunning)), 'at least one repeatWhileRunning exchange replayed')

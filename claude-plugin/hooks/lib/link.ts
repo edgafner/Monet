@@ -11,18 +11,29 @@ export const NOT_REACHABLE = 'IDE not reachable or refused'
 
 /**
  * One request's limit: longer than the longest wait the IDE holds a request (25 s) plus overhead, shorter than the 30 s Claude
- * Code allows one request of a mod (findings §17), so the connector gives up first and says so.
+ * Code allows one request of a mod (findings §17), so the connector gives up first and says so. The fetch is then abandoned,
+ * not cancelled (`$.http.fetch` takes no signal): the IDE may still finish the request, and its answer is ignored.
  */
 export const REQUEST_TIMEOUT_MS = 28_000
 
 /** The path characters the IDE accepts and `fetch` sends unchanged: a `<job>` left in a path would be percent-encoded after signing. */
 const PATH = /^\/[A-Za-z0-9._~/-]*$/
 
+/** `not-reachable`: no answer, or one that is not signed for our request (never acted on, never retried). `refused`: the connector refused. */
+export type LinkErrorKind = 'not-reachable' | 'refused'
+
 export class LinkError extends Error {
-  constructor(message: string) {
+  readonly kind: LinkErrorKind
+
+  constructor(message: string, kind: LinkErrorKind = 'refused') {
     super(message)
     this.name = 'LinkError'
+    this.kind = kind
   }
+}
+
+function notReachable(): LinkError {
+  return new LinkError(NOT_REACHABLE, 'not-reachable')
 }
 
 export class Link {
@@ -41,12 +52,12 @@ export class Link {
   }
 
   /**
-   * POSTs `body` as JSON to `path` and returns the IDE's signed answer. Throws `LinkError(NOT_REACHABLE)` when the host is not
+   * POSTs `body` as JSON to `path` and returns the IDE's signed answer. Throws a `not-reachable` LinkError when the host is not
    * loopback, the request fails or times out, or the answer's signature is missing, wrong, or for another nonce; the request
    * is never sent again. A path that is not plain (a placeholder left in it) is refused before anything is signed.
    */
   async call(path: string, body: unknown): Promise<{ status: number; json: unknown }> {
-    if (!isLoopbackHost(this.run.host) || !Number.isInteger(this.run.port) || this.run.port < 1 || this.run.port > 65535) throw new LinkError(NOT_REACHABLE)
+    if (!isLoopbackHost(this.run.host) || !Number.isInteger(this.run.port) || this.run.port < 1 || this.run.port > 65535) throw notReachable()
     if (!PATH.test(path) || path.split('/').some((c) => c === '.' || c === '..')) throw new LinkError('refused: not a plain request path')
     if (this.session === '') throw new LinkError('refused: no session id')
     const text = JSON.stringify(body ?? {})
@@ -66,9 +77,9 @@ export class Link {
     for (const [k, v] of Object.entries(reply.headers)) lower[k.toLowerCase()] = v
     const answerNonce = lower['x-monet-nonce']
     const answerSignature = lower['x-monet-signature']
-    if (answerNonce !== nonce || answerSignature === undefined || answerSignature === '') throw new LinkError(NOT_REACHABLE)
+    if (answerNonce !== nonce || answerSignature === undefined || answerSignature === '') throw notReachable()
     const expected = await responseMac(this.io, this.token, nonce, reply.status, reply.text)
-    if (!equalsConstantTime(expected, answerSignature.toLowerCase())) throw new LinkError(NOT_REACHABLE)
+    if (!equalsConstantTime(expected, answerSignature.toLowerCase())) throw notReachable()
     try {
       return { status: reply.status, json: reply.text === '' ? null : JSON.parse(reply.text) }
     } catch {
@@ -76,17 +87,17 @@ export class Link {
     }
   }
 
-  /** One fetch, given up after REQUEST_TIMEOUT_MS. */
+  /** One fetch, abandoned (not cancelled) after REQUEST_TIMEOUT_MS. */
   private async send(url: string, init: { method: string; headers: Record<string, string>; body: string }): Promise<IoReply> {
     const stop = new AbortController()
     const timeout = this.io.sleep(REQUEST_TIMEOUT_MS, stop.signal).then(
-      () => { throw new LinkError(NOT_REACHABLE) },
+      () => { throw notReachable() },
       () => new Promise<never>(() => {}),
     )
     try {
       return await Promise.race([this.io.fetch(url, init), timeout])
     } catch {
-      throw new LinkError(NOT_REACHABLE)
+      throw notReachable()
     } finally {
       stop.abort()
     }

@@ -115,6 +115,9 @@ export function nodeResponseMac(tokenHex: string, nonce: string, status: number,
 
 export const PORT = 50123
 
+/** The work folder the tool calls of the specs check answer paths against (not on disk: judged by its spelling). */
+export const WORK_FOLDER: { root: string; os: 'linux' } = { root: '/fake-home/.monet', os: 'linux' }
+
 export function runInfo(overrides: Partial<RunInfo> = {}): RunInfo {
   return {
     protocol: 1,

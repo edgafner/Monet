@@ -1,6 +1,7 @@
 // The IDEs' run files (`<private>/run/ide-<pid>.json`, written by the IDE's RunFile.kt) and the choice of IDE (spec §7.2, §7.3).
 // Never logs a file's content: it holds the token.
 import type { Io } from './io.ts'
+import { isInside, realPath, type OsFamily } from './paths.ts'
 
 export type IdeInfo = { name: string; version: string; build: string; pid: number; startedAt: number; configDir: string; pluginsDir: string }
 
@@ -72,36 +73,38 @@ export async function readRunFiles(io: Io, privateRoot: string): Promise<RunInfo
   return runs
 }
 
-function trimmed(p: string): string {
-  let t = p
-  while (t.length > 1 && (t.endsWith('/') || t.endsWith('\\'))) t = t.slice(0, -1)
-  return t
-}
-
-function opens(project: string, folder: string): boolean {
-  const p = trimmed(project)
-  const f = trimmed(folder)
-  return f === p || f.startsWith(`${p}/`) || f.startsWith(`${p}\\`)
-}
-
 /** The IDE's shown name, for example "IntelliJ IDEA 2026.3.1". */
 export function ideLabel(run: RunInfo): string {
   return `${run.ide.name} ${run.ide.version}`
 }
 
+/** The IDEs for a session in order, best first; `chosen` is the first (the convenience for "use one"). */
+export type IdePick = { candidates: RunInfo[]; chosen?: RunInfo; reason: string }
+
 /**
- * The IDE for a session in `sessionDir` (spec §7.3): one that has that folder (or a folder above it) open; of several, the one
- * started last. When none has it open, the one started last of all. `reason` says which and why.
+ * The IDEs for a session in `sessionDir` (spec §7.3), best first: those with that folder (or a folder above it) open, started
+ * last first, then all others, started last first. Folders are compared by real location (links resolved, the spelling as
+ * given when a folder is gone), case-insensitively on mac and windows. The mod tries the next candidate when one does not
+ * answer `/v1/state`: another IDE, never the same request again. `reason` says which was chosen and why.
  */
-export function pickIde(runs: RunInfo[], sessionDir: string): { chosen?: RunInfo; reason: string } {
-  if (runs.length === 0) return { reason: 'no IDE with the Monet plugin is running' }
-  const newest = (xs: RunInfo[]): RunInfo => xs.reduce((a, b) => (b.ide.startedAt > a.ide.startedAt ? b : a))
-  const open = runs.filter((r) => r.projects.some((p) => opens(p, sessionDir)))
-  if (open.length === 1) return { chosen: open[0], reason: `${ideLabel(open[0])} has this folder open` }
-  if (open.length > 1) {
-    const chosen = newest(open)
-    return { chosen, reason: `${open.length} IDEs have this folder open; using ${ideLabel(chosen)} (pid ${chosen.ide.pid}), started last` }
+export async function pickIde(io: Io, runs: RunInfo[], sessionDir: string, os: OsFamily): Promise<IdePick> {
+  if (runs.length === 0) return { candidates: [], reason: 'no IDE with the Monet plugin is running' }
+  const real = async (p: string): Promise<string> => (await realPath(io, p)) ?? p
+  const session = await real(sessionDir)
+  const newestFirst = (xs: RunInfo[]): RunInfo[] => [...xs].sort((a, b) => b.ide.startedAt - a.ide.startedAt)
+  const open: RunInfo[] = []
+  const others: RunInfo[] = []
+  for (const r of runs) {
+    let has = false
+    for (const p of r.projects) if (p !== '' && isInside(await real(p), session, os)) has = true
+    ;(has ? open : others).push(r)
   }
-  const chosen = newest(runs)
-  return { chosen, reason: `no IDE has this folder open; using ${ideLabel(chosen)} (pid ${chosen.ide.pid}), started last` }
+  const candidates = [...newestFirst(open), ...newestFirst(others)]
+  const chosen = candidates[0]
+  const reason = open.length === 1
+    ? `${ideLabel(chosen)} has this folder open`
+    : open.length > 1
+      ? `${open.length} IDEs have this folder open; using ${ideLabel(chosen)} (pid ${chosen.ide.pid}), started last`
+      : `no IDE has this folder open; using ${ideLabel(chosen)} (pid ${chosen.ide.pid}), started last`
+  return { candidates, chosen, reason }
 }

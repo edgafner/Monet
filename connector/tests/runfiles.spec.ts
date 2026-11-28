@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pickIde, readRunFiles, type RunInfo } from '../../claude-plugin/hooks/lib/runfiles.ts'
 import { fakeIo, runInfo } from './fake-io.ts'
+import type { OsFamily } from '../../claude-plugin/hooks/lib/paths.ts'
 
 const tmp = mkdtempSync(join(tmpdir(), 'monet-runfiles-'))
 after(() => rmSync(tmp, { recursive: true, force: true }))
@@ -31,29 +32,48 @@ describe('runfiles', () => {
     symlinkSync(join(root, 'run', 'ide-1.json'), join(root, 'run', 'ide-6.json'))
     mkdirSync(join(root, 'run', 'ide-5.json'))
 
-    const runs = await readRunFiles(fakeIo(() => 'hang'), root)
+    const io = fakeIo(() => 'hang')
+    const runs = await readRunFiles(io, root)
     assert.deepEqual(runs.map((r) => r.ide.pid).sort(), [1, 2, 3])
+    const pick = (dir: string, os: OsFamily = 'linux') => pickIde(io, runs, dir, os)
 
-    const one = pickIde(runs, '/work/b')
+    const one = await pick('/work/b')
     assert.equal(one.chosen?.ide.pid, 2)
     // A subfolder of an open project counts; a trailing separator does not matter.
-    assert.equal(pickIde(runs, '/work/b/src/').chosen?.ide.pid, 2)
+    assert.equal((await pick('/work/b/src/')).chosen?.ide.pid, 2)
     // A sibling whose name only starts the same is not inside.
-    assert.equal(pickIde(runs, '/work/bb').chosen?.ide.pid, 2) // newest overall, not because of /work/b
-    assert.match(pickIde(runs, '/work/bb').reason, /started last/)
+    assert.equal((await pick('/work/bb')).chosen?.ide.pid, 2) // newest overall, not because of /work/b
+    assert.match((await pick('/work/bb')).reason, /no IDE has this folder open/)
 
-    const two = pickIde(runs, '/work/a')
+    const two = await pick('/work/a')
     assert.equal(two.chosen?.ide.pid, 3, 'of the two with /work/a open, the one started last')
     assert.match(two.reason, /IDE 3/)
     assert.match(two.reason, /started last/)
+    // Best first: the ones with the folder open (newest first), then the others (newest first); the mod tries them in turn.
+    assert.deepEqual(two.candidates.map((r) => r.ide.pid), [3, 1, 2])
 
-    const none = pickIde(runs, '/elsewhere')
+    const none = await pick('/elsewhere')
     assert.equal(none.chosen?.ide.pid, 2, 'no IDE has the folder open: the newest')
+    assert.deepEqual(none.candidates.map((r) => r.ide.pid), [2, 3, 1])
     assert.match(none.reason, /IDE 2/)
 
-    const empty = pickIde([], '/work/a')
+    const empty = await pickIde(io, [], '/work/a', 'linux')
     assert.equal(empty.chosen, undefined)
+    assert.deepEqual(empty.candidates, [])
     assert.ok(empty.reason.length > 0)
+
+    // Real locations: a session folder reached through a link matches the project it leads to; case counts only on linux.
+    const proj = join(tmp, 'Proj')
+    mkdirSync(join(proj, 'src'), { recursive: true })
+    symlinkSync(proj, join(tmp, 'via-link'))
+    const real = [ide(11, 100, [proj]), ide(12, 200, ['/somewhere/else'])]
+    assert.equal((await pickIde(io, real, join(tmp, 'via-link', 'src'), 'linux')).chosen?.ide.pid, 11, 'through a link')
+    const linked = [ide(13, 100, [join(tmp, 'via-link')]), ide(14, 200, ['/somewhere/else'])]
+    assert.equal((await pickIde(io, linked, join(proj, 'src'), 'linux')).chosen?.ide.pid, 13, 'a project folder given as a link')
+    const spelled = [ide(15, 100, ['/Work/Case']), ide(16, 200, ['/other'])]
+    assert.equal((await pickIde(io, spelled, '/work/case/x', 'mac')).chosen?.ide.pid, 15, 'case-insensitive on mac')
+    assert.equal((await pickIde(io, spelled, '/work/case/x', 'windows')).chosen?.ide.pid, 15, 'case-insensitive on windows')
+    assert.equal((await pickIde(io, spelled, '/work/case/x', 'linux')).chosen?.ide.pid, 16, 'case-sensitive on linux')
 
     // No run folder at all: no IDE, no error.
     assert.deepEqual(await readRunFiles(fakeIo(() => 'hang'), join(tmp, 'absent')), [])
@@ -71,6 +91,6 @@ describe('runfiles', () => {
     writeRun(root, ide(7, 905, ['/p'], { token: 'short' }))
     const runs = await readRunFiles(fakeIo(() => 'hang'), root)
     assert.deepEqual(runs.map((r) => r.ide.pid), [1])
-    assert.equal(pickIde(runs, '/p').chosen?.ide.pid, 1)
+    assert.equal((await pickIde(fakeIo(() => 'hang'), runs, '/p', 'linux')).chosen?.ide.pid, 1)
   })
 })
