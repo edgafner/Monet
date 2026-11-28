@@ -2,7 +2,7 @@ import { describe, test, after } from 'node:test'; import assert from 'node:asse
 import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { guardTarget, guardedPaths } from '../../claude-plugin/hooks/lib/guard.ts'
+import { candidatePrivateRoots, guardTarget, guardedPaths, inAnyPrivateRoot, osForUnknown } from '../../claude-plugin/hooks/lib/guard.ts'
 import { isInPrivateFolder, type OsFamily } from '../../claude-plugin/hooks/lib/paths.ts'
 import { FakeIo, fakeIo } from './fake-io.ts'
 import type { IoStat } from '../../claude-plugin/hooks/lib/io.ts'
@@ -86,5 +86,23 @@ describe('guard', () => {
     assert.equal(guardTarget('', '/h', '/p', 'mac'), '')
     // Joined with a relative part, `..` is folded by the real-location check like any other path.
     assert.equal(await inPriv(guardTarget(`../Monet/run/ide-1.json`, '/nowhere', outside, here)), true, 'relative .. into the private folder')
+
+    // The fallback where the OS or home folder cannot be told: every private folder that can be derived, never all paths.
+    assert.deepEqual(candidatePrivateRoots({ os: 'mac', home: '/h', env: {} }), ['/h/Library/Application Support/Monet'])
+    assert.deepEqual(candidatePrivateRoots({ home: '/h', env: { XDG_DATA_HOME: '/x' } }), ['/h/Library/Application Support/Monet', '/x/monet', '/h\\AppData\\Roaming\\Monet'])
+    assert.deepEqual(candidatePrivateRoots({ env: { APPDATA: 'C:\\A', XDG_DATA_HOME: '/x' } }), ['/x/monet', 'C:\\A\\Monet'])
+    assert.deepEqual(candidatePrivateRoots({ env: {} }), [])
+    assert.equal(osForUnknown('C:\\Users\\u\\a'), 'windows')
+    assert.equal(osForUnknown('/home/u/a'), 'mac')
+    const anyPriv = (p: string, roots: string[], also: string[] = []) => inAnyPrivateRoot(io, roots, p, also, osForUnknown(p))
+    assert.equal(await anyPriv(join(priv, 'run', 'ide-1.json'), [priv]), true, 'fallback: inside a candidate root')
+    assert.equal(await anyPriv(join(outside, 'link-to-private', 'run', 'ide-1.json'), [priv]), true, 'fallback: through a link')
+    assert.equal(await anyPriv(join(outside, 'a.kt'), [priv]), false, 'fallback: an unrelated file goes through')
+    assert.equal(await anyPriv(join(outside, 'dangling'), [priv]), false, 'fallback: an unjudgeable path outside every root goes through')
+    assert.equal(await anyPriv('/u/other/Library/Application Support/Monet/run/ide-1.json', []), true, 'fallback: the mac shape')
+    assert.equal(await anyPriv('/u/.local/share/MONET/run/x', []), true, 'fallback: the linux shape, any case')
+    assert.equal(await anyPriv('C:\\Users\\u\\AppData\\Roaming\\Monet\\run\\x', []), true, 'fallback: the windows shape')
+    assert.equal(await anyPriv('/x', [], ['~/Library/Application Support/Monet/run/x']), true, 'fallback: the raw spelling counts')
+    assert.equal(await anyPriv('/u/Library/Application Support/Monetary/x', []), false, 'fallback: a name that only starts the same')
   })
 })

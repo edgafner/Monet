@@ -1,5 +1,5 @@
 import { describe, test } from 'node:test'; import assert from 'node:assert/strict'
-import { claudeVersionOk } from '../../claude-plugin/hooks/lib/claudeVersion.ts'
+import { claudeVersionAtLeast, claudeVersionOk, TOOL_RUN_SINCE } from '../../claude-plugin/hooks/lib/claudeVersion.ts'
 
 describe('claudeVersion', () => {
   test('claude version floor 2.1.328', () => {
@@ -14,5 +14,10 @@ describe('claudeVersion', () => {
     assert.equal(claudeVersionOk('2.1.330-beta.1'), true)
     assert.equal(claudeVersionOk(''), false)
     assert.equal(claudeVersionOk('garbage'), false)
+    // tool.run exists from 2.1.326: below it the mod registers no tools.
+    assert.equal(claudeVersionAtLeast('2.1.325', TOOL_RUN_SINCE), false)
+    assert.equal(claudeVersionAtLeast('2.1.326', TOOL_RUN_SINCE), true)
+    assert.equal(claudeVersionAtLeast('2.1.327', TOOL_RUN_SINCE), true)
+    assert.equal(claudeVersionAtLeast('', TOOL_RUN_SINCE), false)
   })
 })

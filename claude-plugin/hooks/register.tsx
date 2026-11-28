@@ -3,16 +3,14 @@
 // to the session once, and serves `/monet`. The logic lives in lib/ and is tested there (connector/tests); `Io` is built here
 // from literal `$` calls. Every gating hook refuses when it fails.
 import type { EngineInterface, Register } from 'claude-code'
-import { MIN_CLAUDE_VERSION, claudeVersionOk } from './lib/claudeVersion.ts'
-import { guardTarget, guardedPaths } from './lib/guard.ts'
+import { MIN_CLAUDE_VERSION, TOOL_RUN_SINCE, claudeVersionAtLeast, claudeVersionOk } from './lib/claudeVersion.ts'
+import { candidatePrivateRoots, guardTarget, guardedPaths, inAnyPrivateRoot, osForUnknown, type GuardKnown } from './lib/guard.ts'
 import type { Io } from './lib/io.ts'
 import { Link, LinkError, NOT_REACHABLE, checkVersions } from './lib/link.ts'
 import { isInPrivateFolder, isInside, judgedLocation, osFamily, privateRoot, workRoot, type OsFamily } from './lib/paths.ts'
 import { ideLabel, pickIde, readRunFiles, type RunInfo } from './lib/runfiles.ts'
 import { linkOffText } from './lib/texts.ts'
 import { callTool } from './lib/wait.ts'
-
-const PREFIX = 'mcp__monet__'
 
 /**
  * How long one tool call follows its job: the compile limit (120 s) plus the quiet-IDE wait (10 s) and the load. A job still
@@ -26,11 +24,20 @@ const RESERVED = new Set(['tool', 'tool_use_id', 'agentId', 'requestMeta', 'cons
 const ADD_DIR_TEXT = 'Monet: Claude Code asks before each change under ~/.monet. To add that folder to this session, type `/add-dir ~/.monet`.'
 
 type Machine = { os: OsFamily; home: string; privateRoot: string; workRoot: string }
+
+/** The OS or the home folder cannot be told: the tools say so; the guard falls back to every place the private folder can be. */
+class UnknownMachine extends Error {}
 type Ours = { protocol: number; pluginVersion: string }
 type Outcome = { ok: boolean; text: string }
 
 // One session's state. The module's variables start over at a reload, and session.start resets them.
 let machine: Machine | undefined
+/**
+ * Our tools by the full name `$.tool.register` answered, to their tools.json name. The `tool.run` matcher is the regex
+ * `/^mcp__monet__/` (Global Constraints), which a person's own MCP server named `monet` would match too: a call whose name is not
+ * in this map is passed on untouched.
+ */
+let ourTools = new Map<string, string>()
 let ours: Ours | undefined
 let claudeVersion = ''
 let interactive = true
@@ -45,6 +52,7 @@ let addDirHintGiven = false
 
 function resetSession(isInteractive: boolean): void {
   machine = undefined
+  ourTools = new Map()
   ours = undefined
   claudeVersion = ''
   interactive = isInteractive
@@ -77,23 +85,41 @@ function ioOf($: EngineInterface): Io {
 
 const isSet = (v: string | undefined): v is string => v !== undefined && v.trim() !== ''
 
-/** The OS, the home folder and the two Monet folders; throws when the OS or the home folder cannot be told. */
+/**
+ * What can be told of the machine. The OS from `$.session.machine().sysname` (no program needed; `Windows_NT` on Windows), then
+ * `uname -s` (`$.process.run` is CLI only), then `APPDATA` as the sign of Windows; the home folder from HOME (USERPROFILE first on
+ * Windows). Either may stay unknown.
+ */
+async function knownOf($: EngineInterface): Promise<GuardKnown> {
+  const env = { APPDATA: await $.env.get('APPDATA'), XDG_DATA_HOME: await $.env.get('XDG_DATA_HOME') }
+  let sysname: string | undefined
+  try {
+    sysname = (await $.session.machine()).sysname
+  } catch {
+    sysname = undefined
+  }
+  if (!isSet(sysname)) {
+    try {
+      const r = await $.process.run(['uname', '-s'], { timeoutMs: 5_000 })
+      if (r.exitCode === 0) sysname = r.stdout
+    } catch {
+      sysname = undefined
+    }
+  }
+  const os = isSet(sysname) ? osFamily(sysname) : isSet(env.APPDATA) ? osFamily('win32') : undefined
+  const homeVar = await $.env.get('HOME')
+  const profile = await $.env.get('USERPROFILE')
+  const home = os === 'windows' ? (isSet(profile) ? profile : homeVar) : isSet(homeVar) ? homeVar : os === undefined ? profile : undefined
+  return { os, home: isSet(home) ? home : undefined, env }
+}
+
+/** The OS, the home folder and the two Monet folders (kept for the session once known); UnknownMachine when either cannot be told. */
 async function machineOf($: EngineInterface): Promise<Machine> {
   if (machine !== undefined) return machine
-  const appData = await $.env.get('APPDATA')
-  let os: OsFamily
-  try {
-    const r = await $.process.run(['uname', '-s'], { timeoutMs: 5_000 })
-    if (r.exitCode !== 0 || r.stdout.trim() === '') throw new Error('uname gave nothing')
-    os = osFamily(r.stdout)
-  } catch {
-    if (!isSet(appData)) throw new Error('Monet: cannot tell which system this is')
-    os = osFamily('win32')
-  }
-  const home = os === 'windows' ? ((await $.env.get('USERPROFILE')) ?? (await $.env.get('HOME'))) : await $.env.get('HOME')
-  if (!isSet(home)) throw new Error('Monet: cannot tell the home folder')
-  const env = { APPDATA: appData, XDG_DATA_HOME: await $.env.get('XDG_DATA_HOME') }
-  machine = { os, home, privateRoot: privateRoot(os, env, home), workRoot: workRoot(os, home) }
+  const k = await knownOf($)
+  if (k.os === undefined) throw new UnknownMachine('Monet: cannot tell which system this is (no system name, no uname), so it cannot find the IDE.')
+  if (k.home === undefined) throw new UnknownMachine('Monet: cannot tell the home folder (HOME is not set), so it cannot find the IDE.')
+  machine = { os: k.os, home: k.home, privateRoot: privateRoot(k.os, k.env, k.home), workRoot: workRoot(k.os, k.home) }
   return machine
 }
 
@@ -130,8 +156,11 @@ async function candidatesOf($: EngineInterface, io: Io, m: Machine): Promise<{ l
  * different IDE, never the same request again); a refusal or a version mismatch ends the search with its text.
  */
 async function linkFor($: EngineInterface, io: Io, m: Machine): Promise<{ link: Link } | Outcome> {
-  const { list } = await candidatesOf($, io, m)
-  if (list.length === 0) return { ok: false, text: linkOffText('no-ide') }
+  const { list: found } = await candidatesOf($, io, m)
+  if (found.length === 0) return { ok: false, text: linkOffText('no-ide') }
+  // The IDE this session is linked to stays first while it answers; the others are tried only when it does not.
+  const linked = found.find((r) => keyOf(r) === linkedKey)
+  const list = linked === undefined ? found : [linked, ...found.filter((r) => r !== linked)]
   const session = await $.session.id()
   for (const run of list) {
     const link = new Link(io, run, session)
@@ -161,18 +190,37 @@ async function linkFor($: EngineInterface, io: Io, m: Machine): Promise<{ link: 
 
 async function serve($: EngineInterface, name: string, input: Record<string, unknown>): Promise<Outcome> {
   if (!claudeVersionOk(claudeVersion)) return { ok: false, text: tooOldText() }
-  const m = await machineOf($)
+  let m: Machine
+  try {
+    m = await machineOf($)
+  } catch (e) {
+    if (e instanceof UnknownMachine) return { ok: false, text: e.message }
+    throw e
+  }
   const io = ioOf($)
   const linked = await linkFor($, io, m)
   if (!('link' in linked)) return linked
   try {
     const text = await callTool(linked.link, name, input, (await io.now()) + CALL_DEADLINE_MS, { root: m.workRoot, os: m.os })
-    if (addDir === 'not-yet') addDir = interactive ? 'wanted' : 'not-added'
+    if (addDir === 'not-yet') addDir = interactive ? 'wanted' : (await workFolderAllowed($, m)) ? 'added' : 'not-added'
     return { ok: true, text }
   } catch (e) {
     if (!(e instanceof LinkError)) throw e
     if (e.kind === 'not-reachable') linkedKey = undefined
     return { ok: false, text: e.message.startsWith(NOT_REACHABLE) ? e.message : `Monet: ${e.message}` }
+  }
+}
+
+/**
+ * Whether Claude may already read in the work folder (it was added before, or a rule allows it): then neither the offer nor
+ * the "type /add-dir" text is needed. A check that fails counts as no.
+ */
+async function workFolderAllowed($: EngineInterface, m: Machine): Promise<boolean> {
+  try {
+    const probe = `${m.workRoot}${m.os === 'windows' ? '\\' : '/'}customizations`
+    return (await $.tool.check({ tool: 'Read', input: { file_path: probe } })).decision === 'allow'
+  } catch {
+    return false
   }
 }
 
@@ -186,7 +234,13 @@ function withAddDirHint(text: string): string {
 /** `/monet [n]`: the link's state, the IDEs found (best first), and with `n` the IDE to use. */
 async function monetCommand($: EngineInterface, args: string): Promise<string> {
   if (!claudeVersionOk(claudeVersion)) return tooOldText()
-  const m = await machineOf($)
+  let m: Machine
+  try {
+    m = await machineOf($)
+  } catch (e) {
+    if (e instanceof UnknownMachine) return e.message
+    throw e
+  }
   const io = ioOf($)
   const lines: string[] = []
   const n = args.trim() === '' ? undefined : Number(args.trim())
@@ -225,20 +279,25 @@ export const register: Register = (on) => {
         // Nothing can be drawn here; the tools and /monet say it too.
       }
     }
-    try {
-      const defs = JSON.parse(await $.fs.read(`${$.plugin.root}/tools.json`)) as { tools?: unknown }
-      for (const t of Array.isArray(defs.tools) ? defs.tools : []) {
-        const tool = t as { name?: unknown; description?: unknown; inputSchema?: unknown }
-        if (typeof tool.name !== 'string' || typeof tool.description !== 'string') continue
-        const inputSchema = tool.inputSchema !== null && typeof tool.inputSchema === 'object' ? (tool.inputSchema as Record<string, unknown>) : undefined
-        try {
-          await $.tool.register({ name: tool.name, description: tool.description, inputSchema, isDeferred: false })
-        } catch {
-          // One tool that cannot be registered does not keep the others out.
+    // Below 2.1.326 there is no tool.run, so nothing could answer the tools: none are registered, and /monet says the minimum.
+    if (claudeVersionAtLeast(claudeVersion, TOOL_RUN_SINCE)) {
+      try {
+        const defs = JSON.parse(await $.fs.read(`${$.plugin.root}/tools.json`)) as { tools?: unknown }
+        for (const t of Array.isArray(defs.tools) ? defs.tools : []) {
+          const tool = t as { name?: unknown; description?: unknown; inputSchema?: unknown }
+          if (typeof tool.name !== 'string' || typeof tool.description !== 'string') continue
+          const inputSchema = tool.inputSchema !== null && typeof tool.inputSchema === 'object' ? (tool.inputSchema as Record<string, unknown>) : undefined
+          try {
+            // The full name it answers (`mcp__monet__<name>`) is what tool.run is matched against below.
+            const { tool: full } = await $.tool.register({ name: tool.name, description: tool.description, inputSchema, isDeferred: false })
+            ourTools.set(full, tool.name)
+          } catch {
+            // One tool that cannot be registered does not keep the others out.
+          }
         }
+      } catch {
+        // tools.json unreadable: no tools; /monet still answers.
       }
-    } catch {
-      // tools.json unreadable: no tools; /monet still answers.
     }
     try {
       await $.command.register({ name: 'monet', description: 'Monet: the link to the IDE, and which IDE to use', argumentHint: '[IDE number]' })
@@ -248,39 +307,59 @@ export const register: Register = (on) => {
     return started
   })
 
-  // Answered only here, after Claude Code's permission check (spec §7.3).
-  on('tool.run', { tool: /^mcp__monet__/ }, async ($, e) => {
-    const name = String(e.tool).slice(PREFIX.length)
-    const input: Record<string, unknown> = {}
-    for (const [k, v] of Object.entries(e)) if (!RESERVED.has(k)) input[k] = v
-    const outcome = await serve($, name, input)
-    const text = withAddDirHint(outcome.text)
-    return outcome.ok ? { result: text } : { deny: text }
-  }).catch(() => ({ deny: 'Monet connector error' }))
-
-  // Claude's file tools never reach the private folder (run files with the token). Grep and Glob stay in the list: absent from
-  // some builds' tool tables, present in others, so the names are not checked against this build's table (`as never[]`).
-  on('tool.call', { tool: ['Read', 'Write', 'Edit', 'NotebookEdit', 'Grep', 'Glob'] as never[] }, async ($, e, next) => {
+  // Claude's file tools never reach the private folder (run files with the token). Registered before the tools are served.
+  // Grep and Glob stay in the list although this machine's generated tool types (claude-code-tools) lack them (findings
+  // §18.12): other builds have them. Only those two names are cast, so the other four are still checked against the types.
+  on('tool.call', { tool: ['Read', 'Write', 'Edit', 'NotebookEdit', 'Grep' as never, 'Glob' as never] }, async ($, e, next) => {
     const call = e as unknown as Record<string, unknown>
     const paths = guardedPaths(call)
     if (paths.length > 0) {
-      const m = await machineOf($)
       const io = ioOf($)
       const cwd = await $.session.cwd()
-      for (const raw of paths) {
-        const p = guardTarget(raw, m.home, cwd, m.os)
-        if (await isInPrivateFolder(io, m.privateRoot, p, m.os)) {
-          const where = await judgedLocation(io, p, m.os)
-          return {
-            deny: where === null
-              ? `Monet: ${String(call.tool)} refused: where ${raw} leads cannot be told, so it counts as outside what Monet allows.`
-              : `Monet: ${String(call.tool)} refused: ${raw} is in Monet's private folder (${m.privateRoot}), which holds the link's token.`,
+      let m: Machine | undefined
+      try {
+        m = await machineOf($)
+      } catch (err) {
+        if (!(err instanceof UnknownMachine)) throw err
+      }
+      if (m !== undefined) {
+        for (const raw of paths) {
+          const p = guardTarget(raw, m.home, cwd, m.os)
+          if (await isInPrivateFolder(io, m.privateRoot, p, m.os)) {
+            const where = await judgedLocation(io, p, m.os)
+            return {
+              deny: where === null
+                ? `Monet: ${String(call.tool)} refused: where ${raw} leads cannot be told, so it counts as outside what Monet allows.`
+                : `Monet: ${String(call.tool)} refused: ${raw} is in Monet's private folder (${m.privateRoot}), which holds the link's token.`,
+            }
+          }
+        }
+      } else {
+        const k = await knownOf($)
+        // The system or home folder cannot be told: refuse only where the private folder can be, let every other path through.
+        const roots = candidatePrivateRoots(k)
+        for (const raw of paths) {
+          const os = k.os ?? osForUnknown(raw)
+          const p = guardTarget(raw, k.home ?? '', cwd, os)
+          if (await inAnyPrivateRoot(io, roots, p, [raw], os)) {
+            return { deny: `Monet: ${String(call.tool)} refused: ${raw} may be in Monet's private folder, which holds the link's token (the system or home folder could not be told, so every place it can be is refused).` }
           }
         }
       }
     }
     return next(e)
   }).catch(($, e, next) => (next.called ? next(e) : { deny: 'Monet: the private-folder guard failed, so this call is refused.' }))
+
+  // Our tools are answered only here, after Claude Code's permission check (spec §7.3).
+  on('tool.run', { tool: /^mcp__monet__/ }, async ($, e, next) => {
+    const name = ourTools.get(String(e.tool))
+    if (name === undefined) return next(e)
+    const input: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(e)) if (!RESERVED.has(k)) input[k] = v
+    const outcome = await serve($, name, input)
+    const text = withAddDirHint(outcome.text)
+    return outcome.ok ? { result: text } : { deny: text }
+  }).catch(() => ({ deny: 'Monet connector error' }))
 
   // The work-folder offer: `/add-dir` rejects inside tool.run, so it starts here, after the turn, not awaited (findings §18.16).
   on('turn.complete', async ($, e, next) => {
@@ -289,15 +368,19 @@ export const register: Register = (on) => {
       addDir = 'asked'
       try {
         const m = await machineOf($)
-        // Resolves `{}` whether the person adds the folder or not: classic.DirectoryAdded says which.
-        void $.command.run({ command: 'add-dir', args: m.workRoot }).then(
-          () => {
-            if (addDir === 'asked') addDir = 'not-added'
-          },
-          () => {
-            if (addDir === 'asked') addDir = 'not-added'
-          },
-        )
+        if (await workFolderAllowed($, m)) {
+          addDir = 'added'
+        } else {
+          // Resolves `{}` whether the person adds the folder or not: classic.DirectoryAdded says which.
+          void $.command.run({ command: 'add-dir', args: m.workRoot }).then(
+            () => {
+              if (addDir === 'asked') addDir = 'not-added'
+            },
+            () => {
+              if (addDir === 'asked') addDir = 'not-added'
+            },
+          )
+        }
       } catch {
         addDir = 'not-added'
       }

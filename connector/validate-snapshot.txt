@@ -6,14 +6,20 @@ Validating plugin manifest: <repo>/claude-plugin/.claude-plugin/plugin.json
 
 Validating hooks: <repo>/claude-plugin/hooks/hooks.json
 
-  ❯ ./register.tsx hooks: session.start, tool.run{tool=/"^mcp__monet__"/}, tool.call{tool=Read|Write|Edit|NotebookEdit|Grep|Glob}, turn.complete, classic.DirectoryAdded, command.run{command=monet}
+  ❯ ./register.tsx hooks: session.start, tool.call{tool=Read|Write|Edit|NotebookEdit|Grep|Glob}, tool.run{tool=/"^mcp__monet__"/}, turn.complete, classic.DirectoryAdded, command.run{command=monet}
   ❯ ./register.tsx answers its own command: command.run{command=monet}
-  ❯ ./register.tsx gating hook with .catch: tool.run{tool=/"^mcp__monet__"/}
   ❯ ./register.tsx gating hook with .catch: tool.call{tool=Read|Write|Edit|NotebookEdit|Grep|Glob}
+  ❯ ./register.tsx gating hook with .catch: tool.run{tool=/"^mcp__monet__"/}
   ❯ ./register.tsx gating hook with .catch: classic.DirectoryAdded
-  ❯ ./register.tsx calls: $.clock.now (via ioOf), $.clock.sleep (via ioOf), $.command.register, $.command.run, $.env.get (via machineOf), $.fs.exists (via ioOf), $.fs.list (via ioOf), $.fs.read, $.fs.stat (via ioOf), $.http.fetch (via ioOf), $.process.run (via machineOf), $.session.cwd, $.session.id (via linkFor), $.session.version, $.tool.register, $.ui.toast
+  ❯ ./register.tsx calls: $.clock.now (via ioOf), $.clock.sleep (via ioOf), $.command.register, $.command.run, $.env.get (via knownOf), $.fs.exists (via ioOf), $.fs.list (via ioOf), $.fs.read, $.fs.stat (via ioOf), $.http.fetch (via ioOf), $.process.run (via knownOf), $.session.cwd, $.session.id (via linkFor), $.session.machine (via knownOf), $.session.version, $.tool.check (via workFolderAllowed), $.tool.register, $.ui.toast
   ❯ ./register.tsx env writes: nothing
   ❯ ./register.tsx env reads: APPDATA, HOME, USERPROFILE, XDG_DATA_HOME
+
+Validating hooks: <repo>/claude-plugin/hooks/lib/guard.ts
+
+⚠ Found 1 warning:
+
+  ❯ line 2, column 70: error TS5097: An import path can only end with a '.ts' extension when 'allowImportingTsExtensions' is enabled.
 
 Validating hooks: <repo>/claude-plugin/hooks/lib/link.ts
 
@@ -49,8 +55,8 @@ Validating hooks: <repo>/claude-plugin/hooks/register.tsx
 
 ⚠ Found 7 warnings:
 
-  ❯ line 6, column 53: error TS5097: An import path can only end with a '.ts' extension when 'allowImportingTsExtensions' is enabled.
-  ❯ line 7, column 43: error TS5097: An import path can only end with a '.ts' extension when 'allowImportingTsExtensions' is enabled.
+  ❯ line 6, column 91: error TS5097: An import path can only end with a '.ts' extension when 'allowImportingTsExtensions' is enabled.
+  ❯ line 7, column 115: error TS5097: An import path can only end with a '.ts' extension when 'allowImportingTsExtensions' is enabled.
   ❯ line 9, column 63: error TS5097: An import path can only end with a '.ts' extension when 'allowImportingTsExtensions' is enabled.
   ❯ line 10, column 109: error TS5097: An import path can only end with a '.ts' extension when 'allowImportingTsExtensions' is enabled.
   ❯ line 11, column 63: error TS5097: An import path can only end with a '.ts' extension when 'allowImportingTsExtensions' is enabled.
