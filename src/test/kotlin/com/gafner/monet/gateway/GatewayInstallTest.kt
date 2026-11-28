@@ -1,0 +1,178 @@
+package com.gafner.monet.gateway
+
+import com.gafner.monet.store.CustomizationId
+import com.gafner.monet.testing.MonetLightTestCase
+import com.gafner.monet.testing.TestPluginJars
+import com.intellij.ide.plugins.DisabledPluginsState
+import com.intellij.ide.plugins.PluginEnabler
+import com.intellij.ide.plugins.PluginInstaller
+import com.intellij.ide.plugins.PluginManagerCore
+import com.intellij.ide.plugins.PluginXmlPathResolver
+import com.intellij.ide.plugins.loadDescriptor
+import com.intellij.openapi.application.EDT
+import com.intellij.openapi.application.PathManager
+import com.intellij.openapi.extensions.PluginId
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.nio.file.Files
+import java.nio.file.Path
+import kotlin.io.path.exists
+import kotlin.io.path.readBytes
+import kotlin.test.assertContains
+import kotlin.test.assertContentEquals
+import kotlin.test.assertIs
+
+/**
+ * The proof spec §11 asks for before anything else is built on §6.1: an INSTALLED customization is replaced live (uninstall v1,
+ * install v2 with the same jar file name, v2's code runs), also while a v1 class is still held. v1, v2 and v3 all carry the file
+ * name `monet-<hash12>.jar`.
+ */
+class GatewayInstallTest : MonetLightTestCase() {
+  private lateinit var jars: TestPluginJars
+  private lateinit var v1: Path
+  private lateinit var v2: Path
+  private lateinit var v3: Path
+
+  override fun setUp() {
+    super.setUp()
+    testPluginIds += listOf(ID, FRESH.pluginId, OTHER.pluginId)
+    jars = TestPluginJars(tmpHome.resolve("jars"))
+    v1 = jars.customization(CID, "1")
+    v2 = jars.customization(CID, "2")
+    v3 = jars.customization(CID, "3")
+  }
+
+  fun testReadDescriptorOfBuiltJar() {
+    val info = gw.readDescriptor(v1)!!
+    assertEquals(ID, info.id)
+    assertEquals("1", info.version)
+    assertContains(info.extensionNames, "com.intellij.notificationGroup")
+  }
+
+  fun testInstallsAndLoadsFreshJar() {
+    run {
+      assertEquals(InstallResult.Loaded, gw.installAndLoad(v1))
+      assertEquals("1", callV())
+    }
+  }
+
+  fun testReplacesInstalledVersionLive() {
+    run {
+      assertEquals(InstallResult.Loaded, gw.installAndLoad(v1))
+      val p = gw.installedJar(ID)!!
+      val cl1 = gw.classLoaderOf(ID)
+      assertEquals(UninstallResult.UNINSTALLED, gw.uninstall(ID))
+      assertFalse(p.exists())
+      assertNull(gw.loaded(ID))
+      assertEquals(InstallResult.Loaded, gw.installAndLoad(v2))
+      assertEquals("2", callV())
+      assertNotSame(cl1, gw.classLoaderOf(ID))
+      assertEquals("2", gw.loaded(ID)!!.version)
+      assertEquals(UninstallResult.UNINSTALLED, gw.uninstall(ID))
+      assertEquals(InstallResult.Loaded, gw.installAndLoad(v3))
+      assertEquals("3", callV())
+      assertEquals("3", gw.loaded(ID)!!.version)
+    }
+  }
+
+  fun testReplacesWhileOldClassloaderIsHeld() {
+    run {
+      assertEquals(InstallResult.Loaded, gw.installAndLoad(v1))
+      val held = gw.classLoaderOf(ID)!!.loadClass("t.V")
+      assertEquals(UninstallResult.UNINSTALLED, gw.uninstall(ID))
+      assertEquals(InstallResult.Loaded, gw.installAndLoad(v2))
+      assertEquals("2", callV())
+      assertEquals("1", held.getMethod("v").invoke(null))
+    }
+  }
+
+  fun testInstallWhileOldLoadedRefusesWithoutTouchingTheJar() {
+    run {
+      assertEquals(InstallResult.Loaded, gw.installAndLoad(v1))
+      val before = gw.installedJar(ID)!!.readBytes()
+      assertIs<InstallResult.NeedsRestart>(gw.installAndLoad(v2))
+      assertContentEquals(before, gw.installedJar(ID)!!.readBytes())
+      assertEquals("1", callV())
+      // Still loaded but disabled on disk (pending a restart): the disabled branch must not copy over the open jar either.
+      DisabledPluginsState.setEnabledState(setOf(PluginId.getId(ID)), false)
+      assertIs<InstallResult.NeedsRestart>(gw.installAndLoad(v2))
+      assertContentEquals(before, gw.installedJar(ID)!!.readBytes())
+      // Its uninstall leaves no stale descriptor in the IDE's plugin set, and the id stays disabled.
+      assertEquals(UninstallResult.UNINSTALLED, gw.uninstall(ID))
+      assertNull(PluginManagerCore.getPlugin(PluginId.getId(ID)))
+      assertNull(gw.installedJar(ID))
+      assertTrue(gw.isDisabled(ID))
+    }
+  }
+
+  fun testDisabledIdIsCopiedNotLoaded() {
+    run {
+      assertEquals(InstallResult.Loaded, gw.installAndLoad(v1))
+      assertEquals(UninstallResult.UNINSTALLED, gw.uninstall(ID))
+      DisabledPluginsState.setEnabledState(setOf(PluginId.getId(ID)), false)
+      assertEquals(InstallResult.Disabled, gw.installAndLoad(v2))
+      assertNull(gw.loaded(ID))
+      assertTrue(gw.installedJar(ID)!!.exists())
+      assertTrue(gw.isDisabled(ID))
+    }
+  }
+
+  /**
+   * An id that was never installed, disabled first, then handed straight to the platform's install call (not the gateway, which
+   * never calls the platform for a disabled id). Pins what 263.8311.100 does, so a platform change shows up here: the call
+   * returns false (restart), nothing is loaded, the jar is left in the plugins folder, and the disabled flag is DROPPED anyway.
+   * The load is refused because the actual context still has the id disabled ("was expected to be loaded but was excluded: ...
+   * is marked disabled"), and `PluginInstaller` then enables it regardless of the result.
+   */
+  fun testFreshDisabledIdBehaviourIsPinned() {
+    run {
+      val jar = jars.customization(FRESH, "1")
+      val id = PluginId.getId(FRESH.pluginId)
+      DisabledPluginsState.setEnabledState(setOf(id), false)
+      assertTrue(PluginEnabler.HEADLESS.isDisabled(id))
+      val descriptor = loadDescriptor(jar, false, PluginXmlPathResolver.DEFAULT_PATH_RESOLVER)!!
+      val result = withContext(Dispatchers.EDT) { PluginInstaller.installAndLoadDynamicPlugin(jar, descriptor) }
+      val loaded = PluginManagerCore.isLoaded(id)
+      val disabled = PluginEnabler.HEADLESS.isDisabled(id)
+      val copied = Files.isRegularFile(PathManager.getPluginsDir().resolve(FRESH.jarName))
+      assertEquals("result, loaded, disabled, copied", listOf(false, false, false, true), listOf(result, loaded, disabled, copied))
+    }
+  }
+
+  fun testReasonForComponents() {
+    val jar = jars.customization(OTHER, "1", extraXml = "<application-components><component><implementation-class>t.V</implementation-class></component></application-components>")
+    assertContains(gw.reasonCannotLoad(jar)!!, "component", ignoreCase = true)
+  }
+
+  /**
+   * `com.intellij.projectIndexesWarmupSupport` is the first extension point without `dynamic="true"` in the 2026.3.1 (263.8311.100)
+   * `lib/` jar descriptors (`lib/intellij.idea.ultimate.customization.jar`, `META-INF/plugin.xml`).
+   */
+  fun testReasonForNonDynamicExtensionPoint() {
+    val jar = jars.customization(OTHER, "1", extraXml = """<extensions defaultExtensionNs="com.intellij"><projectIndexesWarmupSupport implementation="t.V"/></extensions>""")
+    assertContains(gw.reasonCannotLoad(jar)!!, "uses non-dynamic extension point 'com.intellij.projectIndexesWarmupSupport' from module intellij.platform.warmup")
+  }
+
+  fun testInstalledCustomizationsListsUnloadedJars() {
+    run {
+      assertEquals(InstallResult.Loaded, gw.installAndLoad(v1))
+      assertEquals(UninstallResult.UNINSTALLED, gw.uninstall(ID))
+      copyIntoPluginsDir(v2)
+      assertNull(gw.loaded(ID))
+      assertEquals(listOf(ID), gw.installedCustomizations().map { it.id })
+    }
+  }
+
+  private fun callV(): String = gw.classLoaderOf(ID)!!.loadClass("t.V").getMethod("v").invoke(null) as String
+
+  private fun copyIntoPluginsDir(jar: Path) {
+    Files.copy(jar, PathManager.getPluginsDir().resolve(jar.fileName))
+  }
+
+  private companion object {
+    val CID: CustomizationId = CustomizationId.parse("gateway-proof")!!
+    val ID: String = CID.pluginId
+    val FRESH: CustomizationId = CustomizationId.parse("gateway-fresh-disabled")!!
+    val OTHER: CustomizationId = CustomizationId.parse("gateway-reasons")!!
+  }
+}

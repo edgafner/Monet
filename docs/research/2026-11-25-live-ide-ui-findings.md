@@ -788,6 +788,59 @@ Jonathan approved this proof at 10:02 and closed RustRover at 10:04. Expected: M
   folder restores the prior state. Settings → Plugins was not opened (no UI clicks); the "Loaded custom plugins"
   line stands for it.
 
+### 18.20 Live replace of an installed customization (2026-11-28, light tests on IU 263.8311.100)
+
+Spec §11's first proof, kept in the repo as `src/test/kotlin/com/gafner/monet/gateway/GatewayInstallTest.kt` (through
+`Platform263Gateway`). Each jar is built in the test: `META-INF/plugin.xml` with
+`<plugin id="com.intellij.modules.platform"/>`, a `notificationGroup` extension, and a Java class `t.V` whose
+`v()` returns the version. **v1, v2 and v3 have the same file name** `monet-037dbee7e64e.jar` and go into the test
+sandbox's plugins folder (`.intellijPlatform/sandbox/Monet/IU-2026.3.1/plugins-test`, checked by `SandboxGuardTest`).
+Command: `./gradlew :test --no-scan --tests '*GatewayInstallTest*'` → 10 tests, 0 failures.
+
+- **Replace an installed version live: yes** (`testReplacesInstalledVersionLive`). Install v1 → `v()` = "1".
+  `PluginInstaller.uninstallDynamicPlugin` returns true, the jar is gone, the plugin is no longer loaded. Install v2
+  (same file name) → loaded, `v()` = "2", a different class loader, descriptor version "2". Uninstall again, install
+  v3 → `v()` = "3". The log shows the platform takes the plugin out of its plugin set on
+  each unload ("Following plugins will be removed from context completely: … (com.gafner.monet.c.037dbee7e64e, 1)").
+  In the log, v1 load → v1 unload → v2 load is about 0.3 s in all (timestamps 4899, 5032–5053, 5202 ms).
+- **Replace while a v1 class is still held: yes** (`testReplacesWhileOldClassloaderIsHeld`). The test keeps
+  `Class t.V` of v1, uninstalls, installs v2: the new loader answers "2" and the held v1 class still answers "1".
+  Same result as the §13 spike, now for an installed jar of the same name.
+- **Installing while the old version is loaded** is refused by the gateway itself, without calling the platform
+  (the platform's `installAndLoadDynamicPlugin` copies the new jar over the open one before it notices the old
+  version is loaded). The installed jar's bytes stay unchanged and v1 keeps running. The same holds when the loaded
+  version has been disabled on disk.
+- **Disabled id (installed before, then disabled):** the gateway only copies the jar into the plugins folder; nothing
+  loads and the id stays disabled.
+- **`testFreshDisabledIdBehaviourIsPinned` (id never installed, disabled first, the platform call directly): not what
+  the plan expected.** 263.8311.100 returns **false** (restart), loads **nothing**, leaves the jar in the plugins
+  folder, and still **drops the disabled flag**. The log: "new plugins state did not meet expectations: … was
+  expected to be loaded but was excluded: … is marked disabled", then "Marking plugins 'enabled': [….615b7767eb16]
+  (applied)". `PluginInstaller` (behind `plugins.drop-disabled-flag-of-uninstalled-plugins`, default true) calls
+  `DynamicPlugins.loadPlugin` with the actual context, which still has the id disabled, and enables it whatever the
+  result. That is why the gateway never hands a disabled id to the platform.
+- **New finding: uninstalling a loaded plugin that is disabled on disk leaves a stale descriptor.**
+  `uninstallDynamicPlugin` unloads it and deletes the jar (returns true), but the unload removes a plugin from the
+  plugin set only when it is not disabled, so `PluginManagerCore.getPlugin(id)` still returns the old descriptor.
+  Once the id is enabled again, a fresh install of the same id sits beside that stale descriptor, and the next unload
+  fails with "was expected not to be loaded but was included in the module graph" (restart needed). Seen first as
+  test pollution across tests. The gateway now enables such an id for the uninstall and disables it again
+  afterwards; `testInstallWhileOldLoadedRefusesWithoutTouchingTheJar` asserts no descriptor remains. The test
+  `tearDown` re-enables test ids before uninstalling. Still open (Task 14): a customization that the IDE found
+  disabled **at startup** is in the plugin set but not loaded; its uninstall only deletes the jar, and the same
+  stale-descriptor collision would follow an enable plus install in that session.
+- **Reasons the IDE gives** (`DynamicPlugins.validateCanLoadWithoutRestart`): for components, "… cannot be dynamically
+  loaded/unloaded because it declares components: …". For a non-dynamic extension point: the first extension point
+  without `dynamic="true"` in the 2026.3.1 `lib/` jar descriptors is `com.intellij.projectIndexesWarmupSupport`
+  (`lib/intellij.idea.ultimate.customization.jar`, `META-INF/plugin.xml`), and the reason is "plugin 'Customization:
+  test gateway-reasons' (com.gafner.monet.c.d06bb7cb0f35, 1) cannot be loaded/unloaded dynamically because it uses
+  non-dynamic extension point 'com.intellij.projectIndexesWarmupSupport' from module intellij.platform.warmup."
+- The startup script that `PluginInstaller.installAfterRestart` writes is still `action.script` in
+  `PathManager.getStartupScriptDir()` (`StartupActionScriptManager.ACTION_SCRIPT_FILE`, checked with `javap` on
+  `lib/intellij.platform.ide.impl.jar` of 263.8311.100). The test `tearDown` deletes it.
+- **Result: §6.1 stands.** Customizations are installed into the IDE's plugins folder and replaced live under the
+  same jar name. Loading from our own folder is not needed.
+
 ---
 
 ## Sources

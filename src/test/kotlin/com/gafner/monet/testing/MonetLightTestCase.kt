@@ -6,8 +6,10 @@ import com.intellij.ide.plugins.PluginMainDescriptor
 import com.intellij.ide.plugins.PluginEnabler
 import com.intellij.ide.plugins.PluginManagerCore
 import com.intellij.openapi.application.ApplicationManager
+import com.gafner.monet.gateway.Platform263Gateway
 import com.gafner.monet.store.MonetPaths
 import com.gafner.monet.store.MonetPathsService
+import com.intellij.ide.startup.StartupActionScriptManager
 import com.intellij.openapi.application.PathManager
 import com.intellij.openapi.components.service
 import com.intellij.openapi.extensions.PluginId
@@ -30,7 +32,7 @@ import kotlin.time.Duration.Companion.seconds
  * - Paths are rooted in [tmpHome], never in the real `~/.monet` or the real private folder.
  * - Every plugin id a test installs goes into [testPluginIds], so [tearDown] can unload it.
  *
- * Minimal on purpose: later tasks extend it (temp paths for the services, the platform gateway, waiting helpers).
+ * Later tasks extend it (waiting helpers).
  */
 @OptIn(ExperimentalPathApi::class)
 abstract class MonetLightTestCase : BasePlatformTestCase() {
@@ -39,6 +41,9 @@ abstract class MonetLightTestCase : BasePlatformTestCase() {
 
   /** Ids of the customization plugins this test installed; [tearDown] uninstalls those that are still loaded. */
   protected val testPluginIds: MutableSet<String> = linkedSetOf()
+
+  /** A fresh gateway per test, so its in-memory staged list dies with the test. */
+  protected val gw: Platform263Gateway = Platform263Gateway()
 
   // The body runs in `timeoutRunBlocking`, which must not be called on the EDT: a light test blocks its own thread while
   // the coroutines it starts need the EDT (that is a deadlock).
@@ -52,31 +57,21 @@ abstract class MonetLightTestCase : BasePlatformTestCase() {
   }
 
   override fun tearDown() {
-    // Platform calls only, and always: a failing test must not leave a loaded plugin, a jar or a restart flag for the next test.
-    // Each step is guarded by its own try/finally, so one failing step does not skip the others. ProcessCanceledException and
-    // CancellationException are never caught here, so they pass through untouched.
-    try {
-      uninstallLoadedTestPlugins()
-    }
-    finally {
-      try {
-        deleteTestJarsFromPluginsDir()
-      }
-      finally {
-        try {
-          PluginEnabler.HEADLESS.enableById(testPluginIds.map { PluginId.getId(it) }.toSet())
-          InstalledPluginsState.getInstance().isRestartRequired = false
-        }
-        finally {
-          try {
-            if (this::tmpHome.isInitialized) tmpHome.deleteRecursively()
-          }
-          finally {
-            super.tearDown()
-          }
-        }
-      }
-    }
+    // Platform calls only, and always: a failing test must not leave a loaded plugin, a jar, a startup script or a restart flag
+    // for the next test. Every step runs even when an earlier one failed; the first failure is rethrown at the end with the later
+    // ones attached as suppressed, so none of them hides another. ProcessCanceledException and CancellationException are rethrown
+    // like any other failure, never swallowed.
+    val failures = Failures()
+    // Re-enable first: 263 unloads a loaded plugin that is disabled on disk but keeps its descriptor in the plugin set, and that
+    // stale descriptor breaks the next test that installs the same id.
+    failures.step { PluginEnabler.HEADLESS.enableById(testPluginIds.map { PluginId.getId(it) }.toSet()) }
+    for (id in testPluginIds) failures.step { uninstallIfLoaded(id) }
+    failures.step { deleteTestJarsFromPluginsDir() }
+    failures.step { Files.deleteIfExists(PathManager.getStartupScriptDir().resolve(StartupActionScriptManager.ACTION_SCRIPT_FILE)) }
+    failures.step { InstalledPluginsState.getInstance().isRestartRequired = false }
+    failures.step { if (this::tmpHome.isInitialized) tmpHome.deleteRecursively() }
+    failures.step { super.tearDown() }
+    failures.rethrow()
   }
 
   /** Runs [body] with a 60 s limit. Unit only: a test method must not return a value (see the class comment). */
@@ -90,19 +85,37 @@ abstract class MonetLightTestCase : BasePlatformTestCase() {
   /** The class loader of our plugin. */
   protected fun ourPluginClassLoader(): ClassLoader = PluginManagerCore.getPlugin(OUR_PLUGIN_ID)!!.pluginClassLoader!!
 
-  private fun uninstallLoadedTestPlugins() {
-    for (id in testPluginIds) {
-      val descriptor = PluginManagerCore.getPlugin(PluginId.getId(id)) as? PluginMainDescriptor ?: continue
-      if (!PluginManagerCore.isLoaded(descriptor.pluginId)) continue
-      // The uninstall must run on the EDT; the test thread itself is not it (runInDispatchThread is false).
-      ApplicationManager.getApplication().invokeAndWait { PluginInstaller.uninstallDynamicPlugin(descriptor) }
-    }
+  private fun uninstallIfLoaded(id: String) {
+    val descriptor = PluginManagerCore.getPlugin(PluginId.getId(id)) as? PluginMainDescriptor ?: return
+    if (!PluginManagerCore.isLoaded(descriptor.pluginId)) return
+    // The uninstall must run on the EDT; the test thread itself is not it (runInDispatchThread is false).
+    ApplicationManager.getApplication().invokeAndWait { PluginInstaller.uninstallDynamicPlugin(descriptor) }
   }
 
   private fun deleteTestJarsFromPluginsDir() {
     val pluginsDir = PathManager.getPluginsDir()
     if (!pluginsDir.exists()) return
     Files.newDirectoryStream(pluginsDir, "monet-*.jar").use { jars -> jars.forEach(Files::deleteIfExists) }
+  }
+
+  /** Runs every step; keeps the first failure and attaches the later ones to it. */
+  private class Failures {
+    private var first: Throwable? = null
+
+    fun step(block: () -> Unit) {
+      try {
+        block()
+      }
+      catch (t: Throwable) {
+        // Rethrown by rethrow() below, cancellation included: nothing is swallowed.
+        val earlier = first
+        if (earlier == null) first = t else earlier.addSuppressed(t)
+      }
+    }
+
+    fun rethrow() {
+      first?.let { throw it }
+    }
   }
 
   private companion object {
