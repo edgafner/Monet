@@ -841,6 +841,51 @@ Command: `./gradlew :test --no-scan --tests '*GatewayInstallTest*'` → 10 tests
 - **Result: §6.1 stands.** Customizations are installed into the IDE's plugins folder and replaced live under the
   same jar name. Loading from our own folder is not needed.
 
+### 18.21 Compose load proof (2026-11-28, light test on IU 263.8311.100)
+
+Spec §11's second proof, kept in the repo as `src/test/kotlin/com/gafner/monet/engine/ComposeLoadProofTest.kt`. The
+customization goes through the real pipeline: `SnapshotCopier` → `DescriptorRules` (descriptor declares the platform and
+the fixed Compose/Jewel block of §6.2) → `compileClasspath` (declared-only, nothing unresolved) → our bundled 2.4.21
+compiler in its own process with `-Xplugin=` the Compose compiler plugin (1.6–1.8 s) → `PluginPackager` (read back with
+the IDE's loader) → `installAndLoad` into the test sandbox. Its source has `@Composable fun Hello()` (a red
+`Box(Modifier.fillMaxSize())`) and a plain `fun renderOnce(): Int` that composes it once into a 16×16
+`ImageComposeScene` (present in the bundled `intellij.libraries.compose.foundation.desktop`, so the no-op-applier fallback
+was not needed), renders it to a Skia image and counts red pixels.
+Command: `./gradlew :test --no-scan --tests '*PluginPackagerTest*' --tests '*ComposeLoadProofTest*'` → 5 tests, 0 failures.
+
+- **Loads live: yes.** `InstallResult.Loaded`. `proof.HelloKt` is defined by the customization's `PluginClassLoader`;
+  `ImageComposeScene` resolves through it to the IDE's own loader (`PathClassLoader` in the light test), so the jar
+  carries no Compose.
+- **Composes and draws: yes.** `renderOnce()` checks that `Hello()` ran and returns **256 red pixels of 256**.
+  Skiko's native library loaded in the headless test JVM without any setup.
+- **Unloads and the class loader is collected: yes, but only with two pieces of Compose housekeeping done outside the
+  customization.** A plain (non-Compose) customization's loader is collected without either (checked with a throwaway
+  test). Without them the Compose one stays reachable; the paths below come from the IDE's own class loader analysis
+  (`AnalyzeClassloaderReferencesGraph` on a heap dump, the same one `DynamicPlugins` uses), which the test now prints when
+  collection fails:
+  1. **A static exception in Compose.** `androidx.compose.ui.Actuals_skikoKt.<clinit>` does
+     `PostDelayedCancellationException = CancellationException("PostDelayedCancellationException")` and keeps it in a
+     static field. A Java exception's stack trace keeps the classes of its frames alive, so whoever first touches that
+     class (here `renderOnce`, the first Compose drawing in this JVM) is pinned for the life of the IDE. Path:
+     `PathClassLoader.classes → Class (Actuals_skikoKt) → static CancellationException → backtrace → Class → PluginClassLoader`.
+     Fix used: initialize `Actuals_skikoKt` (`Class.forName(…, true, <Compose's loader>)`) before the customization runs,
+     from a stack with no customization frame.
+  2. **Pending global snapshot writes.** Closing the scene writes global Compose state (its semantics owners) after its
+     own `GlobalSnapshotManager` registration is gone, and nothing else in the light test has Compose UI registered, so
+     nobody calls `Snapshot.sendApplyNotifications()`. Path: `Class → GlobalSnapshot.modified → SnapshotStateSet →
+     SemanticsOwner → LayoutNode → RootNodeOwner → coroutineContext → JobImpl → JobCancellationException → backtrace →
+     Class → PluginClassLoader` (the job was cancelled from inside `renderOnce`). Fix used: call
+     `Snapshot.sendApplyNotifications()` after the uninstall.
+- **What this means for the engine (not built yet; for the controller and Jonathan to place in a task):**
+  before the first Compose customization runs, initialize `androidx.compose.ui.Actuals_skikoKt` from a stack that holds
+  neither a customization's frames **nor ours** (otherwise our own plugin is the one pinned and cannot be unloaded or
+  updated; one way not tried yet: a fresh thread whose `Runnable` is a JDK-made proxy of `Class.forName`); and call
+  `Snapshot.sendApplyNotifications()` after every unload of a Compose customization. In a real IDE that already shows
+  Compose UI, both may already be done by the IDE, but nothing guarantees it. Without them the unload itself still
+  succeeds (`UNINSTALLED`, and §18.20's replace still works); only that loader's memory is not freed.
+- **Result: the light tier can cover Compose recipes,** with the two steps above written into the engine. The proof was
+  not weakened: the test still requires `Loaded`, a real render (pixels > 0) and a collected class loader within 10 s.
+
 ---
 
 ## Sources
