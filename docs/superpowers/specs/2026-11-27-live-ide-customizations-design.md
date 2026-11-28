@@ -392,9 +392,10 @@ and its state.
    - The plugin is loaded (a "true" from the install call is not enough: the engine checks that it is really loaded
      and not disabled) and its declared extensions are present.
    - Collect any exception the IDE attributes to this plugin during load.
-   - Whether the old version was freed is read from the IDE's own check, which runs in the background for about
-     15 s and shows its own "restart advised" notification if not. The engine sets the row's note from the same
-     signal. The queue does not wait for it.
+   - Whether the old version was freed is checked by the engine itself: it keeps a weak reference to the old
+     version's classloader and looks again after 20 s. If it is still in memory, the row's note says so (the IDE's
+     own background check may also show its "restart advised" notification). The queue does not wait for it.
+     *(Changed after the pre-flight scan, 2026-11-28: the IDE gives no signal we can read for its own check.)*
 8. **If the new build fails to load,** the engine removes it and puts the last good build back from the applied
    store, so a mistake does not take away a customization that worked. The report says both: the error, and
    whether the old version is running again.
@@ -866,7 +867,7 @@ Every internal or unstable IDE call sits behind one interface in one package. No
 | The compile classpath of a descriptor | `PluginManagerCore.getPluginSet()`: each module's and plugin's jars |
 | Extension points: do they exist, do they allow live loading, their interface | The extension area's extension point objects |
 | Exceptions that belong to a customization | The IDE's error message pool and its "which plugin threw this" lookup |
-| Whether the old classloader was freed | The IDE's own post-unload check and its registry setting |
+| Whether the old classloader was freed | A weak reference to the old classloader, checked again after 20 s (§6.3 step 7) |
 | Update source | `PluginUpdateSourceService`, only when it reports the feature as switched on |
 
 - Load and unload run on the UI thread; the gateway is the only place that knows that, and it never blocks the UI
@@ -1064,6 +1065,7 @@ the Claude plugin's pinned version are produced together). §8.2 fixes the rules
 | Several sessions open at once each run the connector | It reads one small folder at start and checks again only while it waits for something |
 | Claude's shell can read the token | Said plainly (§8.5); the endpoint's own rules are the limit |
 | Windows and Linux: plugin folders, unpacking and the IDE's files were read from code only | Untested in v1; the IDE's own discovery file gives exact paths on every system |
+| The private-folder rules (0700 folders, 0600 files) use Unix file permissions, so the engine does not start on Windows in v1 | Known limit, accepted 2026-11-28 after the pre-flight scan: the engine says so plainly on Windows. A Windows path (owner-only ACLs) comes in part 2 |
 | Remote development has unknowns | The step 2 spike, before any step 2 code |
 | A customization breaks IDE startup | Documented recovery (§6.7) |
 | Plugin zip grows by the size of a Kotlin compiler (about 60–70 MB) | Accepted for personal use; a download-on-first-use option can come with publishing |
