@@ -25,7 +25,7 @@ data class Snapshot(val id: CustomizationId, val dir: Path, val hash: String, va
 sealed interface SnapshotResult {
   data class Ok(val snapshot: Snapshot) : SnapshotResult
 
-  /** The tree was refused at [path] (relative to the source, `.` for the source folder itself) for [reason]. Nothing is left in the target. */
+  /** The tree was refused at [path] (relative to the source, `.` for the source folder itself) for [reason]. Whatever this call created is removed. */
   data class Refused(val path: String, val reason: String) : SnapshotResult
 }
 
@@ -39,6 +39,9 @@ sealed interface SnapshotResult {
  * Limits: [maxFiles] files, [maxBytes] bytes, [timeout] of wall clock (checked before each file; `withTimeout` would run on
  * virtual time in tests and cannot interrupt a blocking read anyway). [afterEachFile] is a test hook, called with the relative
  * path after each file is copied.
+ *
+ * [target] must not exist: it is created here (0700) and removed again on any failure. A concurrent swap by the same user
+ * (folder to link, file to FIFO) while the copy runs is out of scope.
  */
 class SnapshotCopier(
   private val maxFiles: Int = 2000,
@@ -59,7 +62,23 @@ class SnapshotCopier(
     try {
       val rootAttrs = attributes(source, ".")
       if (!rootAttrs.isDirectory) refuse(".", "the source is not a folder")
-      createPrivateDir(target)
+      // Strict: a target that already exists is an error, and is never deleted by us (only what this call created is).
+      try {
+        Files.createDirectories(target.parent)
+        Files.createDirectory(target, PRIVATE_DIR)
+      }
+      catch (_: FileAlreadyExistsException) {
+        return@withContext SnapshotResult.Refused(".", "the target already exists")
+      }
+    }
+    catch (e: RefusedException) {
+      return@withContext SnapshotResult.Refused(e.path, e.reason)
+    }
+    catch (e: IOException) {
+      return@withContext SnapshotResult.Refused(".", "could not copy: ${e.javaClass.simpleName}: ${e.message}")
+    }
+    // From here the target is ours: on any failure it is removed, and anything but a refusal propagates unchanged.
+    try {
       walk(source, target, "", run)
       run.files.sort()
       SnapshotResult.Ok(Snapshot(id, target, TreeHash.of(target), run.files.toList()))
@@ -71,6 +90,10 @@ class SnapshotCopier(
     catch (e: IOException) {
       deleteQuietly(target)
       SnapshotResult.Refused(".", "could not copy: ${e.javaClass.simpleName}: ${e.message}")
+    }
+    catch (t: Throwable) {
+      deleteQuietly(target) // includes CancellationException: cleaned up, then rethrown
+      throw t
     }
   }
 
@@ -121,12 +144,22 @@ class SnapshotCopier(
     }
   }
 
-  /** Files under `resources/` that could change what the generated plugin is or does beyond its own code and assets. */
+  /**
+   * The rules for `resources/` (spec 6.3): no `META-INF/plugin.xml`, no `.class`, `.jar` or `.kotlin_module`, and `.xml` only
+   * under `META-INF/` (theme files) and `messages/`. Segments are compared case-insensitively: on a case-insensitive file
+   * system (macOS, Windows) `Resources/META-INF/plugin.xml` is the same file as `resources/META-INF/plugin.xml`.
+   */
   private fun checkResource(rel: String) {
-    if (!rel.startsWith("resources/")) return
-    val lower = rel.lowercase()
-    val forbidden = lower.endsWith(".xml") || lower.endsWith(".class") || lower.endsWith(".jar") || lower.endsWith(".kotlin_module")
-    if (forbidden) refuse(rel, "this kind of file is not allowed under resources/ (no .xml, .class, .jar or .kotlin_module)")
+    val segments = rel.split('/')
+    if (!segments[0].equals("resources", ignoreCase = true)) return
+    val name = segments.last().lowercase()
+    val area = segments.getOrNull(1)?.takeIf { segments.size > 2 }?.lowercase()
+    val pluginXml = area == "meta-inf" && name == "plugin.xml"
+    val binary = name.endsWith(".class") || name.endsWith(".jar") || name.endsWith(".kotlin_module")
+    val strayXml = name.endsWith(".xml") && area != "meta-inf" && area != "messages"
+    if (pluginXml || binary || strayXml) {
+      refuse(rel, "not allowed under resources/: META-INF/plugin.xml, .class, .jar, .kotlin_module, and .xml outside META-INF/ and messages/")
+    }
   }
 
   private fun attributes(p: Path, rel: String): PosixFileAttributes = try {
@@ -137,14 +170,7 @@ class SnapshotCopier(
   }
 
   private fun createPrivateDir(dir: Path) {
-    val perms = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"))
-    try {
-      Files.createDirectories(dir.parent)
-      Files.createDirectory(dir, perms)
-    }
-    catch (_: FileAlreadyExistsException) {
-      if (!Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) throw IOException("target exists and is not a folder: $dir")
-    }
+    Files.createDirectory(dir, PRIVATE_DIR)
   }
 
   /** Removes what this copy created. Only plain files and folders are in there, and links are never followed. */
@@ -163,4 +189,8 @@ class SnapshotCopier(
   }
 
   private fun refuse(path: String, reason: String): Nothing = throw RefusedException(path, reason)
+
+  private companion object {
+    val PRIVATE_DIR = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"))
+  }
 }

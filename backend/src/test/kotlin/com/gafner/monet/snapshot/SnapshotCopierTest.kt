@@ -8,14 +8,18 @@ import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Before
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.util.Comparator
+import java.util.concurrent.CancellationException
 import kotlin.io.path.createDirectories
 import kotlin.io.path.readText
 import kotlin.io.path.writeText
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
 import kotlin.time.Duration.Companion.milliseconds
@@ -72,6 +76,7 @@ class SnapshotCopierTest {
     val outside = write(root, "outside.txt")
     Files.createSymbolicLink(src.resolve("src/L.kt"), outside)
     assertEquals("src/L.kt", (copy() as Refused).path)
+    assertFalse(Files.exists(dst, LinkOption.NOFOLLOW_LINKS), "a refused copy leaves no target")
   }
 
   @Test
@@ -86,7 +91,7 @@ class SnapshotCopierTest {
   fun refusesFifoWithoutHanging() = runTest(timeout = 5.seconds) {
     basicTree()
     ProcessBuilder("mkfifo", src.resolve("src/p").toString()).start().waitFor()
-    assertIs<Refused>(SnapshotCopier().copy(src, dst, id))
+    assertEquals("src/p", (SnapshotCopier().copy(src, dst, id) as Refused).path)
   }
 
   @Test
@@ -111,30 +116,61 @@ class SnapshotCopierTest {
     assertContains((r as Refused).reason, "time")
   }
 
+  private fun copyOf(rel: String): SnapshotResult {
+    val tree = Files.createTempDirectory(root, "case")
+    write(tree, "plugin.xml")
+    write(tree, "src/A.kt")
+    write(tree, rel)
+    return runBlocking { SnapshotCopier().copy(tree, root.resolve("out-${tree.fileName}"), id) }
+  }
+
   @Test
   fun refusesForbiddenResources() {
     listOf(
       "resources/META-INF/plugin.xml",
+      "Resources/META-INF/plugin.xml", // the same file on a case-insensitive file system
+      "resources/meta-inf/PLUGIN.XML",
       "resources/x/Evil.class",
+      "resources/Evil.CLASS",
       "resources/lib/x.jar",
       "resources/META-INF/main.kotlin_module",
       "resources/other.xml",
-    ).forEach { rel ->
-      val tree = Files.createTempDirectory(root, "forbidden")
-      write(tree, "plugin.xml")
-      write(tree, "src/A.kt")
-      write(tree, rel)
-      val r = runBlocking { SnapshotCopier().copy(tree, root.resolve("out-${tree.fileName}"), id) }
-      assertEquals(rel, (r as Refused).path, rel)
-    }
+      "RESOURCES/deep/dir/other.xml",
+    ).forEach { rel -> assertEquals(rel, (copyOf(rel) as Refused).path, rel) }
   }
 
   @Test
   fun allowsThemeAndBundleResources() {
-    write(src, "plugin.xml")
-    write(src, "resources/META-INF/my.theme.json")
-    write(src, "resources/messages/B.properties")
-    assertIs<Ok>(copy())
+    listOf(
+      "resources/META-INF/my.theme.json",
+      "resources/messages/B.properties",
+      "resources/META-INF/MyScheme.xml",
+      "resources/messages/x.xml",
+      "resources/icons/a.svg",
+    ).forEach { rel -> assertIs<Ok>(copyOf(rel), rel) }
+  }
+
+  @Test
+  fun xmlOutsideResourcesIsNotRestricted() {
+    assertIs<Ok>(copyOf("src/config.xml"))
+  }
+
+  @Test
+  fun existingTargetIsRefusedAndNeverDeleted() {
+    basicTree()
+    Files.createDirectory(dst)
+    val marker = write(dst, "keep.txt", "mine")
+    assertEquals(".", (copy() as Refused).path)
+    assertEquals("mine", marker.readText())
+  }
+
+  @Test
+  fun anyFailureRemovesTheTargetAndPropagates() {
+    basicTree()
+    assertFailsWith<IllegalStateException> { copy(SnapshotCopier(afterEachFile = { error("boom") })) }
+    assertFalse(Files.exists(dst))
+    assertFailsWith<CancellationException> { copy(SnapshotCopier(afterEachFile = { throw CancellationException("cancelled") })) }
+    assertFalse(Files.exists(dst))
   }
 
   @Test
