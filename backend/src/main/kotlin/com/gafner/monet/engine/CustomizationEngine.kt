@@ -32,6 +32,7 @@ import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.util.text.StringUtil
 import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -128,6 +129,10 @@ class CustomizationEngine(private val cs: CoroutineScope) : Disposable {
    * has no job of its own yet. Unknown customizations are not in it (their report id is a plugin id).
    */
   private val startupReports = ConcurrentHashMap<CustomizationId, Report>()
+
+  /** The gate of [holdSwapsForTests]; null when applies are not held. */
+  @Volatile
+  private var swapGate: CompletableDeferred<Unit>? = null
 
   /** The customization whose job runs now, if any: its first build has no record yet when the IDE loads it. */
   @Volatile
@@ -238,6 +243,24 @@ class CustomizationEngine(private val cs: CoroutineScope) : Disposable {
   }
 
   /**
+   * Holds every apply after its compile and before anything is stored or swapped, until [releaseSwapsForTests] (or our unload, which
+   * cancels the waiting job): Task 23's own-unload test unloads Monet while a build waits there, so that build can never load.
+   *
+   * @throws IllegalStateException unless the system property `monet.testBridge` is `true`
+   */
+  fun holdSwapsForTests() {
+    check(System.getProperty(TEST_BRIDGE_PROPERTY) == "true") { "swaps can only be held with -D$TEST_BRIDGE_PROPERTY=true" }
+    if (swapGate == null) swapGate = CompletableDeferred()
+  }
+
+  /** Lets the applies held by [holdSwapsForTests] go on. */
+  fun releaseSwapsForTests() {
+    check(System.getProperty(TEST_BRIDGE_PROPERTY) == "true") { "swaps can only be held with -D$TEST_BRIDGE_PROPERTY=true" }
+    swapGate?.complete(Unit)
+    swapGate = null
+  }
+
+  /**
    * Forgets what the engine's gateway staged in this session and the startup check's reports; the light tests' tearDown calls it
    * (the service outlives tests).
    */
@@ -275,7 +298,10 @@ class CustomizationEngine(private val cs: CoroutineScope) : Disposable {
     val records = records()
     val applied = AppliedStore(paths)
     val ideState = IdeStateFile(paths, ideKey())
-    val pipeline = ApplyPipeline(gw, compiler, PluginPackager(gw), SnapshotCopier(), records, applied, uiQuiescer, paths, ideState, cs)
+    val pipeline = ApplyPipeline(
+      gw, compiler, PluginPackager(gw), SnapshotCopier(), records, applied, uiQuiescer, paths, ideState, cs,
+      beforeCommit = { swapGate?.await() },
+    )
     val lifecycle = Lifecycle(gw, records, applied, uiQuiescer, paths, ideState, pipeline, Instant::now)
     runningFor = key.id
     val report = try {

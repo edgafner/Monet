@@ -4,17 +4,16 @@ import com.gafner.monet.engine.CustomizationEngine
 import com.gafner.monet.engine.JobId
 import com.gafner.monet.engine.JobState
 import com.gafner.monet.engine.Report
+import com.gafner.monet.gateway.Platform263Gateway
 import com.gafner.monet.link.LinkServer
 import com.gafner.monet.store.CustomizationId
 import com.gafner.monet.store.MonetPathsService
 import com.gafner.monet.store.RecordStore
-import com.intellij.ide.plugins.PluginManager
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.application.PathManager
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
-import com.intellij.openapi.extensions.PluginId
 import com.intellij.openapi.options.Configurable
 import com.intellij.openapi.options.SearchableConfigurable
 import com.intellij.openapi.options.ShowSettingsUtil
@@ -135,9 +134,21 @@ class MonetTestBridge {
   fun callStatic(id: String, className: String, method: String): String {
     guard()
     val pluginId = idOf(id).pluginId
-    val descriptor = PluginManager.getInstance().findEnabledPlugin(PluginId.getId(pluginId))
-    val loader = checkNotNull(descriptor?.pluginClassLoader) { "$pluginId is not loaded" }
+    // Through the gateway, the one place that reads the IDE's plugin set (stateless reads); no platform lookup here.
+    val loader = checkNotNull(Platform263Gateway().classLoaderOf(pluginId)) { "$pluginId is not loaded" }
     return Class.forName(className, true, loader).getMethod(method).invoke(null).toString()
+  }
+
+  /** Holds every apply after its compile, before it is stored or swapped (`CustomizationEngine.holdSwapsForTests`). */
+  fun holdSwaps() {
+    guard()
+    CustomizationEngine.getInstance().holdSwapsForTests()
+  }
+
+  /** Lets the held applies go on. */
+  fun releaseSwaps() {
+    guard()
+    CustomizationEngine.getInstance().releaseSwapsForTests()
   }
 
   /** The link's port, or 0 when it is not running. */

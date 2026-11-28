@@ -67,6 +67,8 @@ private val LOG = logger<ApplyPipeline>()
  *
  * @param scope where the "was the old version freed" check runs, 20 s after a swap; the queue does not wait for it
  * @param quietWait how long the IDE may take to become quiet (spec: 10 s), and the bound of each pre-uninstall IDE call
+ * @param beforeCommit awaited after a build is compiled and packed, before it is stored or swapped: a gate for Task 23's tests
+ *   (`CustomizationEngine.holdSwapsForTests`), a no-op otherwise
  */
 class ApplyPipeline(
   private val gw: PlatformGateway,
@@ -80,6 +82,7 @@ class ApplyPipeline(
   private val ideState: IdeStateFile,
   private val scope: CoroutineScope,
   private val quietWait: Duration = 10.seconds,
+  private val beforeCommit: suspend () -> Unit = {},
 ) {
   /** What the swap needs to know of the build it puts in. */
   private class Plan(
@@ -236,6 +239,8 @@ class ApplyPipeline(
       is PackResult.Ok -> packed.jar
     }
     gw.reasonCannotLoad(packedJar)?.let { return invalid(id, listOf(cannotLoadLive(it)), ok.name) }
+    // A test gate (the engine's holdSwapsForTests, tier b only): the build is compiled and packed, nothing is stored or swapped.
+    beforeCommit()
     // Stored before anything in the IDE changes: the in-flight and pending marks name a stored build, never a scratch file.
     val jar = applied.commit(snapshot, packedJar)
     return swap(id, jar, snapshot.hash, plan(ok, version), rebuilding)

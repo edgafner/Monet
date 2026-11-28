@@ -55,7 +55,10 @@ class OwnUnloadTest {
         assertEquals("REMOVED", outcomeOf(removed), removed)
         assertFalse(isPluginLoaded(MonetStarterSupport.pluginIdOf(id)))
 
-        // A compile in flight when Monet unloads: its process must not outlive our plugin.
+        // A compile in flight when Monet unloads: its process must not outlive our plugin. Applies are held after their compile
+        // (a test gate in the engine, reachable only with the test bridge), so this build can never be installed before the unload,
+        // however fast the compile is: the unload lands while it compiles or while it waits at the gate.
+        bridge.holdSwaps()
         bridge.createFromFixture(compiling, ide.fixture("compose-tool-window").toString())
         val started = bridge.applyAndWait(compiling, 1)
         assertEquals("WAIT_TIMED_OUT", outcomeOf(started), started)

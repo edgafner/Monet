@@ -90,8 +90,10 @@ class OpenDialogsTest {
   private fun assertBlockedAtOnce(report: String, took: Duration, baseline: Duration) {
     assertEquals("BLOCKED", outcomeOf(report), report)
     assertTrue("Plugins" in messageOf(report), "the message does not name the Plugins page: ${messageOf(report)}")
-    // Within 2 s of the work before the quiet check (the snapshot and the compile, which the baseline apply also did).
+    // Within 2 s of the work before the quiet check (the snapshot and the compile, which the baseline apply also did), and never as
+    // long as the 10 s wait for a modal dialog.
     assertTrue(took <= baseline + 2.seconds, "blocked after $took: not at once (baseline apply $baseline)")
+    assertTrue(took < 10.seconds, "blocked after $took: that is the 10 s dialog wait, not at once")
   }
 
   private fun <T> timed(block: () -> T): Pair<T, Duration> {

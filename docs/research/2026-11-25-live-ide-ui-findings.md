@@ -975,6 +975,11 @@ KillOutdatedProcesses killed one of these Gradle runs (exit 143) when a cleanup 
   So spike finding 2 (263.8311.30) does not reproduce on 263.8311.100 with these fixtures, and `negativeControlWithoutHideFails`
   is `@Disabled` with that reason until a ruling: the positive leak test (2 fixtures) passes, but it cannot show that hiding is
   what frees the build.
+- **The bridge stays off platform internals.** `PluginManager.findEnabledPlugin` is `@ApiStatus.Internal` in 263 too (`javap`
+  without `-v` does not show it; the sources do), so `callStatic` reads the class loader through `Platform263Gateway.classLoaderOf`.
+  Checked against the 263 sources: every other platform member the bridge calls is public API. The Driver stubs of the test JVM
+  (`DynamicPlugins`, `DisabledPluginsState`, `PluginsMissingUpdateSourceNotifier`, `ActionCenter.expireNotifications`) are internal,
+  which is allowed for test code.
 - **(d) Monet's own unload with the link running: leaked, fixed.** First run: port closed, run file gone, no compiler process,
   but the IDE listed `Monet.backend`, `com.gafner.monet` and `Monet.shared` as still referenced. Its heap analysis
   (`ide.plugins.analyze.snapshot`, `AnalyzeClassloaderReferencesGraph`): `Global JNI → PathClassLoader → FSRecordsImpl.
@@ -988,8 +993,11 @@ KillOutdatedProcesses killed one of these Gradle runs (exit 143) when a cleanup 
   keeps the old one-block path. After it: "Successfully
   unloaded plugin com.gafner.monet (no strong references to classloader in .hprof file)", and `ownPluginUnloadsCleanlyWithLinkRunning`
   passes. Its final form: apply, a changed apply and a remove (install and uninstall both from the engine), then a Compose apply
-  whose `K2JVMCompiler` process is running when Monet is unloaded; after the unload the port is refused, the run file is gone, the
-  compiler process is gone and that build never loads, and the IDE names no class loader of Monet.
+  whose `K2JVMCompiler` process is running when Monet is unloaded; that apply is held after its compile by a test gate
+  (`CustomizationEngine.holdSwapsForTests`, test bridge only), so it cannot install before the unload. After the unload the port is
+  refused, the run file is gone, the compiler process is gone and that build never loads, and the IDE names no class loader of
+  Monet. A platform call that ran on the EDT returns its result even when the job was cancelled meanwhile; only one the EDT
+  skipped (job no longer active) is a cancellation.
 - **(b) An old-branch build after an IDE upgrade: 263 keeps the incompatible descriptor in the plugin set.** With the installed
   jar rewritten to `since-build="253"` / `until-build="253.*"` and the record's `builtForBranch` to 253, the IDE refuses the jar
   at startup but `PluginManagerCore.getPlugin(id)` still returns it, not loaded, so `inPluginSetNotLoaded` was true and the
@@ -1021,6 +1029,18 @@ KillOutdatedProcesses killed one of these Gradle runs (exit 143) when a cleanup 
 - **Restarts.** Two applied customizations come back loaded with the same applied hash and `lastLoadedAt` (nothing compiled or
   installed again), report "loaded: <name>", and no dialog is open. A source edited while the IDE is stopped: still the applied
   build running ("v1"), `changedSinceApply` true, the startup note "Changed since the last apply".
+- **A "jetbrainsd.app is damaged and can't be opened" dialog during the runs (macOS).** Seen on screen while a test IDE showed the
+  Compose fixture. The bundled plugin "JetBrains OS Integration" (`com.intellij.platform.daemon`, `plugins/platform-daemon-plugin`)
+  unpacks `jetbrainsd_mac_aarch64.tar.gz` into `<user.home>/Library/Application Support/JetBrains/Daemon/bundles/extract/jetbrainsd-<uuid>`
+  at every start, launches `jetbrainsd.app` from there and deletes that folder right after ("Daemon bundle extracted …",
+  "Successfully launched …", "Deleted directory …" from `c.j.d.c.DaemonClient` in idea.log); with a fresh temporary `user.home`
+  per test it is unpacked and launched anew each time. The Starter-downloaded builds carry no `com.apple.quarantine` here (`xattr -r`
+  on `cache/builds/IU-263.8311.100` and `RR-263.7307.349` finds none), so Gatekeeper's quarantine check is probably not the trigger:
+  most likely Gatekeeper judging a just-unpacked, then deleted helper bundle (not proven). No system property or registry key turns
+  the launch off (its keys only cover discovery, URI handling, heartbeats and SSH). Fix in `MonetStarterSupport`: every Monet test
+  IDE starts with that plugin disabled (`disabled_plugins.txt`), so jetbrainsd is never unpacked or launched (no `DaemonClient` or
+  `jetbrainsd` line in idea.log); in addition `com.apple.quarantine` is stripped (`xattr -dr`) from Starter's own build folder
+  (`…/cache/builds/<product>-<build>` only, macOS only, failures ignored) before each launch. Nothing Monet tests needs that plugin.
 - **RustRover.** `uiTestRustRover` launches RustRover 2026.3.1.1 (263.7307.349), downloaded by Starter into its own folders
   (`RustRover-2026.3.1.1-aarch64.dmg`), driven by the 263.8311.100 Starter/Driver jars: the Compose/Jewel tool-window fixture
   compiles with the bundled compiler and loads (LOADED, the tool window shows). The RustRover installed on this machine was not

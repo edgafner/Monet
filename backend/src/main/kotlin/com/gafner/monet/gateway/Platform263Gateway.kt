@@ -39,7 +39,6 @@ import com.intellij.platform.ide.productInfo.IdeProductInfo
 import com.intellij.util.lang.ZipFilePool
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
 import org.jetbrains.annotations.TestOnly
@@ -531,7 +530,7 @@ class Platform263Gateway : PlatformGateway {
     catch (e: ExecutionException) {
       throw e.cause ?: e
     }
-    ensureActive()
+    // Only a call that did not run is a cancellation: one that ran has changed the IDE, and its result must reach the caller.
     if (result === skipped) throw CancellationException("cancelled before the IDE ran it")
     result
   }

@@ -56,6 +56,8 @@ interface MonetTestBridge {
   fun modalDialogTitles(): String
   fun dialogTitles(): String
   fun pluginsPageShowing(): Boolean
+  fun holdSwaps()
+  fun releaseSwaps()
   fun closeModalDialogs(): Int
 }
 
@@ -141,10 +143,15 @@ object MonetStarterSupport {
   const val LEAK_LINE = "Plugins that were expected to unload but are still referenced"
   const val RESTART_ADVISED = "Restart advised"
 
+  /** "JetBrains OS Integration", which starts the jetbrainsd helper. */
+  const val OS_INTEGRATION_PLUGIN = "com.intellij.platform.daemon"
+
   /**
    * A fresh IDE for [testName]: the built zip installed, `-Didea.is.internal=true -Dmonet.testBridge=true`, and a temporary
    * `user.home` (so `~/.monet` and the private folder are the test's own, never the user's). [systemProperties] are added to the
-   * IDE's JVM.
+   * IDE's JVM. "JetBrains OS Integration" is disabled, so the IDE never unpacks and launches its jetbrainsd helper (on macOS that
+   * showed a "jetbrainsd.app is damaged" dialog during the runs), and quarantine is stripped from Starter's own build folder
+   * (findings §18.23).
    */
   fun newIde(testName: String, systemProperties: Map<String, String> = emptyMap()): MonetIde {
     val pluginZip = Paths.get(System.getProperty("path.to.build.plugin") ?: error("path.to.build.plugin is not set: run through `./gradlew uiTest`"))
@@ -165,6 +172,10 @@ object MonetStarterSupport {
     }
     val context = Starter.newContext(testName = testName, testCase = testCase).disableAutoSetupJavaProject()
     PluginConfigurator(context).installPluginFromPath(pluginZip)
+    // "JetBrains OS Integration" unpacks its helper jetbrainsd.app into user.home and launches it at every start; on macOS that
+    // brought up a "jetbrainsd.app is damaged and can't be opened" dialog during the runs (findings §18.23). Nothing here needs it.
+    PluginConfigurator(context).disablePlugins(OS_INTEGRATION_PLUGIN)
+    stripQuarantine(context.ide.installationPath)
     context.applyVMOptionsPatch {
       addSystemProperty("idea.is.internal", true)
       addSystemProperty("monet.testBridge", true)
@@ -179,6 +190,33 @@ object MonetStarterSupport {
     }
     println("Monet UI test $testName: product=$product, home=$home, project=$projectDir, config=${context.paths.configDir}")
     return MonetIde(context, projectDir, home)
+  }
+
+  /**
+   * macOS only: removes the `com.apple.quarantine` attribute from the IDE that Starter downloaded, so Gatekeeper does not judge the
+   * helpers it starts. Only inside Starter's own folder for downloaded builds (`…/cache/builds/<product>-<build>`), never anything
+   * else; a failure is only printed.
+   */
+  private fun stripQuarantine(installation: Path) {
+    if (!System.getProperty("os.name").startsWith("Mac")) return
+    val path = installation.toAbsolutePath().normalize()
+    // The build folder itself (`cache/builds/IU-263.8311.100`): the installation path is somewhere inside it (`…/IntelliJ IDEA.app/Contents`).
+    val dir = generateSequence(path) { it.parent }.firstOrNull {
+      it.parent?.fileName?.toString() == "builds" && it.parent?.parent?.fileName?.toString() == "cache"
+    }
+    if (dir == null) {
+      println("Monet UI test: not stripping quarantine from $path (not in Starter's cache/builds folder)")
+      return
+    }
+    try {
+      val process = ProcessBuilder("xattr", "-dr", "com.apple.quarantine", dir.toString()).redirectErrorStream(true).start()
+      val output = process.inputStream.bufferedReader().readText()
+      if (!process.waitFor(60, java.util.concurrent.TimeUnit.SECONDS)) process.destroyForcibly()
+      if (output.isNotBlank()) println("Monet UI test: xattr on $dir: ${output.trim()}")
+    }
+    catch (e: java.io.IOException) {
+      println("Monet UI test: cannot strip quarantine from $dir: ${e.message}")
+    }
   }
 
   fun fixture(name: String): Path {
