@@ -3,6 +3,9 @@ dependencies {
         bundledModule("intellij.platform.kernel.backend")
         bundledModule("intellij.platform.rpc.backend")
         bundledModule("intellij.platform.backend")
+
+        // Compose and Jewel: the frontend draws with them, and the light tests resolve the same modules.
+        composeUI()
     }
 
     implementation(project(":shared"))

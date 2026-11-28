@@ -2,5 +2,13 @@
     <dependencies>
         <module name="intellij.platform.frontend"/>
         <module name="Monet.shared"/>
+        <!-- Compose and Jewel: the fixed dependency block of spec 6.2. The customizations tool window (part 2) draws with them. -->
+        <module name="intellij.libraries.compose.runtime.desktop"/>
+        <module name="intellij.libraries.compose.foundation.desktop"/>
+        <module name="intellij.libraries.skiko"/>
+        <module name="intellij.platform.compose"/>
+        <module name="intellij.platform.jewel.foundation"/>
+        <module name="intellij.platform.jewel.ui"/>
+        <module name="intellij.platform.jewel.ideLafBridge"/>
     </dependencies>
 </idea-plugin>

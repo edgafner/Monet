@@ -1,3 +1,4 @@
+import org.gradle.api.tasks.testing.logging.TestExceptionFormat
 import org.jetbrains.intellij.platform.gradle.TestFrameworkType
 
 plugins {
@@ -33,6 +34,27 @@ kotlin {
     }
 }
 
+// ---- Tier b: UI tests, IDE Starter + Driver SDK. ROOT project only -------------------------------------------------
+// The root owns the COMPOSED plugin (buildPlugin, the zip the test installs), so the root hosts them. Shape follows
+// JirAI's build.gradle.kts. NO `main.output` on this classpath: a UI test drives the INSTALLED zip, never plugin classes.
+// Declared BEFORE `dependencies {}` because testFramework(configurationName = "uiTestImplementation") looks the
+// configuration up eagerly.
+val uiTestSourceSet: SourceSet = sourceSets.create("uiTest")
+
+// The `idea` plugin is applied by IJPGP itself; this only marks the sources.
+idea {
+    module {
+        testSources.from(file("src/uiTest/kotlin"))
+        testResources.from(uiTestSourceSet.resources.srcDirs)
+    }
+}
+
+configurations.named("uiTestRuntimeClasspath") {
+    // ide-starter-squashed brings junit-vintage-engine, and IJPGP strips the junit:junit it would need. This root has no
+    // JUnit 4 on the uiTest classpath and no JUnit 4 UI tests.
+    exclude(group = "org.junit.vintage", module = "junit-vintage-engine")
+}
+
 // Read more: https://plugins.jetbrains.com/docs/intellij/tools-intellij-platform-gradle-plugin.html
 dependencies {
     intellijPlatform {
@@ -43,6 +65,9 @@ dependencies {
         pluginModule(implementation(project(":backend")))
 
         testFramework(TestFrameworkType.Platform)
+
+        // IDE Starter + Driver SDK for the `uiTest` source set (tier b).
+        testFramework(TestFrameworkType.Starter, configurationName = "uiTestImplementation")
     }
 
     testImplementation(libs.junit4)
@@ -52,6 +77,18 @@ dependencies {
     }
     // The platform test framework needs opentest4j at runtime (as in the IntelliJ Platform Plugin Template).
     testRuntimeOnly(libs.opentest4j)
+
+    // IJPGP attaches exclude rules to every Starter dependency for kotlin-stdlib, all kotlinx-coroutines artifacts,
+    // junit:junit and org.jetbrains.teamcity:serviceMessages: correct for tests that run INSIDE the platform, wrong for
+    // Starter, whose test JVM never loads it. So the Starter-side libraries are added back here.
+    "uiTestImplementation"(kotlin("stdlib", kotlin.coreLibrariesVersion))
+    "uiTestImplementation"(libs.coroutines.core.uitest)
+    "uiTestImplementation"(libs.kodein.di)
+    "uiTestImplementation"(libs.junit.jupiter)
+    "uiTestRuntimeOnly"(libs.junit.platform.launcher)
+    // Starter's TeamCityReporter needs it unconditionally on IDE close; without it the run dies AFTER the assertions
+    // passed with NoClassDefFoundError: jetbrains/buildServer/messages/serviceMessages/ServiceMessage.
+    "uiTestRuntimeOnly"(libs.teamcity.service.messages)
 }
 
 intellijPlatform {
@@ -67,4 +104,155 @@ intellijPlatform {
 
     // Part 1 has no settings page, so there is nothing to index.
     buildSearchableOptions = false
+}
+
+// ---- Tier b: the `uiTest` task ------------------------------------------------------------------------------------
+// Hands the UI-test JVM its inputs as system properties. Typed providers keep everything lazy and configuration-cache safe:
+// the zip is a real task input that infers the buildPlugin dependency (no dependsOn to drift, no glob that could pick a stale
+// zip in build/distributions).
+abstract class MonetUiTestJvmArguments : CommandLineArgumentProvider {
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val archive: RegularFileProperty
+
+    // gradle.properties `platformVersion`: the IDE the test launches must be the build the Starter/Driver jars on this
+    // classpath were resolved for, so it is passed in rather than copied into the test.
+    @get:Input
+    abstract val platformVersion: Property<String>
+
+    override fun asArguments(): Iterable<String> = listOf(
+        "-Dpath.to.build.plugin=${archive.get().asFile.absolutePath}",
+        "-Dmonet.uiTest.platformVersion=${platformVersion.get()}",
+    )
+}
+
+// A plain Test task: IJPGP preconfigures only the task named `test`, so NOTHING is inherited here. The IDE runs in its own
+// process; this JVM only drives it. Never part of `check`: nothing in `check` depends on it.
+// The IDE flags `-Didea.is.internal=true -Dmonet.testBridge=true` are NOT set here: they belong to the IDE JVM, which
+// MonetStarterSupport configures (Task 23).
+// Never put the path component `ide-tests` on the command line of a `uiTest` run: Starter's KillOutdatedProcesses SIGTERMs every
+// process that has it in its arguments, the invoking shell included.
+tasks.register<Test>("uiTest") {
+    description = "Launches IntelliJ IDEA with the built Monet zip and drives it (IDE Starter). Never part of `check`."
+    group = "verification"
+
+    testClassesDirs = uiTestSourceSet.output.classesDirs
+    classpath = uiTestSourceSet.runtimeClasspath
+
+    // One IDE at a time.
+    maxParallelForks = 1
+    minHeapSize = "1g"
+    maxHeapSize = "4g"
+
+    // A UI result is a measurement of a live IDE: never up to date, never replayed from the build cache.
+    outputs.upToDateWhen { false }
+    outputs.cacheIf("a UI-test result is a live-IDE measurement and must never be replayed") { false }
+
+    jvmArgumentProviders += objects.newInstance<MonetUiTestJvmArguments>().apply {
+        archive.set(tasks.buildPlugin.flatMap { it.archiveFile })
+        platformVersion.set(providers.gradleProperty("platformVersion"))
+    }
+
+    // A stub for PathManager in THIS JVM (Starter reads PathManager.getHomePath() lazily), not an IDE home.
+    systemProperty("idea.home.path", layout.projectDirectory.asFile.absolutePath)
+    systemProperty("idea.test.cyclic.buffer.size", "0")
+    // Without this, Starter writes its Allure results to <working dir>/allure-results, an untracked folder at the repo root.
+    systemProperty("allure.results.directory", layout.buildDirectory.dir("allure-results").get().asFile.absolutePath)
+    // Lets ide-starter-junit5's ServiceLoader extensions run (CurrentTestMethodProvider, ShutdownListener, KillOutdatedProcesses).
+    systemProperty("junit.jupiter.extensions.autodetection.enabled", "true")
+    jvmArgs(
+        "--add-opens=java.base/java.lang=ALL-UNNAMED",
+        "--add-opens=java.desktop/javax.swing=ALL-UNNAMED",
+        // Starter unpacks a Linux .tar.gz IDE through the platform's multi-routing NIO file system, which needs this.
+        "--add-opens=java.base/sun.nio.fs=ALL-UNNAMED",
+    )
+
+    useJUnitPlatform { includeTags("ui") }
+
+    testLogging {
+        showStandardStreams = true
+        exceptionFormat = TestExceptionFormat.FULL
+    }
+}
+
+// ---- Connector tooling (development only, never shipped) ---------------------------------------------------------------
+// `connector/` holds the TypeScript type check and the `node --test` specs of `claude-plugin/hooks/lib`. Node comes from the
+// PATH (CI: actions/setup-node, Node 24).
+val connectorDir = layout.projectDirectory.dir("connector")
+
+// `npm`, `npx` and `node` are looked up on the PATH of the build's own environment. Going through `env` (or `cmd /c` on Windows)
+// makes the lookup happen in the child process, which carries the caller's PATH, instead of in a long-lived Gradle daemon
+// whose own PATH may be older.
+val onWindows = System.getProperty("os.name").startsWith("Windows", ignoreCase = true)
+fun nodeCommand(vararg args: String): List<String> = (if (onWindows) listOf("cmd", "/c") else listOf("/usr/bin/env")) + args
+
+val connectorNpmCi = tasks.register<Exec>("connectorNpmCi") {
+    description = "Installs the connector's pinned dev tooling (npm ci)."
+    group = "verification"
+    workingDir = connectorDir.asFile
+    commandLine(nodeCommand("npm", "ci"))
+    inputs.files(connectorDir.file("package.json"), connectorDir.file("package-lock.json"))
+    outputs.dir(connectorDir.dir("node_modules"))
+    outputs.cacheIf("an installed node_modules folder is not worth caching") { false }
+}
+
+val connectorTest = tasks.register<Exec>("connectorTest") {
+    description = "Runs the connector specs with node --test, JUnit XML into build/test-results/connector."
+    group = "verification"
+    dependsOn(connectorNpmCi)
+    workingDir = connectorDir.asFile
+    inputs.dir(connectorDir.dir("tests"))
+    inputs.dir(layout.projectDirectory.dir("claude-plugin/hooks"))
+    inputs.file(connectorDir.file("tsconfig.json"))
+    outputs.dir(layout.buildDirectory.dir("test-results/connector"))
+    // Locals, not the script-level vals: a doFirst that reaches for a script property cannot be stored by the configuration cache.
+    val resultsDir = layout.buildDirectory.dir("test-results/connector")
+    val junitXml = resultsDir.map { it.file("junit.xml").asFile.absolutePath }
+    doFirst { resultsDir.get().asFile.mkdirs() }
+    // The glob is passed through unexpanded, so node expands it the same way on every platform.
+    commandLine(
+        nodeCommand(
+            "node", "--test", "--test-reporter=spec", "--test-reporter=junit",
+            "--test-reporter-destination=stdout", "--test-reporter-destination=${junitXml.get()}",
+            "tests/*.spec.ts",
+        )
+    )
+}
+
+val connectorTypecheck = tasks.register<Exec>("connectorTypecheck") {
+    description = "Type-checks claude-plugin/hooks/lib and the connector specs (tsc, no emit)."
+    group = "verification"
+    dependsOn(connectorNpmCi)
+    workingDir = connectorDir.asFile
+    inputs.dir(connectorDir.dir("tests"))
+    inputs.dir(layout.projectDirectory.dir("claude-plugin/hooks"))
+    inputs.file(connectorDir.file("tsconfig.json"))
+    commandLine(nodeCommand("npx", "tsc", "-p", "."))
+    // Nothing is emitted: a marker output lets Gradle skip the task when its inputs have not changed.
+    val marker = layout.buildDirectory.file("tmp/connectorTypecheck.ok")
+    outputs.file(marker)
+    doLast { marker.get().asFile.apply { parentFile.mkdirs(); writeText("ok\n") } }
+}
+
+// Both halves carry one version number: the `version` in gradle.properties. The Claude plugin's manifest repeats it, and the
+// build fails when they differ.
+val checkClaudePluginVersion = tasks.register("checkClaudePluginVersion") {
+    description = "Fails when claude-plugin's plugin.json version differs from the gradle.properties version."
+    group = "verification"
+    val pluginJson = layout.projectDirectory.file("claude-plugin/.claude-plugin/plugin.json")
+    val expected = providers.gradleProperty("version")
+    inputs.file(pluginJson)
+    inputs.property("version", expected)
+    doLast {
+        @Suppress("UNCHECKED_CAST")
+        val manifest = groovy.json.JsonSlurper().parse(pluginJson.asFile) as Map<String, Any?>
+        val actual = manifest["version"]
+        check(actual == expected.get()) {
+            "claude-plugin/.claude-plugin/plugin.json has version '$actual' but gradle.properties has '${expected.get()}'. They must be equal."
+        }
+    }
+}
+
+tasks.named("check") {
+    dependsOn(connectorTest, connectorTypecheck, checkClaudePluginVersion)
 }

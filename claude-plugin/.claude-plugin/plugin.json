@@ -1,0 +1,6 @@
+{
+  "name": "monet",
+  "version": "1.0.0-SNAPSHOT",
+  "description": "Lets Claude Code build small customizations of the IDE and load them live, with no restart. Talks to the Monet plugin in a running IntelliJ IDE.",
+  "network": { "hosts": ["127.0.0.1"] }
+}

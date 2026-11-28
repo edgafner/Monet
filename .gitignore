@@ -42,3 +42,6 @@ bin/
 ### Local agent state ###
 .superpowers/
 .remember/
+
+### Connector dev tooling ###
+connector/node_modules/

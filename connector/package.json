@@ -1,0 +1,10 @@
+{
+  "name": "monet-connector-dev",
+  "private": true,
+  "type": "module",
+  "description": "Development tooling for claude-plugin/: type checks and node --test specs. Never shipped, no runtime packages.",
+  "devDependencies": {
+    "@types/node": "24.19.4",
+    "typescript": "7.0.2"
+  }
+}
