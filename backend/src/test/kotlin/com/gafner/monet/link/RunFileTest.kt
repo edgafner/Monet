@@ -43,7 +43,7 @@ class RunFileTest {
   fun setUp() {
     tmp = Files.createTempDirectory("monet-runfile-")
     paths = MonetPaths(tmp.resolve("home"), tmp.resolve("private"), tmp.resolve("config"))
-    rf = RunFile(paths)
+    rf = RunFile(paths, ownPid = OWN_PID)
   }
 
   @AfterTest
@@ -98,10 +98,34 @@ class RunFileTest {
     assertEquals(info, Json.decodeFromString(RunInfo.serializer(), target.readText()))
   }
 
+  @Test
+  fun sweepReplacesALeftoverOfOurOwnPidReadableOrNot() {
+    paths.ensureSecureDir(dir)
+    val own = dir.resolve("ide-$OWN_PID.json")
+    val ours = info.copy(ide = info.ide.copy(pid = OWN_PID))
+    for (leftover in listOf("not json", "{}", Json.encodeToString(RunInfo.serializer(), ours))) {
+      own.writeText(leftover)
+      // Even when every IDE counts as alive (our own process is), a file named for our pid is ours and stale.
+      rf.sweepStale { _, _ -> true }
+      assertFalse(own.exists(LinkOption.NOFOLLOW_LINKS), leftover)
+      rf.write(ours)
+      assertEquals(ours, read(own))
+      rf.remove()
+    }
+    // Other IDEs' unreadable files are still left alone.
+    val other = dir.resolve("ide-7.json").also { it.writeText("not json") }
+    rf.sweepStale { _, _ -> false }
+    assertTrue(other.exists())
+  }
+
   private fun write(pid: Long, startedAt: Long): Path {
     val f = dir.resolve("ide-$pid.json")
     f.writeText(Json.encodeToString(RunInfo.serializer(), info.copy(ide = info.ide.copy(pid = pid, startedAt = startedAt))))
     return f
+  }
+
+  private companion object {
+    const val OWN_PID = 9_999L
   }
 
   private fun perms(p: Path): String = PosixFilePermissions.toString(p.getPosixFilePermissions(LinkOption.NOFOLLOW_LINKS))

@@ -123,14 +123,14 @@ class RequestRulesTest {
   fun refusesSecurityHeadersWithTwoValues() = listOf("Host", "X-Monet-Nonce", "X-Monet-Time", "X-Monet-Session", "X-Monet-Signature").forEach { name ->
     val h = signed()
     val twice = h + (name to (h.getValue(name) + h.getValue(name)))
-    assertTrue(refused(rules.check("POST", "/v1/state", twice, body)) in setOf(400, 401, 403), name)
+    assertEquals(400, refused(rules.check("POST", "/v1/state", twice, body)), name)
   }
 
   @Test
   fun refusesCaseCollidingSecurityHeaders() = listOf("Host", "X-Monet-Nonce", "X-Monet-Time", "X-Monet-Session", "X-Monet-Signature").forEach { name ->
     val h = signed()
     val colliding = h + (name.lowercase() to h.getValue(name))
-    assertTrue(refused(rules.check("POST", "/v1/state", colliding, body)) in setOf(400, 401, 403), name)
+    assertEquals(400, refused(rules.check("POST", "/v1/state", colliding, body)), name)
   }
 
   @Test

@@ -99,8 +99,9 @@ class LinkServer(private val cs: CoroutineScope) : Disposable {
   fun boundAddress(): InetSocketAddress = synchronized(lock) { checkNotNull(running) { "the link is not running" }.server.address }
 
   /**
-   * Registers [handler] for [path]: a path ending in `/` matches every longer path that starts with it (the longest such prefix
-   * wins), any other path only itself. A later route for the same path replaces the earlier one. Kept until [stop].
+   * Registers [handler] for [path]: a path ending in `/` matches every path that starts with it, itself included (the longest such
+   * prefix wins), any other path only itself; an exact route wins over a prefix. A later route for the same path replaces the
+   * earlier one. Kept until [stop].
    */
   fun route(path: String, handler: suspend (Call) -> Answer) {
     require(path.startsWith("/")) { "a route path starts with /" }
@@ -127,22 +128,25 @@ class LinkServer(private val cs: CoroutineScope) : Disposable {
       val tokenHex = HexFormat.of().formatHex(tokenBytes)
       val clock: () -> Long = System::currentTimeMillis
       val server = HttpServer.create(InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0)
-      val executor = Executors.newFixedThreadPool(POOL_SIZE, NamedThreads())
-      val port = server.address.port
-      val startedAt = ProcessHandle.current().info().startInstant().map { it.toEpochMilli() }.orElse(serviceStartedAt)
-      val state = Running(server, executor, port, tokenBytes, tokenHex, RequestRules(port, tokenBytes, NonceCache(clock = clock), clock), runFile, startedAt)
-      server.executor = executor
-      server.createContext("/") { exchange -> handle(state, exchange) }
-      try {
+      // From here on the socket is open: anything thrown releases it and the pool, and leaves the run folder as it was.
+      var executor: ExecutorService? = null
+      val state = try {
+        val pool = Executors.newFixedThreadPool(POOL_SIZE, NamedThreads()).also { executor = it }
+        val port = server.address.port
+        val startedAt = ProcessHandle.current().info().startInstant().map { it.toEpochMilli() }.orElse(serviceStartedAt)
+        val ready = Running(server, pool, port, tokenBytes, tokenHex, RequestRules(port, tokenBytes, NonceCache(clock = clock), clock), runFile, startedAt)
+        server.executor = pool
+        server.createContext("/") { exchange -> handle(ready, exchange) }
         server.start()
-        runFile.write(runInfo(state, projectPaths(null, null)))
+        runFile.write(runInfo(ready, projectPaths(null, null)))
+        ready
       }
       catch (t: Throwable) {
-        release(state, removeRunFile = false)
+        releaseAfterFailedStart(server, executor)
         throw t
       }
       running = state
-      LOG.info("Monet link listening on 127.0.0.1:$port")
+      LOG.info("Monet link listening on 127.0.0.1:${state.port}")
     }
   }
 
@@ -262,7 +266,7 @@ class LinkServer(private val cs: CoroutineScope) : Disposable {
 
   private fun routeFor(path: String): (suspend (Call) -> Answer)? {
     routes[path]?.let { return it }
-    return routes.entries.filter { it.key.endsWith("/") && path.startsWith(it.key) && path.length > it.key.length }.maxByOrNull { it.key.length }?.value
+    return routes.entries.filter { it.key.endsWith("/") && path.startsWith(it.key) }.maxByOrNull { it.key.length }?.value
   }
 
   private fun signed(state: Running, exchange: HttpExchange, nonce: String, answer: Answer) {
@@ -313,6 +317,17 @@ class LinkServer(private val cs: CoroutineScope) : Disposable {
         LOG.warn("cannot remove the run file", e)
       }
     }
+  }
+
+  /** Closes the socket of a server that may not have started, and stops the pool if there is one. Never throws. */
+  private fun releaseAfterFailedStart(server: HttpServer, executor: ExecutorService?) {
+    try {
+      server.stop(0)
+    }
+    catch (e: Exception) {
+      LOG.debug("closing the link socket after a failed start", e)
+    }
+    executor?.shutdownNow()
   }
 
   private fun runInfo(state: Running, projects: List<String>): RunInfo {

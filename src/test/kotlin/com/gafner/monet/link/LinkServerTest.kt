@@ -244,6 +244,67 @@ class LinkServerTest : MonetLightTestCase() {
     }
   }
 
+  fun testRefusesOversizedBodyQueryAndOddPathsBeforeTheRules() {
+    run {
+      assertEquals(413, rawStatus("/v1/state", contentLength = (1L shl 20) + 1))
+      assertEquals(400, rawStatus("/v1/state?x=1"))
+      for (path in listOf("/v1/./state", "/v1/jobs/../state", "/v1/st%61te", "/v1//state/..", "/v1/a b")) {
+        assertEquals(path, 400, rawStatus(path.replace(" ", "%20")))
+      }
+      // A signed request whose body is just over the limit is refused the same way, and unsigned.
+      val big = call("/v1/state", body = ByteArray((1 shl 20) + 1) { ' '.code.toByte() })
+      assertEquals(413, big.status)
+      assertNull(big.header("x-monet-signature"))
+    }
+  }
+
+  fun testRefusesOtherMethodsAndNonObjectBodiesWithSignedAnswers() {
+    run {
+      val get = call("/v1/state", body = ByteArray(0), method = "GET")
+      assertEquals(405, get.status)
+      assertSigned(get)
+      for (text in listOf("[1]", "\"text\"", "not json", "{")) {
+        val r = call("/v1/state", body = text.toByteArray())
+        assertEquals(text, 400, r.status)
+        assertSigned(r)
+      }
+      // An empty body is an empty object.
+      assertEquals(200, call("/v1/state", body = ByteArray(0)).status)
+    }
+  }
+
+  fun testAThrowingRouteGetsASigned500WithoutStackText() {
+    run {
+      server.route("/v1/test/boom") { throw IllegalStateException("secret-boom-marker") }
+      val r = call("/v1/test/boom")
+      assertEquals(500, r.status)
+      assertSigned(r)
+      val text = r.bodyBytes.toString(Charsets.UTF_8)
+      assertFalse(text, text.contains("secret-boom-marker"))
+      assertFalse(text, text.contains("IllegalStateException"))
+      assertFalse(text, text.contains("\tat "))
+    }
+  }
+
+  fun testRoutingExactBeforePrefixLongestPrefixWinsAndLaterReplaces() {
+    run {
+      fun answering(text: String): suspend (Call) -> Answer = { Answer(200, JsonPrimitive(text)) }
+      server.route("/v1/r/", answering("short"))
+      server.route("/v1/r/deep/", answering("long"))
+      server.route("/v1/r/deep/exact", answering("exact"))
+      fun body(path: String): String = call(path).also { assertEquals(path, 200, it.status) }.bodyBytes.toString(Charsets.UTF_8)
+      assertEquals("\"short\"", body("/v1/r/x"))
+      assertEquals("\"long\"", body("/v1/r/deep/x/y"))
+      assertEquals("\"exact\"", body("/v1/r/deep/exact"))
+      // A prefix route matches its own path too; an exact route only itself; no route, 404.
+      assertEquals("\"short\"", body("/v1/r/"))
+      assertEquals("\"long\"", body("/v1/r/deep/exact/more"))
+      assertEquals(404, call("/v1/rx").status)
+      server.route("/v1/r/", answering("replaced"))
+      assertEquals("\"replaced\"", body("/v1/r/x"))
+    }
+  }
+
   // ---- helpers ----
 
   private class Reply(val status: Int, val headers: Map<String, List<String>>, val bodyBytes: ByteArray, val sentNonce: String) {
@@ -257,19 +318,34 @@ class LinkServerTest : MonetLightTestCase() {
   }.toString().toByteArray()
 
   /** Signs with the run file's token (or [key]) and posts [body] to [path]. */
-  private fun call(path: String, body: ByteArray = stateBody(), key: ByteArray = token): Reply {
+  private fun call(path: String, body: ByteArray = stateBody(), key: ByteArray = token, method: String = "POST"): Reply {
     val nonce = HexFormat.of().formatHex(ByteArray(16).also(random::nextBytes))
     val time = System.currentTimeMillis()
     val request = HttpRequest.newBuilder(URI("http://127.0.0.1:$port$path"))
       .header("X-Monet-Nonce", nonce)
       .header("X-Monet-Time", time.toString())
       .header("X-Monet-Session", "test-session")
-      .header("X-Monet-Signature", Signing.requestMac(key, "POST", path, nonce, time, body))
+      .header("X-Monet-Signature", Signing.requestMac(key, method, path, nonce, time, body))
       .header("Content-Type", "application/json")
-      .POST(HttpRequest.BodyPublishers.ofByteArray(body))
+      .method(method, if (body.isEmpty()) HttpRequest.BodyPublishers.noBody() else HttpRequest.BodyPublishers.ofByteArray(body))
       .build()
     val response = http.send(request, HttpResponse.BodyHandlers.ofByteArray())
     return Reply(response.statusCode(), response.headers().map(), response.body(), nonce)
+  }
+
+  /** The status code of a raw, unsigned HTTP/1.1 request ([target] as sent on the request line, [contentLength] declared, no body). */
+  private fun rawStatus(target: String, contentLength: Long = 0): Int =
+    Socket("127.0.0.1", port).use { socket ->
+      socket.soTimeout = 10_000
+      val request = "POST $target HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nContent-Length: $contentLength\r\nConnection: close\r\n\r\n"
+      socket.getOutputStream().apply { write(request.toByteArray(Charsets.US_ASCII)); flush() }
+      val statusLine = socket.getInputStream().bufferedReader(Charsets.US_ASCII).readLine()
+      statusLine.split(' ')[1].toInt()
+    }
+
+  private fun assertSigned(r: Reply) {
+    assertEquals(r.sentNonce, r.header("x-monet-nonce"))
+    assertTrue(Signing.equalsConstantTime(r.header("x-monet-signature")!!, Signing.responseMac(token, r.sentNonce, r.status, r.bodyBytes)))
   }
 
   private fun readRunFile(): RunInfo = Json.decodeFromString(RunInfo.serializer(), runFilePath.readText())

@@ -44,7 +44,7 @@ data class RunInfo(
  * and fails when a file of that name is there; [rewrite] writes a new file beside it and moves it over; [remove] deletes it.
  * [sweepStale] removes the run files of IDEs that are no longer running. Never logs the file's content (it holds the token).
  */
-class RunFile(private val paths: MonetPaths) {
+class RunFile(private val paths: MonetPaths, private val ownPid: Long = ProcessHandle.current().pid()) {
   /** The pid whose file this instance wrote last; [remove] deletes that one (this process's file when nothing was written). */
   @Volatile
   private var writtenPid: Long? = null
@@ -63,13 +63,15 @@ class RunFile(private val paths: MonetPaths) {
   }
 
   fun remove() {
-    Files.deleteIfExists(fileOf(writtenPid ?: ProcessHandle.current().pid()))
+    Files.deleteIfExists(fileOf(writtenPid ?: ownPid))
   }
 
   /**
    * Removes every `ide-<digits>.json` in `run/` whose IDE is gone: [isAlive] (pid, its start time) is false. A link with such a
    * name is removed itself (its target is never read or touched); a file that cannot be read as a run file, a folder, and any
-   * other name are left alone. Does nothing when `run/` is not there.
+   * other name are left alone. The file named for this process ([ownPid]) is always removed, readable or not: no other live IDE
+   * can have our pid, and the link calls this before it writes its own file, so a leftover must not block that write. Does
+   * nothing when `run/` is not there.
    */
   fun sweepStale(isAlive: (pid: Long, startedAt: Long) -> Boolean) {
     val dir = paths.run
@@ -80,6 +82,7 @@ class RunFile(private val paths: MonetPaths) {
         val attrs = Files.readAttributes(entry, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
         when {
           attrs.isSymbolicLink -> Files.deleteIfExists(entry)
+          attrs.isRegularFile && entry.fileName.toString() == "ide-$ownPid.json" -> Files.deleteIfExists(entry)
           attrs.isRegularFile -> {
             val info = readOrNull(entry) ?: continue
             if (!isAlive(info.ide.pid, info.ide.startedAt)) Files.deleteIfExists(entry)
