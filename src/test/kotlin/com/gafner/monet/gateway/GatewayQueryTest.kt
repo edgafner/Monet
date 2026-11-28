@@ -1,0 +1,190 @@
+package com.gafner.monet.gateway
+
+import com.gafner.monet.store.CustomizationId
+import com.gafner.monet.testing.MonetLightTestCase
+import com.gafner.monet.testing.TestPluginJars
+import com.intellij.diagnostic.LogMessage
+import com.intellij.diagnostic.MessagePool
+import com.intellij.ide.plugins.DisabledPluginsState
+import com.intellij.ide.plugins.InstalledPluginsState
+import com.intellij.ide.plugins.PluginInstaller
+import com.intellij.ide.plugins.PluginManagerCore
+import com.intellij.ide.plugins.PluginXmlPathResolver
+import com.intellij.ide.plugins.loadDescriptor
+import com.intellij.openapi.extensions.PluginId
+import com.intellij.openapi.updateSettings.impl.PluginUpdateSourceService
+import com.intellij.openapi.util.registry.Registry
+import java.nio.file.Path
+import java.time.Instant
+import kotlin.test.assertIs
+
+/**
+ * What the gateway reads from the running IDE (spec §6.2, §6.3 pre-flight, §6.5, §9): the pre-flight, the declared-only compile
+ * classpath, extension points, attributed errors, the update source, and the plugins, modules and ids the IDE has.
+ */
+class GatewayQueryTest : MonetLightTestCase() {
+  private lateinit var jars: TestPluginJars
+  private lateinit var v1: Path
+  private lateinit var v9: Path
+  private lateinit var other: Path
+
+  override fun setUp() {
+    super.setUp()
+    testPluginIds += listOf(ID, OTHER)
+    jars = TestPluginJars(tmpHome.resolve("jars"))
+    v1 = jars.customization(CID, "1", extraXml = """<actions><group id="$GROUP_ID" text="Monet query test"/></actions>""")
+    v9 = jars.customization(CID, "9")
+    other = jars.customization(OTHER_CID, "1")
+  }
+
+  fun testPreflightClearForPlainPlugin() {
+    run { assertEquals(Preflight.Clear, gw.preflight(v1, null)) }
+  }
+
+  fun testPreflightRestartWhenAnotherPluginWouldChange() {
+    run {
+      assertEquals(InstallResult.Loaded, gw.installAndLoad(other))
+      DisabledPluginsState.setEnabledState(setOf(PluginId.getId(OTHER)), false) // loaded but disabled on disk
+      val p = gw.preflight(v1, null) as Preflight.RestartNeeded
+      assertTrue(p.toString(), OTHER in p.otherPlugins)
+    }
+  }
+
+  fun testPreflightRestartWhenWeStagedSomething() {
+    run {
+      gw.stageForRestart(v9, null)
+      assertIs<Preflight.RestartNeeded>(gw.preflight(v1, null))
+    }
+  }
+
+  fun testPreflightRestartWhenAnyoneStagedAnInstall() {
+    run {
+      val otherDescriptor = loadDescriptor(other, false, PluginXmlPathResolver.DEFAULT_PATH_RESOLVER)!!
+      PluginInstaller.installAfterRestart(otherDescriptor, other, null, false) // not through our gateway
+      assertTrue(gw.stagedByUs().isEmpty())
+      assertIs<Preflight.RestartNeeded>(gw.preflight(v1, null))
+    }
+  }
+
+  fun testPreflightRestartWhenIdeFlagSet() {
+    run {
+      InstalledPluginsState.getInstance().isRestartRequired = true
+      assertIs<Preflight.RestartNeeded>(gw.preflight(v1, null))
+    }
+  }
+
+  fun testClasspathHasCoreAndDeclaredModuleOnly() {
+    val cp = gw.compileClasspath(listOf("com.intellij.modules.platform"), listOf("intellij.platform.jewel.ui"))
+    assertTrue(cp.unresolved.toString(), cp.unresolved.isEmpty())
+    assertTrue(cp.jars.toString(), cp.jars.any { it.toString().contains("jewel") })
+    assertFalse(cp.jars.toString(), cp.jars.any { it.fileName.toString().contains("searchEverywhere") })
+    // The core jars are there (util.jar is on the IDE's boot class path), and every jar exists.
+    assertTrue(cp.jars.toString(), cp.jars.any { it.fileName.toString() == "util.jar" })
+    assertTrue(cp.jars.all { it.toFile().isFile })
+    // The Compose UI plugin is on in the test IDE, its modules are available, and the branch is the one we build for.
+    assertTrue(gw.composeEnabled())
+    assertTrue("intellij.platform.jewel.ui" in gw.availableModuleNames())
+    assertEquals("263", gw.ideBranch())
+  }
+
+  fun testUnknownModuleIsUnresolved() {
+    assertEquals(listOf("no.such.module"), gw.compileClasspath(emptyList(), listOf("no.such.module")).unresolved)
+  }
+
+  fun testExtensionPointDynamicFlag() {
+    val ep = gw.extensionPoint("com.intellij.toolWindow")!!
+    assertTrue(ep.dynamic)
+    assertEquals("com.intellij.openapi.wm.ToolWindowEP", ep.beanOrInterface)
+    assertNull(gw.extensionPoint("com.intellij.noSuchThing"))
+    // A project-level one (area IDEA_PROJECT) is found too.
+    assertTrue(gw.extensionPoint("com.intellij.projectViewNodeDecorator")!!.dynamic)
+    // The non-dynamic one Task 8 found in 263.8311.100.
+    assertFalse(gw.extensionPoint("com.intellij.projectIndexesWarmupSupport")!!.dynamic)
+  }
+
+  fun testErrorsAttributedToPlugin() {
+    run {
+      try {
+        assertEquals(InstallResult.Loaded, gw.installAndLoad(v1))
+        val t = gw.classLoaderOf(ID)!!.loadClass("t.V").getMethod("boom").invoke(null) as Throwable // its top frame is in t.V
+        assertEquals("t.V", t.stackTrace.first().className)
+        MessagePool.getInstance().addErrorMessage(LogMessage(t, null, emptyList()))
+        MessagePool.getInstance().awaitPendingJobs()
+        val errors = gw.errorsOf(ID, Instant.EPOCH)
+        assertEquals(errors.toString(), 1, errors.size)
+        assertTrue(errors.single().stack, errors.single().stack.contains("boom from t.V"))
+        assertTrue(gw.errorsOf(OTHER, Instant.EPOCH).isEmpty())
+        assertTrue(gw.errorsOf(ID, Instant.now().plusSeconds(60)).isEmpty())
+      }
+      finally {
+        MessagePool.getInstance().clearErrors()
+      }
+    }
+  }
+
+  fun testUpdateSourceIsSkippedWhenFeatureOff() {
+    // Switched off explicitly: in 263.8311.100 the registry flag is on by default (the light test IDE reports the feature on).
+    Registry.get(UPDATE_SOURCE_FEATURE).setValue(false, testRootDisposable)
+    assertFalse(gw.assignUpdateSource(ID))
+    assertNull(gw.updateSourceOf(ID))
+  }
+
+  fun testUpdateSourceIsStoredWhenFeatureOn() {
+    run {
+      Registry.get(UPDATE_SOURCE_FEATURE).setValue(true, testRootDisposable)
+      try {
+        assertEquals(InstallResult.Loaded, gw.installAndLoad(v1))
+        assertTrue(gw.assignUpdateSource(ID))
+        assertNotNull(gw.updateSourceOf(ID))
+      }
+      finally {
+        // Erased while the feature is still on (the service ignores the call when it is off).
+        PluginUpdateSourceService.getInstance().erasePluginUpdateSourceId(PluginId.getId(ID))
+      }
+    }
+  }
+
+  fun testAvailablePluginsExcludeDisabled() {
+    run {
+      assertEquals(InstallResult.Loaded, gw.installAndLoad(other))
+      assertTrue(OTHER in gw.availablePluginIds()) // control: loaded and enabled
+      DisabledPluginsState.setEnabledState(setOf(PluginId.getId(OTHER)), false)
+      // Still loaded (the brief's `gw.loaded(OTHER)` is null here by design: it reports enabled AND loaded only).
+      assertTrue(PluginManagerCore.isLoaded(PluginId.getId(OTHER)))
+      assertNull(gw.loaded(OTHER))
+      assertFalse(OTHER in gw.availablePluginIds()) // still loaded, disabled on disk; tearDown uninstalls
+    }
+  }
+
+  fun testIdeActionIdCollides() {
+    assertEquals(listOf("EditorCopy"), gw.collidingIds(listOf("EditorCopy"), emptyList(), null))
+    assertEquals(listOf("EditorCopy"), gw.collidingIds(listOf("EditorCopy"), emptyList(), ID))
+  }
+
+  fun testFreshIdsDoNotCollide() {
+    assertEquals(emptyList<String>(), gw.collidingIds(listOf("monet.no.such.action"), listOf("monet.no.such.toolWindow"), null))
+  }
+
+  fun testIdeToolWindowIdCollides() {
+    assertEquals(listOf("Project"), gw.collidingIds(emptyList(), listOf("Project"), null))
+  }
+
+  fun testOwnActionIdDoesNotCollideWhenReplacing() {
+    run {
+      assertEquals(InstallResult.Loaded, gw.installAndLoad(v1))
+      assertEquals(emptyList<String>(), gw.collidingIds(listOf(GROUP_ID), emptyList(), ID))
+      // Control: the id is registered, so for anyone else it collides.
+      assertEquals(listOf(GROUP_ID), gw.collidingIds(listOf(GROUP_ID), emptyList(), null))
+      assertEquals(listOf(GROUP_ID), gw.collidingIds(listOf(GROUP_ID), emptyList(), OTHER))
+    }
+  }
+
+  private companion object {
+    val CID: CustomizationId = CustomizationId.parse("gateway-query")!!
+    val ID: String = CID.pluginId
+    val OTHER_CID: CustomizationId = CustomizationId.parse("gateway-query-other")!!
+    val OTHER: String = OTHER_CID.pluginId
+    val GROUP_ID: String = "monet.test.group.${CID.hash12}"
+    const val UPDATE_SOURCE_FEATURE = "platform.enable.plugin.update.source.feature"
+  }
+}

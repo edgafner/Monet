@@ -1,25 +1,48 @@
 package com.gafner.monet.gateway
 
 import com.gafner.monet.store.CustomizationId
+import com.intellij.diagnostic.MessagePool
+import com.intellij.ide.plugins.ContentModuleDescriptor
 import com.intellij.ide.plugins.DynamicPlugins
 import com.intellij.ide.plugins.IdeaPluginDescriptorImpl
+import com.intellij.ide.plugins.InstalledPluginsState
+import com.intellij.ide.plugins.ModuleLoadingRule
 import com.intellij.ide.plugins.PluginEnabler
 import com.intellij.ide.plugins.PluginInstaller
 import com.intellij.ide.plugins.PluginMainDescriptor
 import com.intellij.ide.plugins.PluginManagerCore
+import com.intellij.ide.plugins.PluginModuleDescriptor
+import com.intellij.ide.plugins.PluginModuleId
+import com.intellij.ide.plugins.PluginUtil
 import com.intellij.ide.plugins.PluginXmlPathResolver
+import com.intellij.ide.plugins.ResolvedPluginSet
 import com.intellij.ide.plugins.loadDescriptor
+import com.intellij.ide.startup.StartupActionScriptManager
+import com.intellij.openapi.actionSystem.ActionManager
+import com.intellij.openapi.actionSystem.ex.ActionManagerEx
+import com.intellij.openapi.application.ApplicationInfo
+import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.EDT
 import com.intellij.openapi.application.PathManager
 import com.intellij.openapi.diagnostic.logger
+import com.intellij.openapi.extensions.ExtensionPoint
 import com.intellij.openapi.extensions.PluginId
+import com.intellij.openapi.extensions.impl.ExtensionPointImpl
 import com.intellij.openapi.progress.ProcessCanceledException
+import com.intellij.openapi.project.ProjectManager
+import com.intellij.openapi.updateSettings.impl.PluginUpdateSourceService
+import com.intellij.openapi.wm.ToolWindowEP
+import com.intellij.openapi.wm.ToolWindowManager
+import com.intellij.platform.buildData.productInfo.ProductInfoLayoutItemKind
+import com.intellij.platform.ide.productInfo.IdeProductInfo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import java.time.Instant
 import kotlin.coroutines.cancellation.CancellationException
 
 private val LOG = logger<Platform263Gateway>()
@@ -67,18 +90,22 @@ class Platform263Gateway : PlatformGateway {
     }
     // Loaded but already disabled on disk (pending a restart): 263 unloads it and deletes the jar, but keeps the descriptor in
     // its plugin set, because its unload removes a plugin from the set only when the plugin is not disabled. That stale
-    // descriptor later collides with a fresh install of the same id. So the flag is lifted for the unload and put back after.
+    // descriptor later collides with a fresh install of the same id. So the flag is lifted for the unload and put back after,
+    // all inside one EDT block: the id is enabled on disk only while the synchronous uninstall call runs, never while this
+    // coroutine waits for the EDT.
     val id = PluginId.getId(pluginId)
-    val disabledWhileLoaded = PluginManagerCore.isLoaded(descriptor) && isDisabled(pluginId)
-    if (disabledWhileLoaded) PluginEnabler.HEADLESS.enableById(setOf(id))
-    try {
-      // Unload (when loaded), then delete the jar; false means the IDE scheduled the delete for the next start instead.
-      val done = withContext(Dispatchers.EDT) { PluginInstaller.uninstallDynamicPlugin(descriptor) }
-      return if (done) UninstallResult.UNINSTALLED else UninstallResult.NEEDS_RESTART
+    val done = withContext(Dispatchers.EDT) {
+      val disabledWhileLoaded = PluginManagerCore.isLoaded(descriptor) && isDisabled(pluginId)
+      if (disabledWhileLoaded) PluginEnabler.HEADLESS.enableById(setOf(id))
+      try {
+        // Unload (when loaded), then delete the jar; false means the IDE scheduled the delete for the next start instead.
+        PluginInstaller.uninstallDynamicPlugin(descriptor)
+      }
+      finally {
+        if (disabledWhileLoaded) PluginEnabler.HEADLESS.disableById(setOf(id))
+      }
     }
-    finally {
-      if (disabledWhileLoaded) PluginEnabler.HEADLESS.disableById(setOf(id))
-    }
+    return if (done) UninstallResult.UNINSTALLED else UninstallResult.NEEDS_RESTART
   }
 
   /**
@@ -136,12 +163,206 @@ class Platform263Gateway : PlatformGateway {
     val dir = pluginsDir()
     if (!Files.isDirectory(dir)) return emptyList()
     val jars = Files.newDirectoryStream(dir, "monet-*.jar").use { s -> s.filter { Files.isRegularFile(it, LinkOption.NOFOLLOW_LINKS) } }
-    return jars.mapNotNull { readDescriptor(it) }
-      .filter { it.id.startsWith(CustomizationId.PLUGIN_ID_PREFIX) }
-      .sortedBy { it.id }
+    return jars.mapNotNull { jar ->
+      // Only `monet-<hash12>.jar` of the id the descriptor declares: any other name is not one of ours as we install them.
+      readDescriptor(jar)?.takeIf { info -> customizationOrNull(info.id)?.let(::jarName) == jar.fileName.toString() }
+    }.sortedBy { it.id }
   }
 
   override fun pluginsDir(): Path = PathManager.getPluginsDir()
+
+  override suspend fun preflight(newJar: Path, replacing: String?): Preflight = withContext(Dispatchers.Default) {
+    val newDescriptor = requireNotNull(loadMainDescriptor(newJar)) { "the IDE cannot read the plugin descriptor in $newJar" }
+    val newId = newDescriptor.pluginId.idString
+    requireCustomization(newId)
+    replacing?.let(::requireCustomization)
+
+    // Quick checks first: anything already waiting for a restart means this swap waits for it too.
+    val staged = stagedByUs()
+    if (staged.isNotEmpty()) {
+      return@withContext Preflight.RestartNeeded(staged, "customizations are already staged for the next restart: ${staged.joinToString()}")
+    }
+    pendingStartupActions()?.let { return@withContext Preflight.RestartNeeded(emptyList(), it) }
+    if (InstalledPluginsState.getInstance().isRestartRequired) {
+      return@withContext Preflight.RestartNeeded(emptyList(), "the IDE already has a restart pending")
+    }
+
+    // The IDE's own check (what its installer runs), with only our plugin added and the old build removed. The target state is
+    // computed from the IDE's actual on-disk state, so a plugin that is loaded but already disabled on disk would be unloaded
+    // along with ours: that, and any other plugin or module that would load, unload or change, makes it a restart.
+    val oldDescriptor = replacing?.let { PluginManagerCore.getPlugin(PluginId.getId(it)) as? PluginMainDescriptor }
+    val ours = setOfNotNull(newId, replacing)
+    val others = LinkedHashSet<String>()
+    val expectOursLoads = DynamicPlugins.expectPluginsState(expectToLoad = listOf(newDescriptor.pluginId))
+    val live = DynamicPlugins.checkCanReconfigureWithoutRestart(
+      addNewCustomPlugins = listOf(newDescriptor),
+      forceRemovePlugins = listOfNotNull(oldDescriptor),
+      extraStateValidator = { target ->
+        others += changedPluginIds(PluginManagerCore.getPluginSet().resolvedPluginSet, target) - ours
+        if (others.isNotEmpty()) "other plugins would change with it: ${others.joinToString()}" else expectOursLoads.validate(target)
+      },
+      pretendEnabled = emptyList(),
+      pretendDisabled = emptyList(),
+    )
+    when {
+      live -> Preflight.Clear
+      others.isNotEmpty() ->
+        Preflight.RestartNeeded(others.toList(), "other plugins would be loaded, unloaded or changed with it: ${others.joinToString()}")
+      else -> Preflight.RestartNeeded(
+        emptyList(),
+        DynamicPlugins.validateCanLoadWithoutRestart(newDescriptor) ?: "the IDE cannot load it without a restart",
+      )
+    }
+  }
+
+  override fun compileClasspath(declaredPlugins: List<String>, declaredModules: List<String>): ClasspathResult {
+    val pluginSet = PluginManagerCore.getPluginSet()
+    val layout = BundledLayout.read()
+    val jars = LinkedHashSet<Path>(layout.coreJars)
+    val unresolved = ArrayList<String>()
+    // Identity: descriptors do not override equals.
+    val visited = HashSet<IdeaPluginDescriptorImpl>()
+
+    // A bundled plugin's own class path is empty (the IDE builds its class loader from its layout), so the jars come from the
+    // layout in product-info.json. A plugin installed from disk has its own class path (one jar, or its lib/ folder).
+    fun mainJars(plugin: PluginMainDescriptor): List<Path> =
+      plugin.ownClassPath?.takeIf { it.isNotEmpty() }
+      ?: layout.pluginJars[plugin.pluginId.idString]
+      ?: plugin.pluginPath.resolve("lib").let { lib ->
+        if (!Files.isDirectory(lib)) emptyList() else Files.newDirectoryStream(lib, "*.jar").use { it.sorted() }
+      }
+
+    // A module without jars of its own has its classes in its plugin's jars (the core's are already in).
+    fun moduleJars(module: ContentModuleDescriptor): List<Path> =
+      module.ownClassPath?.takeIf { it.isNotEmpty() }
+      ?: layout.moduleJars[module.moduleId.name]
+      ?: if (module.parent.pluginId == PluginManagerCore.CORE_ID) emptyList() else mainJars(module.parent)
+
+    lateinit var addPlugin: (PluginModuleDescriptor) -> Unit
+
+    fun addModule(module: ContentModuleDescriptor) {
+      if (!visited.add(module)) return
+      jars += moduleJars(module)
+      for (dep in module.moduleDependencies.modules) pluginSet.findEnabledModule(dep)?.let(::addModule)
+      for (dep in module.moduleDependencies.plugins) pluginSet.findEnabledPlugin(dep)?.let(addPlugin)
+    }
+
+    addPlugin = { descriptor ->
+      when (descriptor) {
+        // A plugin alias declared by a content module (`com.intellij.modules.xml` and the like) means that module.
+        is ContentModuleDescriptor -> addModule(descriptor)
+        is PluginMainDescriptor ->
+          // The core (and its aliases such as com.intellij.modules.platform) adds nothing beyond the core jars.
+          if (descriptor.pluginId != PluginManagerCore.CORE_ID && visited.add(descriptor)) {
+            jars += mainJars(descriptor)
+            for (module in descriptor.contentModules) {
+              if (module.moduleLoadingRule == ModuleLoadingRule.EMBEDDED && pluginSet.findEnabledModule(module.moduleId) === module) {
+                jars += moduleJars(module)
+              }
+            }
+          }
+      }
+    }
+
+    for (id in declaredPlugins) {
+      val descriptor = pluginSet.findEnabledPlugin(PluginId.getId(id))
+      if (descriptor == null || isDisabled(descriptor.pluginId.idString)) unresolved += id else addPlugin(descriptor)
+    }
+    for (name in declaredModules) {
+      val module = pluginSet.findEnabledModule(PluginModuleId.getId(name, PluginModuleId.JETBRAINS_NAMESPACE))
+      if (module == null || isDisabled(module.pluginId.idString)) unresolved += name else addModule(module)
+    }
+    return ClasspathResult(jars.filter { Files.exists(it) }, unresolved)
+  }
+
+  override fun extensionPoint(qualifiedName: String): ExtensionPointInfo? {
+    // Application-level first, then project-level (the default project carries every project-level extension point).
+    val ep: ExtensionPoint<Any> =
+      ApplicationManager.getApplication().extensionArea.getExtensionPointIfRegistered(qualifiedName)
+      ?: ProjectManager.getInstance().defaultProject.extensionArea.getExtensionPointIfRegistered(qualifiedName)
+      ?: return null
+    return ExtensionPointInfo(
+      name = qualifiedName,
+      dynamic = ep.isDynamic,
+      beanOrInterface = (ep as? ExtensionPointImpl<*>)?.className ?: "",
+      declaredBy = ep.pluginDescriptor.pluginId.idString,
+    )
+  }
+
+  override fun errorsOf(pluginId: String, since: Instant): List<AttributedError> {
+    val id = PluginId.getId(pluginId)
+    val sinceMillis = since.toEpochMilli()
+    return MessagePool.getInstance().getFatalErrors(true, true)
+      .filter { it.date.time >= sinceMillis && PluginUtil.getInstance().findPluginId(it.throwable) == id }
+      .map { message ->
+        val t = message.throwable
+        AttributedError(message.date.time, message.message ?: t.message ?: t.javaClass.name, message.throwableText)
+      }
+  }
+
+  override fun assignUpdateSource(pluginId: String): Boolean {
+    requireOursOrCustomization(pluginId)
+    if (!PluginUpdateSourceService.isFunctionalitySupported()) return false
+    val service = PluginUpdateSourceService.getInstance()
+    service.setPluginUpdateSourceId(PluginId.getId(pluginId), service.createCustomRepositoryPluginUpdateSourceId(UPDATE_HOST))
+    return true
+  }
+
+  override fun updateSourceOf(pluginId: String): String? =
+    PluginUpdateSourceService.getInstance().getPluginUpdateSourceId(PluginId.getId(pluginId))?.presentableName
+
+  override fun availablePluginIds(): Set<String> {
+    val ids = LinkedHashSet<String>()
+    for (descriptor in PluginManagerCore.getPluginSet().getEnabledModules()) {
+      // Loaded but disabled on disk counts as missing: it goes away at the next start.
+      if (isDisabled(descriptor.pluginId.idString)) continue
+      if (descriptor is PluginMainDescriptor) ids += descriptor.pluginId.idString
+      descriptor.pluginAliases.mapTo(ids) { it.idString }
+    }
+    return ids
+  }
+
+  override fun availableModuleNames(): Set<String> =
+    PluginManagerCore.getPluginSet().getEnabledModules()
+      .filterIsInstance<ContentModuleDescriptor>()
+      .filterNot { isDisabled(it.pluginId.idString) }
+      .mapTo(LinkedHashSet()) { it.moduleId.name }
+
+  override fun composeEnabled(): Boolean = COMPOSE_PLUGIN_ID in availablePluginIds()
+
+  override fun ideBranch(): String = ApplicationInfo.getInstance().build.baselineVersion.toString()
+
+  override fun collidingIds(actionIds: List<String>, toolWindowIds: List<String>, replacing: String?): List<String> {
+    val actionManager = ActionManager.getInstance()
+    val ownActions = replacing?.let { (actionManager as? ActionManagerEx)?.getPluginActions(PluginId.getId(it))?.toSet() }.orEmpty()
+    val actions = actionIds.distinct().filter { actionManager.getActionOrStub(it) != null && it !in ownActions }
+
+    // Declared tool windows, with the plugins that declare them; and those registered in code in an open project (owner unknown).
+    val declaredBy = HashMap<String, MutableSet<String>>()
+    for (ep in ToolWindowEP.EP_NAME.extensionList) {
+      val id = ep.id ?: continue
+      declaredBy.getOrPut(id) { HashSet() } += ep.pluginDescriptor.pluginId.idString
+    }
+    val registered = ProjectManager.getInstance().openProjects.flatMapTo(HashSet()) { ToolWindowManager.getInstance(it).toolWindowIdSet }
+    val toolWindows = toolWindowIds.distinct().filter { id ->
+      val owners = declaredBy[id].orEmpty()
+      owners.any { it != replacing } || (id in registered && replacing !in owners)
+    }
+    return actions + toolWindows
+  }
+
+  /** Why the IDE's startup action script makes a restart pending, or null when it has no commands. */
+  private fun pendingStartupActions(): String? {
+    val script = PathManager.getStartupScriptDir().resolve(StartupActionScriptManager.ACTION_SCRIPT_FILE)
+    return try {
+      val commands = StartupActionScriptManager.loadActionScript(script)
+      if (commands.isEmpty()) null else "the IDE has ${commands.size} install or delete action(s) waiting for the next restart"
+    }
+    catch (e: IOException) {
+      LOG.info("cannot read the startup action script $script", e)
+      "the IDE's startup action script cannot be read, so a restart may be pending"
+    }
+  }
 
   private fun isLoadedAtAll(pluginId: String): Boolean =
     (PluginManagerCore.getPlugin(PluginId.getId(pluginId)) as? PluginMainDescriptor)?.let { PluginManagerCore.isLoaded(it) } ?: false
@@ -178,6 +399,31 @@ class Platform263Gateway : PlatformGateway {
   private companion object {
     val HASH12 = Regex("^[0-9a-f]{12}$")
 
+    /** Our own plugin's id (never a customization's; those start with `com.gafner.monet.c.`). */
+    const val OWN_PLUGIN_ID = "com.gafner.monet"
+
+    /** The Compose UI plugin of 2026.3 (`plugins/platform-compose-plugin`): Compose, Jewel and Skiko modules. */
+    const val COMPOSE_PLUGIN_ID = "com.intellij.modules.compose"
+
+    /** A made-up host nothing serves (spec §6.5, `.invalid` is reserved, RFC 2606): no update is ever found there. */
+    const val UPDATE_HOST = "updates.monet.invalid"
+
+    /**
+     * The plugin ids (main plugins, content modules and their sub-descriptors) whose loaded state differs between [current] and
+     * [target]: present in one and not the other. Descriptors are compared by identity, so a plugin replaced by another build of
+     * the same id counts as changed.
+     */
+    fun changedPluginIds(current: ResolvedPluginSet, target: ResolvedPluginSet): Set<String> {
+      val before = current.sortedResolvedDescriptors
+      val after = target.sortedResolvedDescriptors
+      return ((before - after) + (after - before)).mapTo(LinkedHashSet()) { it.pluginId.idString }
+    }
+
+    /** [assignUpdateSource] serves customizations and our own plugin (spec §6.5), nothing else. */
+    fun requireOursOrCustomization(pluginId: String) {
+      if (pluginId != OWN_PLUGIN_ID) requireCustomization(pluginId)
+    }
+
     /** The hash12 of a customization plugin id, or null when [pluginId] is not one. */
     fun customizationOrNull(pluginId: String): String? =
       pluginId.takeIf { it.startsWith(CustomizationId.PLUGIN_ID_PREFIX) }
@@ -189,5 +435,32 @@ class Platform263Gateway : PlatformGateway {
       requireNotNull(customizationOrNull(pluginId)) { "$pluginId is not a customization plugin id" }
 
     fun jarName(hash12: String): String = "monet-$hash12.jar"
+  }
+}
+
+/**
+ * The IDE's own jar layout from its `product-info.json`, with paths resolved against the IDE home: the core jars (the boot class
+ * path, `launch[0].bootClassPathJarNames` under `<home>/lib`) and the jars of every bundled plugin and content module.
+ */
+private class BundledLayout(val coreJars: List<Path>, val pluginJars: Map<String, List<Path>>, val moduleJars: Map<String, List<Path>>) {
+  companion object {
+    fun read(): BundledLayout {
+      val info = IdeProductInfo.getInstance().currentProductInfo
+      val home = Path.of(PathManager.getHomePath())
+      val lib = home.resolve("lib")
+      val core = info.launch.firstOrNull()?.bootClassPathJarNames.orEmpty().map { lib.resolve(it) }
+      val plugins = HashMap<String, List<Path>>()
+      val modules = HashMap<String, List<Path>>()
+      for (item in info.layout) {
+        if (item.classPath.isEmpty()) continue
+        val paths = item.classPath.map { home.resolve(it) }
+        when (item.kind) {
+          ProductInfoLayoutItemKind.plugin -> plugins[item.name] = paths
+          ProductInfoLayoutItemKind.moduleV2, ProductInfoLayoutItemKind.productModuleV2 -> modules[item.name] = paths
+          ProductInfoLayoutItemKind.pluginAlias -> {}
+        }
+      }
+      return BundledLayout(core, plugins, modules)
+    }
   }
 }

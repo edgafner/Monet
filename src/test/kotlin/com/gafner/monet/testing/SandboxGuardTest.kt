@@ -24,16 +24,20 @@ class SandboxGuardTest : MonetLightTestCase() {
 
   /**
    * The plugins folder the IDE installs into (and that [MonetLightTestCase.tearDown] deletes `monet-*.jar` from) is the test
-   * sandbox's, never the user's real one.
+   * sandbox's, never the user's real one. [MonetLightTestCase.setUp] asserts the same as a precondition of every light test.
    */
   fun testPluginsDirIsTheTestSandbox() {
-    val pluginsDir = PathManager.getPluginsDir().toAbsolutePath().normalize()
-    assertEquals(ourPluginPath().parent.toAbsolutePath().normalize(), pluginsDir)
-    // IJPGP's test sandbox: <project>/.intellijPlatform/sandbox/<plugin>/<IDE>/plugins-test
-    assertTrue("not in the test sandbox: $pluginsDir", pluginsDir.any { it.toString() == ".intellijPlatform" } && pluginsDir.any { it.toString() == "sandbox" })
-    assertEquals("plugins-test", pluginsDir.fileName.toString())
-    val realJetBrains = Path.of(System.getProperty("user.home"), "Library", "Application Support", "JetBrains")
-    assertFalse("the real plugins folder: $pluginsDir", pluginsDir.startsWith(realJetBrains))
+    assertPluginsDirIsTheTestSandbox()
+  }
+
+  /** The startup action script ([MonetLightTestCase.tearDown] deletes it) is the test sandbox's, never the user's IDE's. */
+  fun testStartupScriptDirIsTheTestSandbox() {
+    val dir = PathManager.getStartupScriptDir().toAbsolutePath().normalize()
+    assertTrue("not in the test sandbox: $dir", dir.startsWith(testSandboxRoot()))
+    assertTrue("not in the test sandbox: $dir", isInTestSandbox(dir))
+    assertFalse("the real IDE folders: $dir", dir.startsWith(REAL_JETBRAINS))
+    val realCaches = Path.of(System.getProperty("user.home"), "Library", "Caches", "JetBrains")
+    assertFalse("the real IDE caches: $dir", dir.startsWith(realCaches))
   }
 
   /** No test touches the real `~/.monet`, the real private folder or the real applied store: the service holds temp roots. */

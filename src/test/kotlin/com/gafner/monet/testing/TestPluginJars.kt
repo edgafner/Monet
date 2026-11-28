@@ -24,14 +24,18 @@ class TestPluginJars(private val root: Path) {
   private var counter = 0
 
   /**
-   * A jar for [id] at [version] whose class `t.V` has `public static String v()` returning [v], with the platform dependency and a
+   * A jar for [id] at [version] whose class `t.V` has `public static String v()` returning [v] and
+   * `public static RuntimeException boom()` (an exception whose top frame is in `t.V`), with the platform dependency and a
    * `notificationGroup` extension. [extraXml] goes inside `<idea-plugin>` after them.
    */
   fun customization(id: CustomizationId, version: String, v: String = version, extraXml: String = ""): Path =
     jar(
       fileName = id.jarName,
       pluginXml = pluginXml(id, version, extraXml),
-      javaSources = mapOf("t/V.java" to "package t; public class V { public static String v() { return \"$v\"; } }"),
+      javaSources = mapOf(
+        "t/V.java" to "package t; public class V { public static String v() { return \"$v\"; } " +
+          "public static RuntimeException boom() { return new RuntimeException(\"boom from t.V\"); } }",
+      ),
     )
 
   /** A jar with the given descriptor and Java sources (relative path → source text). */

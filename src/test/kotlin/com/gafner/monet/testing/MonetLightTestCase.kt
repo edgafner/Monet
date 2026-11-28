@@ -51,6 +51,9 @@ abstract class MonetLightTestCase : BasePlatformTestCase() {
 
   override fun setUp() {
     super.setUp()
+    // A real precondition: every test may install into the plugins folder, and tearDown deletes `monet-*.jar` from it, so it
+    // must be the test sandbox's, never the user's.
+    assertPluginsDirIsTheTestSandbox()
     tmpHome = Files.createTempDirectory("monet-light-")
     // Every path the services use is under the temp folder, never the real ~/.monet or the real private folder.
     service<MonetPathsService>().useForTests(MonetPaths(tmpHome, tmpHome.resolve("private"), tmpHome.resolve("config")), testRootDisposable)
@@ -78,6 +81,22 @@ abstract class MonetLightTestCase : BasePlatformTestCase() {
   protected fun run(body: suspend CoroutineScope.() -> Unit) {
     timeoutRunBlocking(60.seconds) { body() }
   }
+
+  /**
+   * Fails unless the plugins folder the IDE installs into is the test sandbox's: IJPGP's
+   * `<project>/.intellijPlatform/sandbox/<plugin>/<IDE>/plugins-test`, the folder our plugin was loaded from, and not under the
+   * real `~/Library/Application Support/JetBrains`.
+   */
+  protected fun assertPluginsDirIsTheTestSandbox() {
+    val pluginsDir = PathManager.getPluginsDir().toAbsolutePath().normalize()
+    assertEquals(ourPluginPath().parent.toAbsolutePath().normalize(), pluginsDir)
+    assertTrue("not in the test sandbox: $pluginsDir", isInTestSandbox(pluginsDir))
+    assertEquals("plugins-test", pluginsDir.fileName.toString())
+    assertFalse("the real plugins folder: $pluginsDir", pluginsDir.startsWith(REAL_JETBRAINS))
+  }
+
+  /** The IDE folder of the test sandbox (`.../sandbox/<plugin>/<IDE>`), the parent of `plugins-test`. */
+  protected fun testSandboxRoot(): Path = ourPluginPath().parent.parent.toAbsolutePath().normalize()
 
   /** The folder our plugin was loaded from (the test sandbox). */
   protected fun ourPluginPath(): Path = PluginManagerCore.getPlugin(OUR_PLUGIN_ID)!!.pluginPath
@@ -118,7 +137,14 @@ abstract class MonetLightTestCase : BasePlatformTestCase() {
     }
   }
 
-  private companion object {
-    val OUR_PLUGIN_ID: PluginId = PluginId.getId("com.gafner.monet")
+  protected companion object {
+    private val OUR_PLUGIN_ID: PluginId = PluginId.getId("com.gafner.monet")
+
+    /** The real JetBrains folders on macOS, where no test may write. */
+    val REAL_JETBRAINS: Path = Path.of(System.getProperty("user.home"), "Library", "Application Support", "JetBrains")
+
+    /** Whether [path] lies under an IJPGP sandbox (`.intellijPlatform/sandbox`). */
+    fun isInTestSandbox(path: Path): Boolean =
+      path.any { it.toString() == ".intellijPlatform" } && path.any { it.toString() == "sandbox" }
   }
 }

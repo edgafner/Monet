@@ -1,6 +1,8 @@
 package com.gafner.monet.gateway
 
+import kotlinx.serialization.Serializable
 import java.nio.file.Path
+import java.time.Instant
 
 /**
  * Everything the engine asks of the IDE's plugin machinery, in one place. The implementation for branch 263 is
@@ -27,16 +29,33 @@ interface PlatformGateway {
   /** Why the loaded plugin [pluginId] cannot be unloaded without a restart, or null when it can (or is not loaded). Not on the EDT. */
   fun reasonCannotUnload(pluginId: String): String?
 
-  /** Unloads [pluginId] and deletes its jar. Callers put a time limit on it: it waits for the EDT. */
+  /**
+   * Unloads [pluginId] and deletes its jar. Callers put a time limit on it: it waits for the EDT.
+   *
+   * The platform work itself is not cancellable: once it has started on the EDT it runs to the end even when the caller's
+   * coroutine is cancelled or times out. After a timeout or a cancellation, callers re-read [loaded] and [installedJar] instead of
+   * assuming nothing changed.
+   */
   suspend fun uninstall(pluginId: String): UninstallResult
 
   /**
    * Copies [jar] into [pluginsDir] (same file name) and loads it. Never touches the platform while an older version of the same
    * id is still loaded. Callers put a time limit on it: it waits for the EDT.
+   *
+   * The platform work itself is not cancellable: once it has started on the EDT it runs to the end even when the caller's
+   * coroutine is cancelled or times out. After a timeout or a cancellation, callers re-read [loaded] and [installedJar] instead of
+   * assuming nothing changed.
+   *
+   * @throws IllegalArgumentException when the IDE cannot read the descriptor in [jar], its id is not a customization id, or the
+   *   file name is not `monet-<hash12>.jar` of that id.
    */
   suspend fun installAndLoad(jar: Path): InstallResult
 
-  /** Asks the IDE to install [jar] at the next start, deleting the installed version of plugin id [replacing] first, if given. */
+  /**
+   * Asks the IDE to install [jar] at the next start, deleting the installed version of plugin id [replacing] first, if given.
+   * The IDE copies [jar] itself at that start and does not delete it (`deleteSourceFile = false`), so [jar] must still exist then:
+   * pass a file that survives until the next start (the applied store's), never a temporary one.
+   */
   fun stageForRestart(jar: Path, replacing: String?)
 
   /** Plugin ids this gateway staged for the next restart. */
@@ -45,12 +64,91 @@ interface PlatformGateway {
   /** `pluginsDir()/monet-<hash12>.jar` for [pluginId] if that file exists, loaded or not. */
   fun installedJar(pluginId: String): Path?
 
-  /** Every customization descriptor (`com.gafner.monet.c.*`) in [pluginsDir], loaded or not. */
+  /**
+   * Every customization descriptor (`com.gafner.monet.c.*`) in [pluginsDir], loaded or not. A jar is listed only when its file
+   * name is `monet-<hash12>.jar` of the id its descriptor declares.
+   */
   fun installedCustomizations(): List<PluginInfo>
 
   /** The IDE's plugins folder. */
   fun pluginsDir(): Path
+
+  /**
+   * Whether swapping in [newJar] (and taking out the installed plugin [replacing], if given) can happen now without a restart,
+   * and with nothing else changing (spec §6.3 step 3). [RestartNeeded][Preflight.RestartNeeded] when this gateway staged
+   * something, when the IDE's startup script has pending commands (anyone's), when the IDE already wants a restart, or when the
+   * IDE's own check says the new plugin set cannot be reached live or would load, unload or change any other plugin. Changes
+   * nothing. Not on the EDT.
+   */
+  suspend fun preflight(newJar: Path, replacing: String?): Preflight
+
+  /**
+   * The compile classpath for a descriptor that declares [declaredPlugins] and [declaredModules] (spec §6.2): the IDE's core jars
+   * (its boot class path), plus the jars of each declared module with its own `<dependencies>` transitively, plus each declared
+   * plugin's jars and those of its embedded content modules. Nothing else from the IDE: code that uses an undeclared module must
+   * not compile. A declared id this IDE does not have enabled is in [ClasspathResult.unresolved].
+   */
+  fun compileClasspath(declaredPlugins: List<String>, declaredModules: List<String>): ClasspathResult
+
+  /** The application-level extension point [qualifiedName] (`com.intellij.toolWindow`), or null when the IDE has none by that name. */
+  fun extensionPoint(qualifiedName: String): ExtensionPointInfo?
+
+  /** The errors in the IDE's error pool that the IDE attributes to [pluginId] and that were reported at or after [since]. */
+  fun errorsOf(pluginId: String, since: Instant): List<AttributedError>
+
+  /**
+   * Gives [pluginId] a custom-repository update source on a host nothing serves (spec §6.5), so the IDE does not warn about a
+   * plugin without one. False, doing nothing, when the IDE's update-source feature is off.
+   */
+  fun assignUpdateSource(pluginId: String): Boolean
+
+  /** The update source the IDE has for [pluginId], by its shown name, or null when it has none (or the feature is off). */
+  fun updateSourceOf(pluginId: String): String?
+
+  /**
+   * Plugin ids (and plugin aliases such as `com.intellij.modules.platform`) a descriptor may depend on: those of plugins that are
+   * loaded, minus every id on the IDE's disabled list. A plugin still loaded but already disabled on disk counts as missing.
+   */
+  fun availablePluginIds(): Set<String>
+
+  /** Names of the content modules the IDE has enabled. */
+  fun availableModuleNames(): Set<String>
+
+  /** Whether the IDE's Compose UI plugin (`com.intellij.modules.compose`, which carries Compose, Jewel and Skiko) is available. */
+  fun composeEnabled(): Boolean
+
+  /** The running IDE's branch, `263` for 2026.3. */
+  fun ideBranch(): String
+
+  /**
+   * Each of [actionIds] (actions and groups) and [toolWindowIds] that the running IDE already has registered by any plugin other
+   * than [replacing] (the customization's own plugin id when it is being replaced). The IDE unregisters actions and groups by id
+   * on unload with no owner check, so a customization that declared an IDE's own id would remove the IDE's action when it is
+   * removed. Ids come back in the order given, actions first.
+   */
+  fun collidingIds(actionIds: List<String>, toolWindowIds: List<String>, replacing: String?): List<String>
 }
+
+sealed interface Preflight {
+  /** The swap can happen now, and nothing but our plugin changes. */
+  data object Clear : Preflight
+
+  /** Do not swap: keep the build for the next restart. [otherPlugins] are the other plugin ids involved, if known. */
+  data class RestartNeeded(val otherPlugins: List<String>, val reason: String) : Preflight
+}
+
+/** [jars] in classpath order (core first); [unresolved] are declared plugin ids and module names the IDE does not have enabled. */
+data class ClasspathResult(val jars: List<Path>, val unresolved: List<String>)
+
+/**
+ * One extension point. [beanOrInterface] is its bean class or interface name; [declaredBy] the id of the plugin that declares it
+ * (`com.intellij` for the platform).
+ */
+data class ExtensionPointInfo(val name: String, val dynamic: Boolean, val beanOrInterface: String, val declaredBy: String)
+
+/** One error the IDE attributes to a plugin. [timeMillis] is epoch millis (Task 19 serializes it); [stack] the full trace text. */
+@Serializable
+data class AttributedError(val timeMillis: Long, val message: String, val stack: String)
 
 /** What the engine needs to know of one plugin. [extensionNames] are the qualified extension point names it contributes to. */
 data class PluginInfo(val id: String, val version: String, val name: String, val path: Path, val extensionNames: List<String>)
