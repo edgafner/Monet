@@ -19,6 +19,7 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -55,6 +56,46 @@ class MonetPathsTest {
     val d = tmp.resolve("open").createDirectories()
     d.setPosixFilePermissions(PosixFilePermissions.fromString("rwxr-xr-x"))
     assertFailsWith<InsecureFolderException> { paths.ensureSecureDir(d) }
+  }
+
+  private fun mode(p: Path) = PosixFilePermissions.toString(p.getPosixFilePermissions())
+
+  @Test
+  fun everyCreatedComponentFromTheManagedRootIsSecure() {
+    paths.ensureSecureDir(paths.applied)
+    assertEquals("rwx------", mode(paths.monetConfig))
+    assertEquals("rwx------", mode(paths.applied))
+    paths.ensureSecureDir(paths.customizations)
+    assertEquals("rwx------", mode(paths.work))
+    assertEquals("rwx------", mode(paths.customizations))
+    paths.ensureSecureDir(paths.run)
+    assertEquals("rwx------", mode(paths.privateDir))
+    assertEquals("rwx------", mode(paths.run))
+  }
+
+  @Test
+  fun symlinkedManagedRootIsRefused() {
+    val elsewhere = tmp.resolve("elsewhere").createDirectories()
+    paths.work.parent.createDirectories()
+    Files.createSymbolicLink(paths.work, elsewhere)
+    assertFailsWith<InsecureFolderException> { paths.ensureSecureDir(paths.customizations) }
+    assertTrue(elsewhere.listDirectoryEntries().isEmpty())
+  }
+
+  @Test
+  fun symlinkedIntermediateComponentIsRefused() {
+    paths.ensureSecureDir(paths.monetConfig)
+    Files.createSymbolicLink(paths.monetConfig.resolve("mid"), tmp)
+    assertFailsWith<InsecureFolderException> { paths.ensureSecureDir(paths.monetConfig.resolve("mid").resolve("leaf")) }
+  }
+
+  @Test
+  fun looseIntermediateMonetFolderIsRefused() {
+    paths.ensureSecureDir(paths.monetConfig)
+    val mid = paths.monetConfig.resolve("mid").createDirectories()
+    mid.setPosixFilePermissions(PosixFilePermissions.fromString("rwxr-xr-x"))
+    assertFailsWith<InsecureFolderException> { paths.ensureSecureDir(mid.resolve("leaf")) }
+    assertFalse(Files.exists(mid.resolve("leaf")))
   }
 
   @Test

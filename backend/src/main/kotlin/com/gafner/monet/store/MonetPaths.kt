@@ -8,6 +8,7 @@ import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.PosixFileAttributes
 import java.nio.file.attribute.PosixFilePermission
 import java.nio.file.attribute.PosixFilePermissions
 import java.nio.ByteBuffer
@@ -21,7 +22,7 @@ class InsecureFolderException(val path: Path, val reason: String) : IOException(
  *
  * @param home the user's home; the work folder is `<home>/.monet`
  * @param privateRoot the private folder (run file, seen IDEs), per OS, see [privateRootFor]
- * @param ideConfig the IDE's config folder; the applied store is `<ideConfig>/monet/applied`
+ * @param ideConfig the IDE's config folder; Monet's folder there is `<ideConfig>/monet`, the applied store `<ideConfig>/monet/applied`
  */
 class MonetPaths(home: Path, privateRoot: Path, ideConfig: Path) {
   val work: Path = home.resolve(".monet")
@@ -32,23 +33,47 @@ class MonetPaths(home: Path, privateRoot: Path, ideConfig: Path) {
   val privateDir: Path = privateRoot
   val run: Path = privateRoot.resolve("run")
   val seenIdes: Path = privateRoot.resolve("seen-ides")
-  val applied: Path = ideConfig.resolve("monet").resolve("applied")
+  /** `<ideConfig>/monet`: Monet's own folder in the IDE config, a managed root. */
+  val monetConfig: Path = ideConfig.resolve("monet")
+  val applied: Path = monetConfig.resolve("applied")
+
+  private val managedRoots: List<Path> = listOf(work, privateRoot, monetConfig).map { it.normalize() }
 
   /**
-   * Creates [dir] (and missing parents) when absent, mode 0700, then checks it without following links: a real directory,
-   * owned by the current user, mode exactly 0700. Throws [InsecureFolderException] otherwise.
+   * Makes [dir] a secure folder and returns it. When [dir] is a managed root ([work], [privateDir], [monetConfig]) or below
+   * one, every component from that root down to [dir] is created with mode 0700 when absent and checked without following
+   * links: a real directory, owned by the current user, mode exactly 0700. Ancestors of the managed root are only created
+   * when missing (default mode) and never changed or checked. A [dir] outside every managed root gets the same treatment
+   * for the leaf only. Throws [InsecureFolderException] when any checked component fails.
    */
   fun ensureSecureDir(dir: Path): Path {
-    dir.parent?.let { Files.createDirectories(it) }
+    val target = dir.normalize()
+    val root = managedRoots.firstOrNull { target.startsWith(it) }
+    if (root == null) {
+      target.parent?.let { Files.createDirectories(it) }
+      secureOne(target)
+      return dir
+    }
+    root.parent?.let { Files.createDirectories(it) }
+    var current: Path = root
+    secureOne(current)
+    for (name in root.relativize(target)) {
+      if (name.toString().isEmpty()) continue
+      current = current.resolve(name)
+      secureOne(current)
+    }
+    return dir
+  }
+
+  private fun secureOne(dir: Path) {
     try {
+      // The 0700 attribute is applied at creation (umask only removes bits); an existing folder is only checked, never chmod-ed.
       Files.createDirectory(dir, PosixFilePermissions.asFileAttribute(DIR_PERMISSIONS))
-      // The umask may have removed bits at creation; the folder is ours, so make the mode exact.
-      Files.setPosixFilePermissions(dir, DIR_PERMISSIONS)
     }
     catch (_: FileAlreadyExistsException) {
       // Already there (or a link): the checks below decide.
     }
-    val attrs = Files.readAttributes(dir, java.nio.file.attribute.PosixFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+    val attrs = Files.readAttributes(dir, PosixFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
     if (attrs.isSymbolicLink) throw InsecureFolderException(dir, "it is a symbolic link")
     if (!attrs.isDirectory) throw InsecureFolderException(dir, "it is not a directory")
     val user = System.getProperty("user.name")
@@ -56,7 +81,6 @@ class MonetPaths(home: Path, privateRoot: Path, ideConfig: Path) {
     if (attrs.permissions() != DIR_PERMISSIONS) {
       throw InsecureFolderException(dir, "mode is ${PosixFilePermissions.toString(attrs.permissions())}, not rwx------")
     }
-    return dir
   }
 
   /** Creates [file] with [bytes], mode 0600 from the first byte. Throws [FileAlreadyExistsException] when it exists. */
