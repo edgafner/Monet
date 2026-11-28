@@ -542,6 +542,222 @@ Side note: the nested `claude -p` run printed a warning that this machine's Clau
 
 ---
 
+## 18. Step 0b proofs: the real mods API (2026-11-28, Claude Code 2.1.332)
+
+Throwaway mods in the session scratch folder only (`monet-spike`, the §17 spike renamed; `monet-probe`, live runtime
+probes; `monet-caller`, a second plugin; `monet-kitprobe`, kit tests). Each loaded for one session with
+`claude --plugin-dir <dir> --strict-mcp-config`, started from the repo folder in a pseudo-terminal and stopped by
+its own process id. No settings file changed (`~/.claude/settings.json` checksum equal before and after), nothing
+installed, nothing enabled. The generated types are committed in `claude-plugin/.claude-plugin/types/` (`VERSION`
+= `2.1.332`); line numbers below are in its `claude-code/index.d.ts`. The `claude-code-mcp` entry is empty on
+purpose (`--strict-mcp-config`: no MCP server of this machine is named in the repo).
+
+### 18.1 Mods run on this machine
+
+`claude plugin test <scratch mod>` with one kit test: `(pass) one passing test … 1 pass 0 fail`, and no line
+`hooks modules are turned off`. In the interactive `--plugin-dir` session the spike's row above the prompt was drawn
+("AIntelliJ test · the stand-in server is not running [ Retry ]"). **Mods are on.**
+
+### 18.2 The generated types
+
+The engine wrote `.claude-plugin/types/` at the first load: `claude-code/index.d.ts` (23,553 lines, first line
+`// Written by Claude Code 2.1.332.`), `claude-code-tools/index.d.ts`, `claude-code-mcp/index.d.ts`, a
+`tsconfig.json` (`typeRoots ["."]`, `types ["claude-code","claude-code-tools","claude-code-mcp"]`, `include
+["../../hooks","../../types","../../tests"]`) and a `.gitignore` holding `*` (not committed: the folder is
+committed on purpose). It also wrote a mod-level `tsconfig.json` (`{"extends":
+"./.claude-plugin/types/tsconfig.json"}`). The same API is in the plugin-authoring skill's bundled
+`types/claude-code.d.ts`.
+
+### 18.3 `$.tool.register`
+
+`register: (tool: ToolSpec) => Promise<OpValueOf['tool.register']>` (l. 4055), result `{ tool: string }`, the full
+name `mcp__<plugin>__<name>`. `ToolSpec` (l. 19463): `name` ("letters, digits, `_`, `-`; up to 64"),
+`description`, `inputSchema?: Record<string, unknown>` (default `{ type: "object" }`), `isDeferred?: ToolDeferral`
+where `type ToolDeferral = boolean` — "`false` puts its schema in the prompt's tool list, `true` behind ToolSearch.
+Left out, … behind ToolSearch". "Rejects until the session binds, at `session.start`"; "A name registered again is
+replaced". Live: `{"tool":"mcp__monet-probe__probe_echo"}`.
+
+### 18.4 The event filter: a RegExp is accepted for `tool`
+
+`Matcher` (l. 7919–7935): "A leaf is `===` or a RegExp (`{ command: /^p4 / }`); an array is any-of; an object is a
+partial of an OBJECT". A string is never a glob (`mcp__x__*` would match only that literal name). Proved three ways:
+`claude plugin validate` lists `tool.run{tool=/"^mcp__monet-probe__"/}`; a kit test's `$.tool.call` reached the
+regex hook; live, a **second** plugin's `$.tool.call({ tool: 'mcp__monet-probe__probe_echo', … })` answered
+`{"result":"echo: from-caller"}` and a model turn's call answered `echo: hi` ("Allowed by auto mode"). A plugin's
+own `$.tool.call` of its own tool skips its own hooks ("The hooks of the calling plugin are skipped here as on every
+op") and fails with "registered the tool probe_echo but no hook answered this call". The array form works for the
+guard: `{ tool: ['Read', 'Write', 'Edit', 'NotebookEdit', 'Grep', 'Glob'] }` type-checks and denied all of them
+in a kit test.
+
+`.catch` (`Registration`, l. 12974; `CatchHandler`, l. 1682): one per registration, the handler is `($, e, next)`
+with `next.called` and `next.error`; the documented guard form is
+`.catch(($, e, next) => next.called ? next(e) : { deny: 'why' })`. Budget `HookBudget.ms` 10 s of the hook's own
+time, `catchMs` 1 s; for a `tool.call`/`tool.run` hook "on a tool its own plugin registered" there is no budget ("it
+is that tool's body").
+
+### 18.5 `tool.call` / `tool.run` deny result
+
+`ToolCallResult` (l. 18660) is `{ deny: string }` | `{ result, context?, ref?, text?, isReadOnly? }` |
+`{ isError: true, result, text?, … }`. `deny`: "Refuses the call: the model receives the text as an error result.
+… Returned after the tool answered without error it withholds that result and undoes nothing". Kit: a `tool.call`
+guard's deny reached the caller as `{"deny":"private folder"}`; a `tool.run` hook that threw, through its `.catch`
+deny, reached the engine caller as `{"isError":true,"text":"kitprobe failed: no implementation for fs.read"}`.
+
+### 18.6 `$.http.fetch`
+
+`fetch: (url: string, init?: HttpInit) => Promise<HttpResponse>` (l. 4612). `HttpInit`: `method?`,
+`headers?: Record<string, string>`, `body?`, `auth?`, `socketPath?`, `compress?`. `HttpResponse`: `status: number`,
+`ok: boolean`, `headers: Record<string, string>` — "Response headers, **lower-cased names**", `text: string`. No
+timeout option (Claude Code's own cap is 30 s per request, §17). Live against a local server that sent
+`X-Monet-Signature: AbC123`, `X-Monet-Nonce`, `X-Mixed-Case-Header`:
+
+```
+"headers": {"content-length":"11","content-type":"application/json","date":"…","server":"BaseHTTP Python/3.15.2",
+            "x-mixed-case-header":"v","x-monet-nonce":"n0nce","x-monet-signature":"AbC123"}
+```
+
+What the server received: `X-Monet-Nonce` and `x-monet-time` spelled as the mod wrote them, plus
+`Connection: keep-alive`, `User-Agent: Bun/1.4.6`, `Accept: */*`, `Host: 127.0.0.1:<port>`,
+`Accept-Encoding: gzip, deflate, br, zstd`, `Content-Length`. **No `Origin` and no `Sec-Fetch-*`**, and `Host` is
+exactly `127.0.0.1:<port>`, so the endpoint's rules (spec §7.2) let the connector through.
+
+### 18.7 `$.fs.read / list / stat / exists`
+
+- `read: FsReadCall` (l. 4339): the text (or `{ base64 }` with `{ as: 'bytes' }`, ranges with `offset`/`length`);
+  rejects when missing or over 4 MiB.
+- `list: (path?: string) => Promise<FsEntry[]>` (l. 4360). `FsEntry` (l. 6921): `name`, `kind: 'file' | 'dir' |
+  'other'`, `size`, `mtimeMs`, **`isLink: boolean`** ("A symbolic link is `other` with `isLink`"; links not
+  followed).
+- `exists: (path: string) => Promise<boolean>` (l. 4365).
+- `stat: (path: string, options?: FsStatOptions) => Promise<FsStat>` (l. 4421). **Real path: yes.** `{ resolve: true }`
+  adds `realPath?: string` — "absolute, every symbolic link followed, `.` and `..` folded"; absent when the path
+  leads nowhere or a hook withheld it; "a hard link, a volume or file-id spelling (macOS `/.vol/`) or a case alias
+  keeps its own spelling". Rejects "` failed: ENOENT` last for a missing path". Live: `stat('/tmp', { resolve:
+  true })` → `{"kind":"dir","isLink":true,"realPath":"/private/tmp",…}`. The type's own example is a Read guard
+  allow-listing on `realPath`, and for a Write to a file not there yet it resolves the parent folder.
+- Also `write: (path, text) => Promise<void>` (creates folders).
+
+### 18.8 `$.process.run`
+
+`run: (argv: readonly string[], init?: ProcessRunInit) => Promise<ProcessRunResult>` (l. 4637). `ProcessRunInit`:
+`cwd?`, `env?`, `stdin?`, **`timeoutMs?`** ("30 seconds when absent, ten minutes at most"). Result `{ exitCode,
+stdout, stderr, isStdoutTruncated, isStderrTruncated }` (4 MiB per stream). "CLI only". The OS needs no program:
+`$.session.machine()` (l. 3757) answers `sysname` as `uname -s` prints it, and `$.session.info()` a `platform`.
+
+### 18.9 `$.clock`, `$.env`
+
+`now: () => Promise<number>` (l. 4534, ms since the epoch); `sleep: (ms: number, options?: SleepOptions) =>
+Promise<void>` (l. 4548, `{ signal?: AbortSignal }`; the sleep counts against the hook's budget); also `after`,
+`every`. `$.env.get: (name: string) => Promise<string | undefined>` (l. 4757); "`name` must be a string literal".
+Live: `HOME` → the user's home folder.
+
+### 18.10 `$.session.version`, `$.session.cwd`, a session id
+
+- `version: () => Promise<SessionVersion>` (l. 3715): `{ version: string; base?: string; builtAt?: string }`. Live:
+  `{"version":"2.1.332","base":"2.1.332","builtAt":"2026-11-24T19:09:44Z"}`.
+- `cwd: () => Promise<string>` (l. 3623), absolute; `root()` is the project root. Live: the repo folder.
+- **A session id exists:** `id: () => Promise<string>` (l. 3644), "the session's id (the transcript file's name)".
+  Live: a UUID (`fbab1471-d90b-469d-bca5-9272f287a45a`). `$.process.hookEnv()` also carries
+  `CLAUDE_CODE_SESSION_ID`. So `X-Monet-Session` is `await $.session.id()`; no random id is needed. (Randomness, if
+  wanted, is `crypto.getRandomValues` / `crypto.randomUUID`; there is no `io.random` in the API.)
+
+### 18.11 `$.command.register` and `$.command.run`
+
+`register: (command: CommandSpec) => Promise<{ command: string }>` (l. 4098). `CommandSpec` (l. 2454): `name`,
+`description`, `argumentHint?`, `immediate?: true`, `aliases?`, `isHidden?: true`, `isTerminalOnly?: true`,
+`isWorkspaceFree?: true`; "a built-in's name is refused". Served by `on('command.run', { command }, …)` returning
+`{ text }`. `$.command.run` (l. 4082) "Runs a slash command as if the person typed `/command args` … queued and run
+once the session is idle", rejecting "inside a hook the turn or the session's start waits on".
+
+### 18.12 The path field of each file tool (`claude-code-tools`)
+
+`Read.file_path`, `Write.file_path`, `Edit.file_path`, `NotebookEdit.notebook_path` — all "The absolute path …".
+**Grep and Glob are not in this build's table** (the native macOS build does not register them; the reference says
+to compare them through `String(e.tool)`). Their path field is `path` in builds that have them, which these types
+cannot confirm; a kit test with `{ tool: 'Grep', pattern, path }` reached the guard and was denied, so a guard
+reading `path` for Grep/Glob works where they exist and costs nothing where they do not.
+
+### 18.13 The kit's stubs
+
+Under `claude plugin test` nothing answers `$` by itself: "beneath them the bottom hook throws, naming its event"
+(seen: "no implementation for fs.read"). The test's own `on` stands for the engine, and a call on `$` is answered
+`{ value }` (or refused `{ deny }`, `ValueOrDeny`). Event names and argument shapes (`EventCalls`, l. 9420–9530):
+`fs.read { path, as, offset?, length? }`, `fs.list { path }`, `fs.stat { path, resolve }`, `fs.exists { path }`,
+`http.fetch { url, init? }`, `process.run { argv, init? }`, `tool.register` (the `ToolSpec`), `session.start` (answered
+`{ cwd }`, not `{ value }`). Proved in a kit test:
+
+```ts
+on('fs.read', (_, e) => ({ value: '{"port":1}' }))
+on('fs.stat', (_, e) => ({ value: { kind: 'file', size: 1, mtimeMs: 0, isLink: false, realPath: e.resolve ? '/real/run.json' : undefined } }))
+on('http.fetch', (_, e) => ({ value: { status: 200, ok: true, headers: { 'x-monet-signature': 'sig' }, text: '{}' } }))
+on('process.run', (_, e) => ({ value: { exitCode: 0, stdout: 'hi\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+on('tool.register', (_, e) => ({ value: { tool: `mcp__monet-kitprobe__${e.name}` } }))
+```
+
+The `http.fetch` stub saw the request headers as the mod spelled them (`{"X-Monet-Nonce":"n"}`), and
+`process.run` saw `timeoutMs`. `mock` offers only `clock`, `store`, `env` and `session`; there is no `mock.fs`,
+`mock.http` or `mock.process`.
+
+### 18.14 What `$.session.authorize` does
+
+Not a folder grant. `authorize: () => Promise<SessionAuthorization>` (l. 3827), `{ handle: string; kind: 'bearer'
+| 'api-key' } | null`: "Holds the session's Anthropic credential on the host and answers an opaque handle", spent
+through `$.http.fetch(url, { auth: handle })` "only for a first-party host". Monet has no use for it.
+
+### 18.15 Runtime question (a): sibling imports — yes
+
+`register.tsx` with `import { hex, x } from './lib/x.ts'` loaded live (`"siblingImport": "sibling-import-ok"`) and
+under the kit. The API header says so too: "The module, and every file it imports from the plugin, is named .ts,
+.tsx, …". One wrinkle: `claude plugin validate` prints a non-failing warning `TS5097: An import path can only end
+with a '.ts' extension when 'allowImportingTsExtensions' is enabled` (its type check ignores the mod's own
+`tsconfig.json`); the connector's own `tsc` config sets `allowImportingTsExtensions`.
+
+### 18.16 Runtime question (b): adding `~/.monet` to the session — yes, through `/add-dir`, with the person's answer
+
+`$.session.authorize` cannot (18.14). `$.command.run({ command: 'add-dir', args: <absolute dir> })` can:
+
+- It shows "› Prompt from the monet-probe plugin ❯ /add-dir <dir>", then the built-in's two questions: "This session
+  hasn't worked here before. Is this a directory you created or one you trust? … Your answer holds for this
+  session." (**No, leave it out** preselected / Yes, add it), then "Add directory to workspace" (**1. Yes, for this
+  session** preselected / 2. Yes, and remember this directory / 3. No).
+- Answered "Yes, add it" + "Yes, for this session": "Added <dir> as a working directory for this session";
+  `classic.DirectoryAdded` fired with `"source":"slash_command"` and the directory; no settings file changed.
+- `$.command.run` resolves `{}` whether the person adds or declines (declined: 33 s later, `{}`), so success is
+  read from `classic.DirectoryAdded`, not from the result.
+- **From a `tool.run` hook it rejects at once:** "command.run: called from a tool.run hook, it would wait on the
+  turn this hook is holding; run it from a later event (turn.complete) (host check)". From `turn.complete` (after
+  `next(e)`, not awaited) it works: the questions appear when the turn ends. From `session.start` it must be
+  deferred too (here `$.clock.after(3000, …)`).
+- The mod cannot stop the person from picking "Yes, and remember this directory", which writes their settings.
+- After the add, `$.tool.check` for Read in the folder said `allow`; for Write it still said `ask` in auto mode, the
+  same as a Write in the session's own folder.
+
+### 18.17 Runtime: HMAC-SHA256 — `crypto.subtle` has only `digest`
+
+The global types declare `crypto.subtle` with `digest` alone (l. 21923: `readonly subtle: { digest(algorithm, data):
+Promise<ArrayBuffer> }`, plus `randomUUID`, `getRandomValues`). Live: `Object` keys of `crypto.subtle` → `["digest"]`;
+`subtle.importKey` → `TypeError: subtle.importKey is not a function`. **`crypto.subtle` HMAC does not work.**
+HMAC-SHA256 built by hand on `crypto.subtle.digest('SHA-256', …)` (RFC 2104: 64-byte block, `0x36`/`0x5c` pads)
+gives the right answer: key `000102…1f` (32 bytes), message
+`monet-req-v1\nPOST\n/tool/echo\nn0nce\n1700000000\nabc` → `4a75039a41dda5e3a38b617c7d5f5d29966a9f6a26f175256eed013c1fd35cc9`,
+equal to `openssl dgst -sha256 -mac HMAC -macopt hexkey:000102…1f`. `sha256("abc")` → `ba7816bf…15ad` (correct).
+
+### 18.18 Fallbacks taken
+
+- **Sibling imports: yes** → no `bundleConnector` step; `hooks/lib/*.ts` ship as files and `register.tsx` imports
+  them with `.ts` extensions.
+- **Add-dir: yes, by `$.command.run({ command: 'add-dir', args })` with the person answering the built-in's
+  questions** (started after the turn, from `turn.complete`; confirmed by `classic.DirectoryAdded`) → Task 21 does
+  that instead of only printing the text; it still prints "type `/add-dir ~/.monet`" where the command cannot run
+  (it rejects, nothing is drawn, `claude -p`) or the person declined.
+
+### 18.x Closed-RustRover file install — pending (controller runs it)
+
+Step 1 of Task 4 (unpack the Task 3 zip into a closed RustRover's plugins folder, start it, check Settings →
+Plugins, remove it) runs after the user confirms the folder. Results go here.
+
+---
+
 ## Sources
 
 - Forum: [Kotlin Notebook Meets IntelliJ Platform (thread 2462)](https://platform.jetbrains.com/t/kotlin-notebook-meets-intellij-platform-advancing-ide-plugin-development/2462)
