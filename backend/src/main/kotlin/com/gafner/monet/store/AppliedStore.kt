@@ -16,6 +16,7 @@ import kotlin.io.path.deleteRecursively
  * <root>/<hash12>/builds/<treeHash>/snapshot/        the copied source
  * <root>/<hash12>/builds/<treeHash>/monet-<hash12>.jar
  * <root>/<hash12>/{current,lastgood,inflight,pending}   one- or two-line marker files
+ * <root>/<hash12>/id                                the customization id, so [ids] can name what is stored
  * <root>/<hash12>/staging/<uuid>/                    where a snapshot is copied before [commit]
  * ```
  *
@@ -52,6 +53,7 @@ class AppliedStore(private val paths: MonetPaths, private val root: Path = paths
    */
   fun commit(snapshot: Snapshot, jar: Path): Path {
     val id = snapshot.id
+    writeId(id)
     val build = buildPath(id, snapshot.hash)
     val storedSnapshot = build.resolve(SNAPSHOT)
     if (Files.isDirectory(storedSnapshot, LinkOption.NOFOLLOW_LINKS)) {
@@ -79,6 +81,7 @@ class AppliedStore(private val paths: MonetPaths, private val root: Path = paths
   /** Makes [hash] the current build; the build that was current becomes the last good one. */
   fun setCurrent(id: CustomizationId, hash: String) {
     val dir = secureIdDir(id)
+    writeId(id)
     val old = readMarker(dir.resolve(CURRENT))?.lineSequence()?.firstOrNull()
     if (old != null && old != hash) writeMarker(dir.resolve(LAST_GOOD), old)
     writeMarker(dir.resolve(CURRENT), checkedHash(hash))
@@ -114,6 +117,22 @@ class AppliedStore(private val paths: MonetPaths, private val root: Path = paths
 
   fun clearPending(id: CustomizationId) {
     Files.deleteIfExists(idDir(id).resolve(PENDING))
+  }
+
+  /**
+   * The customizations this store holds builds of, by their `id` file (written at [commit] and [setCurrent]), sorted. A folder
+   * whose `id` file is missing, unreadable, not a customization id, or not the id of that folder's hash is skipped.
+   */
+  fun ids(): List<CustomizationId> {
+    if (!Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)) return emptyList()
+    val result = ArrayList<CustomizationId>()
+    Files.newDirectoryStream(root).use { dirs ->
+      for (dir in dirs) {
+        val id = readMarker(dir.resolve(ID))?.let { CustomizationId.parse(it) } ?: continue
+        if (id.hash12 == dir.fileName.toString()) result += id
+      }
+    }
+    return result.sortedBy { it.value }
   }
 
   /** Removes everything stored for [id]. */
@@ -197,6 +216,11 @@ class AppliedStore(private val paths: MonetPaths, private val root: Path = paths
     null
   }
 
+  private fun writeId(id: CustomizationId) {
+    val file = secureIdDir(id).resolve(ID)
+    if (readMarker(file) != id.value) writeMarker(file, id.value)
+  }
+
   private fun writeMarker(file: Path, text: String) = paths.replaceSecureFile(file, text.toByteArray(Charsets.UTF_8))
 
   private fun checkedHash(hash: String): String {
@@ -244,6 +268,7 @@ class AppliedStore(private val paths: MonetPaths, private val root: Path = paths
     const val LAST_GOOD = "lastgood"
     const val IN_FLIGHT = "inflight"
     const val PENDING = "pending"
+    const val ID = "id"
     val HASH = Regex("[0-9A-Za-z]{1,128}")
   }
 }

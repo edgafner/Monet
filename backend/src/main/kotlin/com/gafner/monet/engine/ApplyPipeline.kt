@@ -130,7 +130,7 @@ class ApplyPipeline(
     if (copy.hash != hash) {
       return finish(id, invalid(id, listOf("refused: the applied snapshot $hash no longer matches its hash (${copy.hash}); needs Apply")))
     }
-    return finish(id, buildAndSwap(id, copy, compileRoot = stored))
+    return finish(id, buildAndSwap(id, copy, compileRoot = stored, rebuilding = true))
   }
 
   /**
@@ -197,7 +197,8 @@ class ApplyPipeline(
 
   // ---- steps 2 and the start of 3: validate, compile, package ----
 
-  private suspend fun buildAndSwap(id: CustomizationId, snapshot: Snapshot, compileRoot: Path): Report {
+  /** [rebuilding]: [snapshot] is a stored build compiled again for this IDE ([rebuild]), not a new apply. */
+  private suspend fun buildAndSwap(id: CustomizationId, snapshot: Snapshot, compileRoot: Path, rebuilding: Boolean = false): Report {
     val raw = try {
       Files.readString(snapshot.dir.resolve(PLUGIN_XML))
     }
@@ -237,7 +238,7 @@ class ApplyPipeline(
     gw.reasonCannotLoad(packedJar)?.let { return invalid(id, listOf(cannotLoadLive(it)), ok.name) }
     // Stored before anything in the IDE changes: the in-flight and pending marks name a stored build, never a scratch file.
     val jar = applied.commit(snapshot, packedJar)
-    return swap(id, jar, snapshot.hash, plan(ok, version))
+    return swap(id, jar, snapshot.hash, plan(ok, version), rebuilding)
   }
 
   /** Every extension point exists here and loads live, and no action or tool window id is already the IDE's (or another plugin's). */
@@ -299,7 +300,7 @@ class ApplyPipeline(
 
   // ---- steps 3 to 9: the swap ----
 
-  private suspend fun swap(id: CustomizationId, jar: Path, hash: String, plan: Plan): Report {
+  private suspend fun swap(id: CustomizationId, jar: Path, hash: String, plan: Plan, rebuilding: Boolean = false): Report {
     val pluginId = id.pluginId
     if (gw.inPluginSetNotLoaded(pluginId)) {
       // The IDE found it disabled at startup and keeps that descriptor for the session (findings §18.20): installing or
@@ -390,8 +391,9 @@ class ApplyPipeline(
 
       // Step 8: take the new build out and put the last good one (the build that was current before this apply) back. The
       // in-flight mark moves to the last good build first (or goes, when there is none): an exit during the rollback must not
-      // leave the failed build for startup to install.
-      val lastGood = applied.currentJar(id)
+      // leave the failed build for startup to install. When the build that failed IS current (a rebuild of it, or an apply of
+      // the same tree hash), its jar was replaced in place by the one that just failed: there is nothing earlier to put back.
+      val lastGood = applied.currentJar(id)?.takeIf { applied.currentHash(id) != hash }
       if (lastGood != null) applied.markInFlight(id, lastGood) else applied.clearInFlight(id)
       var removed = true
       if (gw.loaded(pluginId) != null || gw.installedJar(pluginId) != null) {
@@ -407,12 +409,20 @@ class ApplyPipeline(
       // puts `current` back instead of taking the missing jar for an uninstall on the Plugins page.
       val installedNow = gw.installedJar(pluginId) != null && removed
       records.updateIf(id.value, { true }) { it.copy(lastSeenInstalled = installedNow) }
+      // A rebuild for this IDE that does not load, with nothing to go back to, stays off with that note, so the next start does
+      // not try it again. The applied build and its snapshot are kept (Enable tries it again, Apply builds the source).
+      val offAfterRebuild = rebuilding && !back && lastGood == null
+      if (offAfterRebuild) {
+        records.updateIf(id.value, { true }) { it.copy(wanted = false, note = "load failed after rebuilding it for this IDE: $failure; Apply after a fix") }
+        writeOnIds()
+      }
       applied.clearInFlight(id)
       records.get(id)?.let { r -> oldLoader?.let { watchFreed(id, it, r) } }
       if (back) gw.assignUpdateSource(pluginId)
       token?.let { ui.restore(it) }
       val after = when {
         back -> "the previous version is running again"
+        offAfterRebuild -> "the rebuilt version was taken out and stays off; its applied snapshot is kept"
         lastGood == null -> "there was no earlier version to put back"
         else -> "the previous version could not be put back"
       }

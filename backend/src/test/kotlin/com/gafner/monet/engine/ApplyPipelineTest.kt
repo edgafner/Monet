@@ -219,6 +219,17 @@ class ApplyPipelineTest {
     assertTrue(compiler.lastRequest!!.sources.startsWith(applied.snapshotDir(id, hash)!!))
   }
 
+  /** A rebuild of `current` replaces its jar in place: when it fails to load, nothing earlier exists to put back, so none is. */
+  @Test fun rebuildThatFailsToLoadIsNotPutBackAndStaysOff() {
+    apply()
+    val hash = records.get(id)!!.appliedHash!!
+    gw.nextLoadMissesExtensions = true
+    val r = runBlocking { pipeline.rebuild(id, hash) }
+    assertEquals(Outcome.LOAD_FAILED, r.outcome); assertEquals(false, r.oldVersionBack); assertContains(r.message, "stays off")
+    assertEquals(listOf("install", "uninstall", "install", "uninstall"), gw.swapCalls)
+    assertFalse(records.get(id)!!.wanted); assertTrue(applied.inFlight().isEmpty()); assertTrue(applied.snapshotDir(id, hash) != null)
+  }
+
   @Test fun gatewayCallThatHangsReturnsBlocked() {
     gw.preflightDelay = 1.hours
     val r = applyWithQuietWait(100.milliseconds)

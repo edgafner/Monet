@@ -4,7 +4,12 @@ import com.gafner.monet.descriptor.COMPOSE_MODULES
 import com.gafner.monet.descriptor.DescriptorContext
 import com.gafner.monet.descriptor.DescriptorResult
 import com.gafner.monet.descriptor.DescriptorRules
+import com.gafner.monet.snapshot.SnapshotCopier
+import com.gafner.monet.snapshot.SnapshotResult
+import com.gafner.monet.store.AppliedStore
 import com.gafner.monet.store.CustomizationId
+import com.gafner.monet.store.CustomizationRecord
+import com.gafner.monet.store.MonetPathsService
 import com.gafner.monet.store.RecordStore
 import com.gafner.monet.testing.MonetLightTestCase
 import com.gafner.monet.testing.TestPluginJars
@@ -89,6 +94,34 @@ class EngineEndToEndTest : MonetLightTestCase() {
       assertNull(action("monet.e2e.say"))
       assertEquals(Outcome.REMOVED, awaitDone(engine.submitRemove(id, everywhere = true)).outcome)
       loader.ensureCollectedWithinTimeout(10_000)
+    }
+  }
+
+  /**
+   * Spec 6.6: after an IDE upgrade the startup check rebuilds the applied snapshot; when it no longer compiles, the list shows
+   * "compile failed" with the errors, though no job of its own ran in this session.
+   */
+  fun testStartupCompileFailureShowsInTheList() {
+    run {
+      val id = id("e2e-startup")
+      val src = engine.create(id, "E2E startup", compose = false)
+      src.resolve("src").createDirectories().resolve("Broken.kt").writeText("package e2e\n\nfun broken(): Int = \"not an int\"\n")
+      // The applied store as an older IDE left it: the snapshot, a jar this IDE cannot use, a record built for branch 253.
+      val applied = AppliedStore(service<MonetPathsService>().paths)
+      val snapshot = assertIs<SnapshotResult.Ok>(SnapshotCopier().copy(src, applied.newStagingDir(id), id)).snapshot
+      val stale = tmpHome.resolve("stale.jar").also { it.writeText("built for another IDE") }
+      applied.commit(snapshot, stale)
+      applied.setCurrent(id, snapshot.hash)
+      records.put(CustomizationRecord(id = id.value, name = "E2E startup", wanted = true, appliedHash = snapshot.hash, builtForBranch = "253"))
+
+      val report = awaitDone(engine.submitReconcile())
+      assertEquals(report.toString(), Outcome.LOADED, report.outcome)
+      assertTrue(report.problems.toString(), report.problems.any { it.startsWith("${id.value}: COMPILE_FAILED") })
+      val row = engine.list().single { it.id == id.value }
+      assertEquals("compile failed", row.state)
+      assertEquals(Outcome.COMPILE_FAILED, row.lastReport!!.outcome)
+      assertTrue(row.lastReport!!.errors.toString(), row.lastReport!!.errors.any { it.file.endsWith("Broken.kt") })
+      assertNull(gw.loaded(id.pluginId))
     }
   }
 

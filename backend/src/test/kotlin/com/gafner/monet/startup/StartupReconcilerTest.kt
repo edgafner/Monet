@@ -1,5 +1,7 @@
 package com.gafner.monet.startup
 
+import com.gafner.monet.compiler.CompileError
+import com.gafner.monet.compiler.CompileResult
 import com.gafner.monet.engine.ApplyPipeline
 import com.gafner.monet.engine.FakeCompiler
 import com.gafner.monet.engine.FakePlatformGateway
@@ -86,7 +88,7 @@ class StartupReconcilerTest {
   /** The reconciler of an IDE whose gateway is [g] (normally a [FakePlatformGateway.restartedGateway]). */
   private fun reconciler(g: FakePlatformGateway): StartupReconciler {
     val p = pipelineOn(g)
-    return StartupReconciler(g, records, applied, p, Lifecycle(g, records, applied, ui, paths, ideState, p, clock = { Instant.EPOCH }))
+    return StartupReconciler(g, records, applied, p, Lifecycle(g, records, applied, ui, paths, ideState, p, clock = { Instant.EPOCH }), paths)
   }
 
   private fun reconcile(g: FakePlatformGateway): List<Report> = runBlocking { reconciler(g).reconcile() }
@@ -376,6 +378,158 @@ class StartupReconcilerTest {
     assertTrue(records.get(id)!!.wanted); assertEquals("loaded", records.get(id)!!.reconcileState)
     assertEquals(hashes["h1"], applied.currentHash(id)); assertEquals(sha(applied.currentJar(id)!!), sha(installed()))
     assertTrue(applied.inFlight().isEmpty())
+  }
+
+  private fun lifecycleOn(g: FakePlatformGateway) = Lifecycle(g, records, applied, ui, paths, ideState, pipelineOn(g), clock = { Instant.EPOCH })
+
+  // ---- fix round 1 ----
+
+  /** I1: the first apply's record never reached the disk; `current` and the installed jar did. Rewritten, not "unknown". */
+  @Test fun lostFirstRecordIsRecreatedFromTheAppliedStore() {
+    apply()
+    records.remove(id)
+
+    val fresh = gw.restartedGateway(loadInstalled = true)
+    val reports = reconcile(fresh)
+    assertEquals(Outcome.LOADED, reports.of().outcome); assertTrue(reports.none { it.id == id.pluginId })
+    val record = records.get(id)!!
+    assertTrue(record.wanted); assertEquals(hashes["h1"], record.appliedHash); assertEquals("Panel ${id.value}", record.name)
+    assertTrue(fresh.installs().isEmpty())
+  }
+
+  /** I1: the same with the source folder gone as well: the applied store alone names the id. */
+  @Test fun lostRecordWithoutSourceFolderIsRecreatedFromTheAppliedStore() {
+    apply()
+    records.remove(id)
+    paths.customizations.resolve(id.value).deleteRecursively()
+
+    val reports = reconcile(gw.restartedGateway(loadInstalled = true))
+    assertEquals(Outcome.LOADED, reports.of().outcome); assertTrue(reports.none { it.id == id.pluginId })
+    assertTrue(records.get(id)!!.wanted)
+  }
+
+  /** I2: a rebuild for this IDE that does not compile changes nothing in the IDE and says so. */
+  @Test fun compileFailureAfterABranchChangeIsReported() {
+    apply()
+    records.put(records.get(id)!!.copy(builtForBranch = "253"))
+    compiler.next = CompileResult.Failed(listOf(CompileError("/x/A.kt", 1, 1, "unresolved reference: gone")))
+
+    val fresh = gw.restartedGateway()
+    val r = reconcile(fresh).of()
+    assertEquals(Outcome.COMPILE_FAILED, r.outcome); assertEquals("unresolved reference: gone", r.errors.single().message)
+    assertEquals("compile failed", records.get(id)!!.reconcileState); assertTrue(fresh.installs().isEmpty())
+  }
+
+  /** I2: a rebuild that does not load is taken out and stays off; it is never "put back" (it is `current` itself). */
+  @Test fun loadFailureAfterABranchChangeStaysOffAndKeepsTheSnapshot() {
+    apply()
+    val hash = applied.currentHash(id)!!
+    records.put(records.get(id)!!.copy(builtForBranch = "253"))
+
+    val fresh = gw.restartedGateway()
+    fresh.nextLoadMissesExtensions = true
+    val r = reconcile(fresh).of()
+    assertEquals(Outcome.LOAD_FAILED, r.outcome); assertEquals(false, r.oldVersionBack); assertContains(r.message, "stays off")
+    assertEquals(1, fresh.installs().size); assertNull(fresh.installedJar(id.pluginId)); assertNull(fresh.loaded(id.pluginId))
+    val record = records.get(id)!!
+    assertFalse(record.wanted); assertContains(record.note!!, "load failed"); assertEquals("load failed", record.reconcileState)
+    assertNotNull(applied.snapshotDir(id, hash)); assertEquals(hash, applied.currentHash(id))
+    // The next start leaves it off.
+    reconcile(fresh.restartedGateway())
+    assertFalse(records.get(id)!!.wanted)
+  }
+
+  /** Minor 1: adopting a build the IDE already runs gives it its update source. */
+  @Test fun adoptedBuildGetsItsUpdateSource() {
+    apply()
+    applyAndExitAtInstall("h2")
+    Files.copy(applied.inFlight().single().second, installed())
+    val fresh = gw.restartedGateway(loadInstalled = true)
+    reconcile(fresh)
+    assertTrue("assignUpdateSource:${id.pluginId}" in fresh.calls)
+  }
+
+  /** Minor 2: a mark of an id switched off, with no record and nothing in the IDE, is cleared, not reported at every start. */
+  @Test fun markOfASwitchedOffIdWithoutRecordIsCleared() {
+    apply()
+    applyAndExitAtInstall("h2")
+    records.remove(id)
+    gw.disabledIds += id.pluginId
+
+    reconcile(gw.restartedGateway())
+    assertTrue(applied.inFlight().isEmpty()); assertTrue(applied.pending().isEmpty())
+  }
+
+  /** Minor 3: crash table row 2, a cut-off copy and the in-flight mark: the jar is replaced by the in-flight build. */
+  @Test fun cutOffCopyWithTheInFlightMarkIsReplaced() {
+    apply()
+    applyAndExitAtInstall("h2")
+    val bytes = Files.readAllBytes(applied.inFlight().single().second)
+    Files.write(installed(), bytes.copyOf(bytes.size / 2))
+
+    val fresh = gw.restartedGateway()
+    assertEquals(Outcome.LOADED, reconcile(fresh).of().outcome)
+    assertEquals(hashes["h2"], applied.currentHash(id)); assertEquals(sha(applied.currentJar(id)!!), sha(installed()))
+    assertTrue(applied.inFlight().isEmpty())
+  }
+
+  /** Minor 3: the right jar is installed but the IDE did not load it at startup: installed again from `current`. */
+  @Test fun rightJarNotLoadedIsInstalledAgain() {
+    apply()
+    val fresh = gw.restartedGateway()
+    assertEquals(Outcome.LOADED, reconcile(fresh).of().outcome)
+    assertEquals(1, fresh.installs().size); assertNotNull(fresh.loaded(id.pluginId)); assertEquals("loaded", records.get(id)!!.reconcileState)
+  }
+
+  /** Minor 3: pending and in-flight marks for the same build (a refused uninstall cut off): installed once, both cleared. */
+  @Test fun pendingAndInFlightMarksForTheSameBuildInstallOnce() {
+    apply()
+    applyAndExitAtInstall("h2")
+    applied.markPending(id, applied.inFlight().single().second)
+
+    val fresh = gw.restartedGateway()
+    assertEquals(Outcome.LOADED, reconcile(fresh).of().outcome)
+    assertEquals(1, fresh.installs().size); assertTrue(applied.pending().isEmpty()); assertTrue(applied.inFlight().isEmpty())
+    assertEquals(hashes["h2"], applied.currentHash(id))
+  }
+
+  /** Minor 3: an Enable cut off mid-swap after a Disable: the mark is newer than `wanted = off`, and wins. */
+  @Test fun markWinsOverWantedOff() {
+    apply()
+    runBlocking { lifecycleOn(gw).disable(id) }
+    gw.onInstall = { throw SimulatedExit() }
+    assertFailsWith<SimulatedExit> { runBlocking { lifecycleOn(gw).enable(id) } }
+    assertFalse(records.get(id)!!.wanted); assertEquals(1, applied.inFlight().size)
+
+    val fresh = gw.restartedGateway()
+    assertEquals(Outcome.LOADED, reconcile(fresh).of().outcome)
+    assertTrue(records.get(id)!!.wanted); assertNotNull(fresh.loaded(id.pluginId)); assertTrue(applied.inFlight().isEmpty())
+  }
+
+  /** Minor 3: a failure while checking one id is its INTERNAL_ERROR; its marks stay, so the next start tries again. */
+  @Test fun internalErrorKeepsTheMarks() {
+    apply()
+    applyAndExitAtInstall("h2")
+    val fresh = gw.restartedGateway()
+    fresh.onPreflight = { throw IllegalStateException("gateway broke") }
+    val r = reconcile(fresh).of()
+    assertEquals(Outcome.INTERNAL_ERROR, r.outcome); assertContains(r.message, "gateway broke")
+    assertEquals(1, applied.inFlight().size); assertEquals("internal error", records.get(id)!!.reconcileState)
+
+    val next = fresh.restartedGateway()
+    assertEquals(Outcome.LOADED, reconcile(next).of().outcome); assertEquals(hashes["h2"], applied.currentHash(id))
+  }
+
+  /** Minor 7: a mark's build that cannot run and is `current` too is tried once, not again for the record. */
+  @Test fun markBuildThatIsCurrentIsNotTriedTwice() {
+    apply()
+    applied.markPending(id, applied.currentJar(id)!!)
+
+    val fresh = gw.restartedGateway()
+    fresh.extensionPoints.remove("com.intellij.toolWindow")
+    val r = reconcile(fresh).of()
+    assertEquals(Outcome.INVALID, r.outcome); assertFalse("the build before it" in r.message)
+    assertEquals(1, fresh.calls.count { it == "extensionPoint:com.intellij.toolWindow" }); assertTrue(applied.pending().isEmpty())
   }
 
   /** The IDE ran the staged install of a pending build itself: it is adopted, not installed again. */

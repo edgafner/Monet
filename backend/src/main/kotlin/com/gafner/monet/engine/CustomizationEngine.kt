@@ -123,6 +123,12 @@ class CustomizationEngine(private val cs: CoroutineScope) : Disposable {
   /** The gates of [holdQueueForTests], by the token in their job's key. */
   private val holds = ConcurrentHashMap<String, Deferred<Unit>>()
 
+  /**
+   * Each customization's report from this session's startup check (with its compile errors), for `customization_list` while it
+   * has no job of its own yet. Unknown customizations are not in it (their report id is a plugin id).
+   */
+  private val startupReports = ConcurrentHashMap<CustomizationId, Report>()
+
   /** The customization whose job runs now, if any: its first build has no record yet when the IDE loads it. */
   @Volatile
   private var runningFor: CustomizationId? = null
@@ -231,10 +237,14 @@ class CustomizationEngine(private val cs: CoroutineScope) : Disposable {
     uiQuiescer.skipHideForTests = skip
   }
 
-  /** Forgets what the engine's gateway staged in this session; the light tests' tearDown calls it (the service outlives tests). */
+  /**
+   * Forgets what the engine's gateway staged in this session and the startup check's reports; the light tests' tearDown calls it
+   * (the service outlives tests).
+   */
   @TestOnly
   fun forgetStagedForTests() {
     gw.forgetStagedForTests()
+    startupReports.clear()
   }
 
   override fun dispose() {
@@ -274,7 +284,12 @@ class CustomizationEngine(private val cs: CoroutineScope) : Disposable {
         JobKind.DISABLE -> lifecycle.disable(requireNotNull(key.id))
         JobKind.ENABLE -> lifecycle.enable(requireNotNull(key.id))
         JobKind.REMOVE -> lifecycle.remove(requireNotNull(key.id), key.everywhere)
-        JobKind.RECONCILE -> reconcileReport(StartupReconciler(gw, records, applied, pipeline, lifecycle).reconcile())
+        JobKind.RECONCILE -> {
+          val reports = StartupReconciler(gw, records, applied, pipeline, lifecycle, paths).reconcile()
+          startupReports.clear()
+          for (r in reports) CustomizationId.parse(r.id)?.let { startupReports[it] = r }
+          reconcileReport(reports)
+        }
         JobKind.HOLD -> error("handled above")
       }
     }
@@ -307,14 +322,16 @@ class CustomizationEngine(private val cs: CoroutineScope) : Disposable {
     pending: Set<CustomizationId>,
   ): CustomizationView {
     val last = queue.lastResult(id)
-    val report = last?.second
+    // Its own last job first; without one, what this session's startup check found.
+    val startup = startupReports[id]
+    val report = last?.second ?: startup
     val source = paths.sourceDirOf(id)
     val sourceHash = source?.let(::hashOrNull)
     val contributions = record?.contributions?.map { Contribution(it.kind, it.name, it.runsOnItsOwn) } ?: report?.contributions.orEmpty()
     return CustomizationView(
       id = id.value,
       name = record?.name ?: report?.name ?: source?.let(::nameInSource),
-      state = stateOf(id, record, report, id in pending),
+      state = stateOf(id, record, last?.second, id in pending, startup != null),
       sourcePath = source?.toString(),
       contributions = contributions,
       onInOtherIdes = ideState.othersHaving(id.value),
@@ -327,14 +344,17 @@ class CustomizationEngine(private val cs: CoroutineScope) : Disposable {
 
   /**
    * The state shows what the IDE has now, the last job's failure only when nothing of it is running (spec 6.7: a compile error
-   * or a failed load leaves the running version as it is).
+   * or a failed load leaves the running version as it is). With no job of its own in this session, the row state this session's
+   * startup check wrote ([checkedAtStartup]: `CustomizationRecord.reconcileState`), so a startup "compile failed" or "load failed"
+   * shows (spec 6.6).
    */
-  private fun stateOf(id: CustomizationId, record: CustomizationRecord?, last: Report?, pending: Boolean): String {
+  private fun stateOf(id: CustomizationId, record: CustomizationRecord?, last: Report?, pending: Boolean, checkedAtStartup: Boolean): String {
     val pluginId = id.pluginId
     val loaded = gw.loaded(pluginId) != null
     return when {
       pending || (!loaded && last?.outcome == Outcome.RESTART_NEEDED) -> "restart to apply"
       record != null && (gw.isDisabled(pluginId) || gw.inPluginSetNotLoaded(pluginId)) -> "switched off in Plugins settings"
+      last == null && checkedAtStartup && record?.reconcileState != null -> record.reconcileState
       record != null && !record.wanted -> "disabled"
       loaded -> "loaded"
       last?.outcome == Outcome.COMPILE_FAILED -> "compile failed"
@@ -364,19 +384,7 @@ class CustomizationEngine(private val cs: CoroutineScope) : Disposable {
       null
     }
 
-  private fun sourceIds(paths: MonetPaths): List<CustomizationId> {
-    val dir = paths.customizations
-    if (!Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) return emptyList()
-    return try {
-      Files.newDirectoryStream(dir).use { entries ->
-        entries.filter { Files.isDirectory(it, LinkOption.NOFOLLOW_LINKS) }.mapNotNull { CustomizationId.parse(it.fileName.toString()) }
-      }
-    }
-    catch (e: IOException) {
-      LOG.info("cannot list $dir", e)
-      emptyList()
-    }
-  }
+  private fun sourceIds(paths: MonetPaths): List<CustomizationId> = paths.sourceIds()
 
   /** The `<name>` of [dir]'s `plugin.xml` (a regular file of at most 1 MiB, not a link), or null. */
   private fun nameInSource(dir: Path): String? {

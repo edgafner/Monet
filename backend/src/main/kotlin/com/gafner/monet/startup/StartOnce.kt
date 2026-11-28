@@ -25,7 +25,7 @@ import kotlin.coroutines.cancellation.CancellationException
 private val LOG = logger<StartOnce>()
 
 /**
- * The one-time startup work (global constraints): start the link, ask about it once, and submit a `RECONCILE` job. Triggered by
+ * The one-time startup work (global constraints): submit a `RECONCILE` job, start the link, and ask about it once. Triggered by
  * [StartOnceActivity] and [StartOnceAppListener]; runs once per load of our plugin ([AtomicBoolean]).
  *
  * In unit-test mode a trigger does nothing unless a test called [optInForTests]: the light-test project opens before a test can
@@ -59,12 +59,14 @@ class StartOnce(private val cs: CoroutineScope) : Disposable {
     }
     if (!started.compareAndSet(false, true)) return
     count.incrementAndGet()
+    // First: the startup check is then the queue's first job, ahead of any apply that arrives once the link is up, so a pending
+    // build is installed before anything else (spec 6.3 crash table).
+    attempt("submit the startup reconcile") { CustomizationEngine.getInstance().submitReconcile() }
     val server = LinkServer.getInstance()
     val wasRunning = server.port != null
     attempt("start the link") { server.start() }
     startedLink = !wasRunning && server.port != null
     attempt("ask about the link") { LinkApproval.getInstance().askOnce() }
-    attempt("submit the startup reconcile") { CustomizationEngine.getInstance().submitReconcile() }
   }
 
   /** [trigger] off the calling thread (the app listener's callbacks come on the EDT; starting the link does file IO). */

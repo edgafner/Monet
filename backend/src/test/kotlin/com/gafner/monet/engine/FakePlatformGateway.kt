@@ -66,6 +66,8 @@ class FakePlatformGateway(private val pluginsDir: Path, private val log: Mutable
   val disabledIds: MutableSet<String> = HashSet()
   /** When true, the next load that succeeds registers none of its extensions (so the pipeline's verify fails); used once. */
   var nextLoadMissesExtensions: Boolean = false
+  /** Runs when [preflight] starts; may throw. */
+  var onPreflight: () -> Unit = {}
   /** Runs when [installAndLoad] starts, before the copy; may throw. */
   var onInstall: () -> Unit = {}
   /** Backs [inPluginSetNotLoaded]. */
@@ -229,6 +231,7 @@ class FakePlatformGateway(private val pluginsDir: Path, private val log: Mutable
     val id = idOf(newJar)
     record("preflight", id)
     _lastPreflightReplacing = replacing
+    onPreflight()
     require(replacing != null || id !in loadedPlugins) { "$id is loaded: pass its plugin id as replacing" }
     delay(preflightDelay)
     return preflight

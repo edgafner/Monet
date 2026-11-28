@@ -148,6 +148,20 @@ class MonetPaths(home: Path, privateRoot: Path, ideConfig: Path) {
     return if (Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) dir else null
   }
 
+  /** The ids of the source folders under [customizations] (real folders with a valid id as name), sorted; empty when unreadable. */
+  fun sourceIds(): List<CustomizationId> {
+    val dir = customizations
+    if (!Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) return emptyList()
+    return try {
+      Files.newDirectoryStream(dir).use { entries ->
+        entries.filter { Files.isDirectory(it, LinkOption.NOFOLLOW_LINKS) }.mapNotNull { CustomizationId.parse(it.fileName.toString()) }
+      }.sortedBy { it.value }
+    }
+    catch (_: IOException) {
+      emptyList()
+    }
+  }
+
   companion object {
     private val DIR_PERMISSIONS: Set<PosixFilePermission> = PosixFilePermissions.fromString("rwx------")
     private val FILE_PERMISSIONS: Set<PosixFilePermission> = PosixFilePermissions.fromString("rw-------")

@@ -9,6 +9,7 @@ import com.gafner.monet.gateway.PlatformGateway
 import com.gafner.monet.store.AppliedStore
 import com.gafner.monet.store.CustomizationId
 import com.gafner.monet.store.CustomizationRecord
+import com.gafner.monet.store.MonetPaths
 import com.gafner.monet.store.RecordStore
 import com.intellij.openapi.diagnostic.logger
 import com.intellij.openapi.progress.ProcessCanceledException
@@ -34,8 +35,10 @@ private val LOG = logger<StartupReconciler>()
  * 1. every pending build (a "restart needed" result), then
  * 2. every in-flight build (an exit in the middle of a swap), read again after step 1, then
  * 3. every other record: the applied store's `current` against the installed jar, the IDE branch, the Plugins page, the
- *    snapshot, then
- * 4. built plugins with our prefix and no record ("unknown customization": reported, never loaded or uninstalled), then
+ *    snapshot; and every id the applied store has a `current` of (or that has a source folder) whose record was lost (its first
+ *    save never reached the disk): the record is written again from `current`, then checked like the others, then
+ * 4. built plugins with our prefix that are none of these ids (as `customization_list` counts them: "unknown customization",
+ *    reported, never loaded or uninstalled), then
  * 5. the update source of our own plugin (spec 6.5).
  *
  * **The IDE's state wins** (spec 6.4). A customization switched off in Plugins settings, or uninstalled there, gets `wanted = off`
@@ -52,6 +55,7 @@ class StartupReconciler(
   private val applied: AppliedStore,
   private val pipeline: ApplyPipeline,
   private val lifecycle: Lifecycle,
+  private val paths: MonetPaths,
 ) {
   /** One id's result: the report, and the row state written to [CustomizationRecord.reconcileState]. */
   private class Checked(val report: Report, val state: String)
@@ -60,13 +64,13 @@ class StartupReconciler(
 
   suspend fun reconcile(): List<Report> {
     val done = LinkedHashMap<CustomizationId, Checked>()
-    for ((id, jar) in applied.pending()) done[id] = guarded(id) { markedBuild(id, jar, Mark.PENDING) }
+    for ((id, jar) in applied.pending()) guarded(id) { markedBuild(id, jar, Mark.PENDING) }?.let { done[id] = it }
     for ((id, jar) in applied.inFlight()) {
       val first = done[id]
       if (first == null) {
-        done[id] = guarded(id) { markedBuild(id, jar, Mark.IN_FLIGHT) }
+        guarded(id) { markedBuild(id, jar, Mark.IN_FLIGHT) }?.let { done[id] = it }
       }
-      else if (first.report.outcome != Outcome.BLOCKED) {
+      else if (first.report.outcome != Outcome.BLOCKED && first.report.outcome != Outcome.INTERNAL_ERROR) {
         // Both marks name the same build (a refused uninstall writes the pending mark, then clears the in-flight one): the
         // pending step settled it.
         applied.clearInFlight(id)
@@ -75,12 +79,19 @@ class StartupReconciler(
     for (record in records.all().sortedBy { it.id }) {
       val id = CustomizationId.parse(record.id) ?: continue
       if (id in done) continue
-      done[id] = guarded(id) { checkRecord(id, record, interrupted = false) }
+      guarded(id) { checkRecord(id, record, interrupted = false) }?.let { done[id] = it }
+    }
+    val sourceIds = paths.sourceIds()
+    for (id in (applied.ids() + sourceIds).distinct().sortedBy { it.value }) {
+      if (id in done || records.get(id) != null) continue
+      guarded(id) { lostRecord(id) }?.let { done[id] = it }
     }
     for ((id, checked) in done) records.updateIf(id.value, { true }) { it.copy(reconcileState = checked.state) }
 
     val reports = done.values.mapTo(ArrayList()) { it.report }
-    reports += unknownCustomizations(known = done.keys.mapTo(HashSet()) { it.pluginId } + recordedPluginIds())
+    // Known as `customization_list` knows them: a source folder or a record (plus what this check settled).
+    val known = (sourceIds + done.keys + records.all().mapNotNull { CustomizationId.parse(it.id) }).mapTo(HashSet()) { it.pluginId }
+    reports += unknownCustomizations(known)
     attempt("give our own plugin its update source") { gw.assignUpdateSource(OWN_PLUGIN_ID) }
     return reports
   }
@@ -100,6 +111,8 @@ class StartupReconciler(
       val record = pipeline.recordBuild(id, jar, wanted = true)
       if (record != null) {
         clear(id, mark)
+        // Spec 6.5: after each load (the IDE's own, here) the update source.
+        attempt("give $id its update source") { gw.assignUpdateSource(pluginId) }
         return Checked(Report(Outcome.LOADED, id.value, "loaded: ${record.name}; the IDE loaded it at startup", record.name, contributionsOf(record)), LOADED)
       }
     }
@@ -115,6 +128,8 @@ class StartupReconciler(
       }
       Outcome.INVALID, Outcome.NOT_FOUND, Outcome.COMPILE_FAILED -> {
         clear(id, mark)
+        // The same build as `current`: checking the record would only build or install it again, with the same result.
+        if (hash == applied.currentHash(id)) return Checked(report, stateOf(report))
         val after = records.get(id)?.let { checkRecord(id, it, interrupted = true) } ?: return Checked(report, stateOf(report))
         val r = after.report
         Checked(
@@ -137,6 +152,19 @@ class StartupReconciler(
   }
 
   // ---- step 3: the records ----
+
+  /**
+   * [id] has a `current` build but no record: its first apply set `current` (forced to disk) and wrote the record (saved lazily),
+   * and the IDE exited before that save. The record is written again from `current` and checked like any other. Null for an id
+   * with nothing applied (a source folder never applied): there is nothing to check.
+   */
+  private suspend fun lostRecord(id: CustomizationId): Checked? {
+    val jar = applied.currentJar(id) ?: return null
+    // Wanted: only a swap that loaded it (or the switched-off install, which the Plugins-page check below sees) sets `current`.
+    val record = pipeline.recordBuild(id, jar, wanted = true) ?: return null
+    val checked = checkRecord(id, record, interrupted = false)
+    return Checked(checked.report.copy(message = "${checked.report.message} (its lost record was written again from the applied store)"), checked.state)
+  }
 
   /**
    * One record without marks. [interrupted]: a swap of it was cut off (a mark named a build that could not run), so a missing jar
@@ -197,8 +225,20 @@ class StartupReconciler(
    * §18.20, so [Lifecycle.disable] neither installs nor uninstalls it): `wanted = off`, its marks and staged install cleared.
    */
   private suspend fun switchOff(id: CustomizationId, record: CustomizationRecord?): Checked {
-    val r = lifecycle.disable(id)
-    if (r.outcome == Outcome.BLOCKED) return Checked(r, stateOf(r))
+    // Cleared here too: without a record and with nothing in the IDE, Disable stops at "not found" before its own clearing, and
+    // the marks would come back at every start.
+    applied.clearPending(id)
+    applied.clearInFlight(id)
+    try {
+      gw.unstage(id.pluginId)
+    }
+    catch (e: IOException) {
+      LOG.warn("cannot take back the staged install of $id", e)
+    }
+    if (record != null) {
+      val r = lifecycle.disable(id)
+      if (r.outcome == Outcome.BLOCKED) return Checked(r, stateOf(r))
+    }
     return Checked(Report(Outcome.DISABLED, id.value, "disabled: it is $SWITCHED_OFF; Monet does not switch it back on", record?.name), SWITCHED_OFF)
   }
 
@@ -216,10 +256,12 @@ class StartupReconciler(
   // ---- step 4: unknown customizations ----
 
   private fun unknownCustomizations(known: Set<String>): List<Report> {
+    // Any failure (a jar the IDE cannot read) ends only this step, never the job.
     val installed = try {
       gw.installedCustomizations()
     }
-    catch (e: IOException) {
+    catch (e: Exception) {
+      if (e is CancellationException || e is ProcessCanceledException) throw e
       LOG.warn("cannot list the installed customizations", e)
       return emptyList()
     }
@@ -232,8 +274,6 @@ class StartupReconciler(
       )
     }
   }
-
-  private fun recordedPluginIds(): Set<String> = records.all().mapNotNullTo(HashSet()) { CustomizationId.parse(it.id)?.pluginId }
 
   // ---- helpers ----
 
@@ -258,7 +298,8 @@ class StartupReconciler(
     }
   }
 
-  private suspend fun guarded(id: CustomizationId, block: suspend () -> Checked): Checked =
+  /** [block]'s result (null: nothing to report); a failure is the id's INTERNAL_ERROR, its marks kept for the next start. */
+  private suspend fun guarded(id: CustomizationId, block: suspend () -> Checked?): Checked? =
     try {
       block()
     }
