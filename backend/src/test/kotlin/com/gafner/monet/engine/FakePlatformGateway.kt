@@ -1,0 +1,252 @@
+package com.gafner.monet.engine
+
+import com.gafner.monet.descriptor.COMPOSE_MODULES
+import com.gafner.monet.gateway.AttributedError
+import com.gafner.monet.gateway.ClasspathResult
+import com.gafner.monet.gateway.ExtensionPointInfo
+import com.gafner.monet.gateway.InstallResult
+import com.gafner.monet.gateway.PlatformGateway
+import com.gafner.monet.gateway.PluginInfo
+import com.gafner.monet.gateway.Preflight
+import com.gafner.monet.gateway.UninstallResult
+import com.gafner.monet.store.CustomizationId
+import kotlinx.coroutines.delay
+import org.w3c.dom.Element
+import java.io.ByteArrayInputStream
+import java.net.URLClassLoader
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.StandardCopyOption
+import java.time.Instant
+import java.util.zip.ZipFile
+import javax.xml.parsers.DocumentBuilderFactory
+import kotlin.time.Duration
+
+/**
+ * A [PlatformGateway] without an IDE. Installed jars are real files in [pluginsDir]; [readDescriptor] parses the jar's real
+ * `META-INF/plugin.xml`, so the real `PluginPackager` read-back works. [log] is shared with a [FakeUiQuiescer] when a test needs
+ * the order of UI and swap calls together.
+ */
+class FakePlatformGateway(private val pluginsDir: Path, private val log: MutableList<String> = mutableListOf()) : PlatformGateway {
+  /** Only `"install"` and `"uninstall"`, in call order (a rollback's install counts). */
+  val swapCalls: List<String> get() = _swapCalls
+  private val _swapCalls = ArrayList<String>()
+
+  /** Every call as `"<method>:<plugin id>"`; a jar argument is recorded by its descriptor's id. */
+  val calls: List<String> get() = _calls
+  private val _calls = ArrayList<String>()
+
+  val extensionPoints: MutableMap<String, ExtensionPointInfo> = listOf(
+    "com.intellij.toolWindow", "com.intellij.applicationService", "com.intellij.projectService",
+    "com.intellij.applicationConfigurable", "com.intellij.projectConfigurable", "com.intellij.postStartupActivity",
+    "com.intellij.statusBarWidgetFactory", "com.intellij.notificationGroup",
+  ).associateWithTo(LinkedHashMap()) { ExtensionPointInfo(it, true, "a.Bean", "com.intellij") }
+
+  var reasonCannotLoad: String? = null
+  var preflight: Preflight = Preflight.Clear
+  var preflightDelay: Duration = Duration.ZERO
+  /** Returned by every [uninstall] while set (NEEDS_RESTART changes nothing). */
+  var uninstallResult: UninstallResult? = null
+  /** Returned (once) by the next [installAndLoad] instead of loading. */
+  var nextInstall: InstallResult? = null
+  var installDelay: Duration = Duration.ZERO
+  /** Runs when [uninstall] starts. */
+  var onUninstall: () -> Unit = {}
+  /** When true, the class loader of an uninstalled version stays strongly referenced here. */
+  var oldLoaderStaysReachable: Boolean = false
+  /** When set, [readDescriptor] reports this id instead of the jar's. */
+  var readBackIdOverride: String? = null
+  /** Returned by [collidingIds]. */
+  var collidingIds: List<String> = emptyList()
+  /** Returned as [ClasspathResult.unresolved] by [compileClasspath]. */
+  var unresolved: List<String> = emptyList()
+  /** Attached to the id of the next [installAndLoad], whatever it returns; [errorsOf] returns them until the next install or uninstall. */
+  var nextInstallErrors: List<AttributedError> = emptyList()
+  /** Backs [inPluginSetNotLoaded]. */
+  val inPluginSetNotLoaded: MutableSet<String> = HashSet()
+
+  /** The jar passed to the last [installAndLoad]. */
+  val lastInstalledJar: Path? get() = _lastInstalledJar
+  private var _lastInstalledJar: Path? = null
+  val lastPreflightReplacing: String? get() = _lastPreflightReplacing
+  private var _lastPreflightReplacing: String? = null
+
+  private val loadedPlugins = LinkedHashMap<String, PluginInfo>()
+  private val loaders = HashMap<String, ClassLoader>()
+  private val keptLoaders = ArrayList<ClassLoader>()
+  private val staged = LinkedHashSet<String>()
+  private val errors = HashMap<String, List<AttributedError>>()
+
+  private fun record(method: String, arg: String) {
+    _calls += "$method:$arg"
+  }
+
+  private fun swap(what: String) {
+    _swapCalls += what
+    log += what
+  }
+
+  override fun readDescriptor(jar: Path): PluginInfo? = parse(jar)?.let { info -> readBackIdOverride?.let { info.copy(id = it) } ?: info }
+
+  override fun loaded(pluginId: String): PluginInfo? {
+    record("loaded", pluginId)
+    return loadedPlugins[pluginId]
+  }
+
+  override fun classLoaderOf(pluginId: String): ClassLoader? {
+    record("classLoaderOf", pluginId)
+    return loaders[pluginId]
+  }
+
+  override fun isDisabled(pluginId: String): Boolean {
+    record("isDisabled", pluginId)
+    return false
+  }
+
+  override fun inPluginSetNotLoaded(pluginId: String): Boolean {
+    record("inPluginSetNotLoaded", pluginId)
+    return pluginId in inPluginSetNotLoaded
+  }
+
+  override fun reasonCannotLoad(jar: Path): String? {
+    record("reasonCannotLoad", idOf(jar))
+    return reasonCannotLoad
+  }
+
+  override fun reasonCannotUnload(pluginId: String): String? {
+    record("reasonCannotUnload", pluginId)
+    return null
+  }
+
+  override suspend fun uninstall(pluginId: String): UninstallResult {
+    record("uninstall", pluginId)
+    swap("uninstall")
+    onUninstall()
+    errors.remove(pluginId)
+    uninstallResult?.let { if (it == UninstallResult.NEEDS_RESTART) return it }
+    val jar = jarPath(pluginId)
+    val wasLoaded = loadedPlugins.remove(pluginId) != null
+    val wasThere = Files.deleteIfExists(jar) || wasLoaded
+    loaders.remove(pluginId)?.let { if (oldLoaderStaysReachable) keptLoaders += it }
+    return uninstallResult ?: if (wasThere) UninstallResult.UNINSTALLED else UninstallResult.NOT_INSTALLED
+  }
+
+  override suspend fun installAndLoad(jar: Path): InstallResult {
+    val info = requireNotNull(parse(jar)) { "cannot read the descriptor in $jar" }
+    record("installAndLoad", info.id)
+    swap("install")
+    _lastInstalledJar = jar
+    errors[info.id] = nextInstallErrors
+    nextInstallErrors = emptyList()
+    delay(installDelay)
+    nextInstall?.let { result ->
+      nextInstall = null
+      if (result == InstallResult.Disabled) copyIn(jar, info.id)
+      return result
+    }
+    if (info.id in loadedPlugins) return InstallResult.NeedsRestart("an older version is still loaded")
+    val installed = copyIn(jar, info.id)
+    loadedPlugins[info.id] = info.copy(path = installed)
+    loaders[info.id] = URLClassLoader(arrayOf(installed.toUri().toURL()), null)
+    return InstallResult.Loaded
+  }
+
+  override fun stageForRestart(jar: Path, replacing: String?) {
+    val id = idOf(jar)
+    record("stageForRestart", id)
+    staged += id
+  }
+
+  override fun stagedByUs(): List<String> = staged.toList()
+
+  override fun installedJar(pluginId: String): Path? {
+    record("installedJar", pluginId)
+    return jarPath(pluginId).takeIf { Files.isRegularFile(it) }
+  }
+
+  override fun installedCustomizations(): List<PluginInfo> {
+    if (!Files.isDirectory(pluginsDir)) return emptyList()
+    return Files.newDirectoryStream(pluginsDir, "monet-*.jar").use { s -> s.mapNotNull { parse(it) } }.sortedBy { it.id }
+  }
+
+  override fun pluginsDir(): Path = pluginsDir
+
+  override suspend fun preflight(newJar: Path, replacing: String?): Preflight {
+    val id = idOf(newJar)
+    record("preflight", id)
+    _lastPreflightReplacing = replacing
+    require(replacing != null || id !in loadedPlugins) { "$id is loaded: pass its plugin id as replacing" }
+    delay(preflightDelay)
+    return preflight
+  }
+
+  override fun compileClasspath(declaredPlugins: List<String>, declaredModules: List<String>): ClasspathResult {
+    record("compileClasspath", (declaredPlugins + declaredModules).joinToString(","))
+    return ClasspathResult(emptyList(), unresolved)
+  }
+
+  override fun extensionPoint(qualifiedName: String): ExtensionPointInfo? {
+    record("extensionPoint", qualifiedName)
+    return extensionPoints[qualifiedName]
+  }
+
+  override fun errorsOf(pluginId: String, since: Instant): List<AttributedError> {
+    record("errorsOf", pluginId)
+    return errors[pluginId].orEmpty()
+  }
+
+  override fun assignUpdateSource(pluginId: String): Boolean {
+    record("assignUpdateSource", pluginId)
+    return true
+  }
+
+  override fun updateSourceOf(pluginId: String): String? = null
+
+  override fun availablePluginIds(): Set<String> = setOf("com.intellij", "com.intellij.modules.platform", "com.intellij.modules.compose")
+
+  override fun availableModuleNames(): Set<String> = COMPOSE_MODULES.toSet()
+
+  override fun composeEnabled(): Boolean = true
+
+  override fun ideBranch(): String = "263"
+
+  override fun collidingIds(actionIds: List<String>, toolWindowIds: List<String>, replacing: String?): List<String> {
+    record("collidingIds", replacing.toString())
+    return collidingIds
+  }
+
+  private fun jarPath(pluginId: String): Path =
+    pluginsDir.resolve("monet-${pluginId.removePrefix(CustomizationId.PLUGIN_ID_PREFIX)}.jar")
+
+  private fun copyIn(jar: Path, pluginId: String): Path {
+    Files.createDirectories(pluginsDir)
+    return Files.copy(jar, jarPath(pluginId), StandardCopyOption.REPLACE_EXISTING)
+  }
+
+  private fun idOf(jar: Path): String = parse(jar)?.id ?: "?"
+
+  /** The jar's real `META-INF/plugin.xml`: id, version, name and the qualified names of the extensions it registers. */
+  private fun parse(jar: Path): PluginInfo? {
+    if (!Files.isRegularFile(jar)) return null
+    val bytes = try {
+      ZipFile(jar.toFile()).use { zip -> zip.getEntry("META-INF/plugin.xml")?.let { e -> zip.getInputStream(e).use { it.readBytes() } } }
+    }
+    catch (_: java.io.IOException) {
+      null
+    } ?: return null
+    val root = DocumentBuilderFactory.newDefaultInstance().newDocumentBuilder().parse(ByteArrayInputStream(bytes)).documentElement
+    fun text(tag: String) = root.getElementsByTagName(tag).item(0)?.textContent?.trim().orEmpty()
+    val extensions = ArrayList<String>()
+    val blocks = root.getElementsByTagName("extensions")
+    for (i in 0 until blocks.length) {
+      val block = blocks.item(i) as Element
+      val ns = block.getAttribute("defaultExtensionNs")
+      var c = block.firstChild
+      while (c != null) {
+        if (c is Element) extensions += "$ns.${c.tagName}"
+        c = c.nextSibling
+      }
+    }
+    return PluginInfo(text("id"), text("version"), text("name"), jar, extensions.distinct().sorted())
+  }
+}

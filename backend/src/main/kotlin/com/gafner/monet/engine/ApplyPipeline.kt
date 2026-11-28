@@ -1,0 +1,572 @@
+package com.gafner.monet.engine
+
+import com.gafner.monet.compiler.CompileError
+import com.gafner.monet.compiler.CompileRequest
+import com.gafner.monet.compiler.CompileResult
+import com.gafner.monet.compiler.Compiler
+import com.gafner.monet.descriptor.DescriptorContext
+import com.gafner.monet.descriptor.DescriptorResult
+import com.gafner.monet.descriptor.DescriptorRules
+import com.gafner.monet.descriptor.ExtensionUse
+import com.gafner.monet.gateway.InstallResult
+import com.gafner.monet.gateway.PlatformGateway
+import com.gafner.monet.gateway.Preflight
+import com.gafner.monet.gateway.UninstallResult
+import com.gafner.monet.snapshot.Snapshot
+import com.gafner.monet.snapshot.SnapshotCopier
+import com.gafner.monet.snapshot.SnapshotResult
+import com.gafner.monet.snapshot.TreeHash
+import com.gafner.monet.store.AppliedStore
+import com.gafner.monet.store.ContributionState
+import com.gafner.monet.store.CustomizationId
+import com.gafner.monet.store.CustomizationRecord
+import com.gafner.monet.store.IdeStateFile
+import com.gafner.monet.store.MonetPaths
+import com.gafner.monet.store.RecordStore
+import com.intellij.execution.ExecutionException
+import com.intellij.openapi.diagnostic.logger
+import com.intellij.openapi.progress.ProcessCanceledException
+import kotlinx.coroutines.CoroutineName
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.IOException
+import java.lang.ref.WeakReference
+import java.nio.file.Files
+import java.nio.file.InvalidPathException
+import java.nio.file.NoSuchFileException
+import java.nio.file.Path
+import java.time.Instant
+import java.util.zip.ZipFile
+import kotlin.coroutines.cancellation.CancellationException
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
+
+private val LOG = logger<ApplyPipeline>()
+
+/**
+ * The apply pipeline (spec 6.3 steps 1 to 9): snapshot, validate, compile, package, pre-flight, quiet wait, take the old version
+ * out, install the new one, verify, roll back on failure, report.
+ *
+ * Runs only inside the single engine queue ([EngineQueue]): two jobs of the same customization never overlap, so
+ * [AppliedStore.prune] (called at the end of every job here) never runs concurrently with an [AppliedStore.commit] of the same id.
+ * The objects are cheap; the engine may build one per job.
+ *
+ * Time limits: the gateway and UI calls **before** the uninstall that wait for the IDE are bounded by [quietWait] (a timeout there
+ * is [Outcome.BLOCKED], "the IDE is busy", with what the IDE's state is then, re-read rather than assumed). Once the uninstall has
+ * started, the uninstall and the installs run without a time limit: their platform work is not cancellable, and an exit in the
+ * middle is recovered at the next start through the in-flight mark (spec 6.3 crash table).
+ *
+ * Only the exception types it handles are caught; [CancellationException] and [ProcessCanceledException] are always rethrown,
+ * and an [Error] is never caught. Anything else that escapes becomes the queue's [Outcome.INTERNAL_ERROR].
+ *
+ * @param scope where the "was the old version freed" check runs, 20 s after a swap; the queue does not wait for it
+ * @param quietWait how long the IDE may take to become quiet (spec: 10 s), and the bound of each pre-uninstall IDE call
+ */
+class ApplyPipeline(
+  private val gw: PlatformGateway,
+  private val compiler: Compiler,
+  private val packager: PluginPackager,
+  private val copier: SnapshotCopier,
+  private val records: RecordStore,
+  private val applied: AppliedStore,
+  private val ui: UiQuiescer,
+  private val paths: MonetPaths,
+  private val ideState: IdeStateFile,
+  private val scope: CoroutineScope,
+  private val quietWait: Duration = 10.seconds,
+) {
+  /** What the swap needs to know of the build it puts in. */
+  private class Plan(
+    val name: String,
+    val version: Int,
+    val contributions: List<Contribution>,
+    val toolWindowIds: List<String>,
+    val extensionNames: List<String>,
+  )
+
+  private sealed interface Compiled {
+    class Classes(val dir: Path) : Compiled
+    class Stop(val report: Report) : Compiled
+  }
+
+  private sealed interface Load {
+    class Answered(val result: InstallResult) : Load
+    class Threw(val message: String) : Load
+  }
+
+  /** What the IDE has of a plugin id at one moment, to tell whether a timed-out call changed anything. */
+  private data class Observed(val loadedVersion: String?, val jarInstalled: Boolean)
+
+  /** Applies the source folder of [id] (spec 6.3 steps 1 to 9). */
+  suspend fun apply(id: CustomizationId): Report {
+    val source = paths.sourceDirOf(id)
+      ?: return Report(Outcome.NOT_FOUND, id.value, "not found: there is no folder ${paths.customizations.resolve(id.value)}")
+    // Step 1: from here on everything works on the copy.
+    val snapshot = when (val s = copier.copy(source, applied.newStagingDir(id), id)) {
+      is SnapshotResult.Ok -> s.snapshot
+      is SnapshotResult.Refused -> return finish(id, invalid(id, listOf(refusedSnapshot(s))))
+    }
+    return finish(id, buildAndSwap(id, snapshot, compileRoot = snapshot.dir))
+  }
+
+  /**
+   * Rebuilds the stored snapshot [hash] of [id] against this IDE and swaps it in (spec 6.6). Never reads the source folder. The
+   * sources are compiled where they are stored; a fresh copy of them is what gets committed (a failed commit deletes the
+   * snapshot it was given, so it is never handed the stored one).
+   */
+  suspend fun rebuild(id: CustomizationId, hash: String): Report {
+    val stored = applied.snapshotDir(id, hash)
+      ?: return Report(Outcome.NOT_FOUND, id.value, "not found: the applied snapshot $hash is missing; needs Apply")
+    val copy = when (val s = copier.copy(stored, applied.newStagingDir(id), id)) {
+      is SnapshotResult.Ok -> s.snapshot
+      is SnapshotResult.Refused -> return finish(id, invalid(id, listOf(refusedSnapshot(s))))
+    }
+    if (copy.hash != hash) {
+      return finish(id, invalid(id, listOf("refused: the applied snapshot $hash no longer matches its hash (${copy.hash}); needs Apply")))
+    }
+    return finish(id, buildAndSwap(id, copy, compileRoot = stored))
+  }
+
+  /**
+   * Spec 6.3 steps 3 to 9 for [jar], a build already in the applied store (its folder name is its tree hash): no snapshot, no
+   * compile. The descriptor in the jar is checked against this IDE again. A confirmed load makes it current.
+   */
+  suspend fun installApplied(id: CustomizationId, jar: Path = applied.currentJar(id)!!): Report {
+    val hash = requireNotNull(jar.parent?.fileName?.toString()) { "not a jar of the applied store: $jar" }
+    val raw = readJarDescriptor(jar)
+      ?: return finish(id, invalid(id, listOf("refused: the applied build $hash has no readable plugin descriptor; needs Apply")))
+    val ok = when (val d = DescriptorRules.apply(raw, context(id, version = 0))) {
+      is DescriptorResult.Invalid -> return finish(id, invalid(id, d.problems))
+      is DescriptorResult.Ok -> d
+    }
+    checkInThisIde(id, ok)?.let { return finish(id, it) }
+    gw.reasonCannotLoad(jar)?.let { return finish(id, invalid(id, listOf(cannotLoadLive(it)), ok.name)) }
+    val version = gw.readDescriptor(jar)?.version?.toIntOrNull() ?: records.get(id)?.version ?: 0
+    return finish(id, swap(id, jar, hash, plan(ok, version)))
+  }
+
+  /** The tree hash of the source folder of [id] as it is now, or null when there is none (or it cannot be read). */
+  fun currentSourceHash(id: CustomizationId): String? {
+    val dir = paths.sourceDirOf(id) ?: return null
+    return try {
+      TreeHash.of(dir)
+    }
+    catch (e: IOException) {
+      LOG.info("cannot hash ${dir}", e)
+      null
+    }
+  }
+
+  // ---- steps 2 and the start of 3: validate, compile, package ----
+
+  private suspend fun buildAndSwap(id: CustomizationId, snapshot: Snapshot, compileRoot: Path): Report {
+    val raw = try {
+      Files.readString(snapshot.dir.resolve(PLUGIN_XML))
+    }
+    catch (_: NoSuchFileException) {
+      return invalid(id, listOf("refused: the customization has no $PLUGIN_XML"))
+    }
+    catch (e: IOException) {
+      return invalid(id, listOf("refused: $PLUGIN_XML cannot be read: ${e.message}"))
+    }
+    // The counter goes up on each apply; the record that gets written later carries the same number (nextVersion writes none).
+    val version = records.nextVersion(id)
+    val ok = when (val d = DescriptorRules.apply(raw, context(id, version))) {
+      is DescriptorResult.Invalid -> return invalid(id, d.problems)
+      is DescriptorResult.Ok -> d
+    }
+    checkInThisIde(id, ok)?.let { return it }
+    val classpath = gw.compileClasspath(ok.declaredPlugins, ok.declaredModules)
+    // The list also holds ids the descriptor did not declare (transitive modules, our own ids), so never "your declared X".
+    if (classpath.unresolved.isNotEmpty()) return invalid(id, classpath.unresolved.map { "not available in this IDE: $it" }, ok.name)
+
+    val work = paths.ensureSecureDir(applied.newStagingDir(id))
+    val request = CompileRequest(
+      sources = compileRoot.resolve("src"),
+      classpath = classpath.jars,
+      out = work.resolve("classes"),
+      compose = ok.declaredModules.contains(COMPOSE_MODULE),
+    )
+    val classes = when (val c = compile(id, request, compileRoot, ok.name)) {
+      is Compiled.Classes -> c.dir
+      is Compiled.Stop -> return c.report
+    }
+    val packed = withContext(Dispatchers.IO) { packager.pack(id, ok, classes, snapshot, work.resolve("jar")) }
+    val packedJar = when (packed) {
+      is PackResult.Mismatch -> return invalid(id, listOf(packed.reason), ok.name)
+      is PackResult.Ok -> packed.jar
+    }
+    gw.reasonCannotLoad(packedJar)?.let { return invalid(id, listOf(cannotLoadLive(it)), ok.name) }
+    // Stored before anything in the IDE changes: the in-flight and pending marks name a stored build, never a scratch file.
+    val jar = applied.commit(snapshot, packedJar)
+    return swap(id, jar, snapshot.hash, plan(ok, version))
+  }
+
+  /** Every extension point exists here and loads live, and no action or tool window id is already the IDE's (or another plugin's). */
+  private fun checkInThisIde(id: CustomizationId, ok: DescriptorResult.Ok): Report? {
+    val problems = ArrayList<String>()
+    for (name in ok.extensions.map { it.qualifiedName }.distinct()) {
+      val ep = gw.extensionPoint(name)
+      when {
+        ep == null -> problems += "refused: extension point $name does not exist in this IDE"
+        !ep.dynamic -> problems += "refused: extension point $name cannot be loaded without a restart (the IDE does not allow live loading for it)"
+      }
+    }
+    // The IDE unregisters actions by id on unload with no owner check (Task 7): a shared id would take the IDE's own away.
+    for (colliding in gw.collidingIds(ok.actionIds, ok.toolWindowIds, replacing = id.pluginId)) {
+      problems += "refused: id $colliding is already registered in this IDE"
+    }
+    return if (problems.isEmpty()) null else invalid(id, problems, ok.name)
+  }
+
+  private suspend fun compile(id: CustomizationId, request: CompileRequest, compileRoot: Path, name: String): Compiled {
+    val result = try {
+      compiler.compile(request)
+    }
+    catch (e: ExecutionException) {
+      return Compiled.Stop(compileFailed(id, listOf(CompileError("", 0, 0, "the compiler could not start: ${e.message}")), name))
+    }
+    catch (e: IOException) {
+      return Compiled.Stop(compileFailed(id, listOf(CompileError("", 0, 0, "the compiler could not start: ${e.message}")), name))
+    }
+    return when (result) {
+      is CompileResult.Ok -> Compiled.Classes(result.classesDir)
+      is CompileResult.Failed -> Compiled.Stop(compileFailed(id, result.errors.map { sourcePathOf(id, it, compileRoot) }, name))
+      is CompileResult.TimedOut ->
+        Compiled.Stop(compileFailed(id, listOf(CompileError("", 0, 0, "the compile took longer than ${result.after} and was stopped")), name))
+    }
+  }
+
+  /** [error] with its file, when it is under [compileRoot], moved to the same place under the source folder Claude edited. */
+  private fun sourcePathOf(id: CustomizationId, error: CompileError, compileRoot: Path): CompileError {
+    if (error.file.isEmpty()) return error
+    val file = try {
+      Path.of(error.file).normalize()
+    }
+    catch (_: InvalidPathException) {
+      return error
+    }
+    val root = compileRoot.normalize()
+    if (!file.startsWith(root)) return error
+    return error.copy(file = paths.customizations.resolve(id.value).resolve(root.relativize(file).toString()).toString())
+  }
+
+  // ---- steps 3 to 9: the swap ----
+
+  private suspend fun swap(id: CustomizationId, jar: Path, hash: String, plan: Plan): Report {
+    val pluginId = id.pluginId
+    if (gw.isDisabled(pluginId)) {
+      // The IDE's state wins (spec 6.4): the engine never switches it on.
+      return Report(Outcome.LOAD_FAILED, id.value, "load failed: it is $SWITCHED_OFF; switch it on there first", plan.name, oldVersionBack = false)
+    }
+    if (gw.inPluginSetNotLoaded(pluginId)) {
+      // The IDE found it disabled at startup and keeps that descriptor for the session (findings §18.20): installing or
+      // uninstalling it live would collide with it, so only a restart can switch it on.
+      return stageForRestart(id, jar, hash, plan, "restart needed: a restart finishes switching it on", emptyList())
+    }
+
+    // Step 3. The customization's own id is always passed as `replacing` (Task 9 contract), also on a first apply.
+    val before = observe(pluginId)
+    val preflight = bounded { gw.preflight(jar, pluginId) } ?: return busy(id, plan, before, "the pre-flight check")
+    if (preflight is Preflight.RestartNeeded) return stageForRestart(id, jar, hash, plan, "restart needed: ${preflight.reason}", preflight.otherPlugins)
+
+    // Step 4.
+    bounded { ui.closeOwnedWindows(pluginId) } ?: return busy(id, plan, before, "closing its windows")
+    val quiet = withTimeoutOrNull(quietWait + QUIET_GRACE) { ui.waitForQuiet(quietWait) } ?: return busy(id, plan, before, "the quiet-IDE check")
+    if (quiet is QuietResult.Blocked) {
+      return Report(Outcome.BLOCKED, id.value, "blocked: a dialog is open in the IDE (${quiet.title})", plan.name)
+    }
+
+    // Step 5.
+    val old = gw.loaded(pluginId)
+    val oldJarInstalled = gw.installedJar(pluginId) != null
+    var token: RestoreToken? = null
+    var oldLoader: WeakReference<ClassLoader>? = null
+    try {
+      if (old != null) {
+        oldLoader = gw.classLoaderOf(pluginId)?.let { WeakReference(it) }
+        val hide = (plan.toolWindowIds + recordedToolWindows(id)).distinct()
+        token = bounded { ui.hideAndClose(pluginId, hide) } ?: return busy(id, plan, before, "hiding its tool windows (some may be hidden now)")
+      }
+      // Step 6's mark, written before the uninstall: an exit from here on leaves the NEW build for startup to install.
+      applied.markInFlight(id, jar)
+      if (old != null || oldJarInstalled) {
+        val result = gw.uninstall(pluginId)
+        ui.afterUninstall(pluginId)
+        if (result == UninstallResult.NEEDS_RESTART) {
+          // The old version is still there; the pending mark covers the restart.
+          applied.clearInFlight(id)
+          token?.let { ui.restore(it) }
+          return stageForRestart(id, jar, hash, plan, "restart needed: the IDE cannot unload the running version", emptyList())
+        }
+      }
+
+      // Step 6: install and load. Step 7: verify. The errors are read at once: 263 attributes an error to a plugin only while it
+      // is loaded (at query time), so after a rollback they could no longer be found.
+      val loadStart = Instant.now()
+      val load = install(jar)
+      val loadErrors = gw.errorsOf(pluginId, loadStart)
+      val failure = when (load) {
+        is Load.Threw -> "the install failed: ${load.message}"
+        is Load.Answered -> when (val r = load.result) {
+          InstallResult.Loaded -> verify(pluginId, plan)
+          InstallResult.Disabled -> {
+            applied.clearInFlight(id)
+            token?.let { ui.restore(it) }
+            oldLoader?.let { watchFreed(id, it) }
+            return Report(
+              Outcome.LOAD_FAILED, id.value, "load failed: the IDE installed it, but it is $SWITCHED_OFF", plan.name,
+              oldVersionBack = false, loadErrors = loadErrors, stack = loadErrors.firstOrNull()?.stack,
+            )
+          }
+          // The pre-flight said Clear and any old jar is already gone: this is a load failure, not "restart needed".
+          is InstallResult.NeedsRestart -> "the IDE did not load it (${r.reason})"
+        }
+      }
+      if (failure == null) {
+        // current moves first: an exit between the two leaves an in-flight mark for the current build, which startup clears.
+        applied.setCurrent(id, hash)
+        applied.clearInFlight(id)
+        gw.assignUpdateSource(pluginId)
+        token?.let { ui.restore(it) }
+        records.put(
+          CustomizationRecord(
+            id = id.value,
+            name = plan.name,
+            wanted = true,
+            appliedHash = hash,
+            builtForBranch = gw.ideBranch(),
+            lastSeenInstalled = true,
+            version = plan.version,
+            contributions = plan.contributions.map { ContributionState(it.kind, it.name, it.runsOnItsOwn) },
+            note = null,
+            lastLoadedAt = loadStart.toEpochMilli(),
+          ),
+        )
+        writeOnIds()
+        oldLoader?.let { watchFreed(id, it) }
+        return Report(Outcome.LOADED, id.value, loadedMessage(plan), plan.name, plan.contributions, loadErrors = loadErrors)
+      }
+
+      // Step 8: take the new build out and put the last good one (the build that was current before this apply) back.
+      val lastGood = applied.currentJar(id)
+      var removed = true
+      if (gw.loaded(pluginId) != null || gw.installedJar(pluginId) != null) {
+        removed = gw.uninstall(pluginId) != UninstallResult.NEEDS_RESTART
+        ui.afterUninstall(pluginId)
+      }
+      var back = false
+      if (lastGood != null && removed) {
+        applied.markInFlight(id, lastGood)
+        val again = install(lastGood)
+        back = again is Load.Answered && again.result == InstallResult.Loaded && gw.loaded(pluginId) != null
+        if (back) gw.assignUpdateSource(pluginId)
+      }
+      applied.clearInFlight(id)
+      token?.let { ui.restore(it) }
+      records.get(id)?.let { records.put(it.copy(lastSeenInstalled = gw.installedJar(pluginId) != null)) }
+      oldLoader?.let { watchFreed(id, it) }
+      val after = when {
+        back -> "the previous version is running again"
+        lastGood == null -> "there was no earlier version to put back"
+        else -> "the previous version could not be put back"
+      }
+      return Report(
+        Outcome.LOAD_FAILED, id.value, "load failed: $failure; $after", plan.name,
+        stack = loadErrors.firstOrNull()?.stack, oldVersionBack = back, loadErrors = loadErrors,
+      )
+    }
+    catch (e: Exception) {
+      if (e is ProcessCanceledException || e is CancellationException) throw e
+      // An unexpected failure mid-swap: show the windows again, then let the queue report it.
+      token?.let { t ->
+        try {
+          ui.restore(t)
+        }
+        catch (s: Exception) {
+          if (s is ProcessCanceledException || s is CancellationException) throw s
+          e.addSuppressed(s)
+        }
+      }
+      throw e
+    }
+  }
+
+  /** Keeps [jar] for the next restart (spec 6.3 step 3): pending mark, the IDE's own staging, and the record says it is wanted. */
+  private fun stageForRestart(id: CustomizationId, jar: Path, hash: String, plan: Plan, message: String, others: List<String>): Report {
+    applied.markPending(id, jar)
+    gw.stageForRestart(jar, replacing = id.pluginId)
+    val existing = records.get(id) ?: CustomizationRecord(id = id.value)
+    records.put(
+      existing.copy(
+        name = plan.name,
+        wanted = true,
+        appliedHash = hash,
+        builtForBranch = gw.ideBranch(),
+        lastSeenInstalled = gw.installedJar(id.pluginId) != null,
+        version = plan.version,
+        contributions = plan.contributions.map { ContributionState(it.kind, it.name, it.runsOnItsOwn) },
+      ),
+    )
+    writeOnIds()
+    return Report(Outcome.RESTART_NEEDED, id.value, message, plan.name, plan.contributions, waitingPlugins = others)
+  }
+
+  /** Null when the plugin is really loaded and registers the extensions its descriptor declares; otherwise why not. */
+  private fun verify(pluginId: String, plan: Plan): String? {
+    val info = gw.loaded(pluginId) ?: return "the IDE said it loaded it, but it is not loaded"
+    val missing = plan.extensionNames - info.extensionNames.toSet()
+    return if (missing.isEmpty()) null else "its extensions are not registered: ${missing.joinToString()}"
+  }
+
+  private suspend fun install(jar: Path): Load =
+    try {
+      Load.Answered(gw.installAndLoad(jar))
+    }
+    catch (e: ProcessCanceledException) {
+      throw e
+    }
+    catch (e: CancellationException) {
+      throw e
+    }
+    catch (e: Exception) {
+      LOG.warn("installing $jar failed", e)
+      Load.Threw(e.message ?: e.javaClass.name)
+    }
+
+  /**
+   * Looks again 20 s later whether the old version's class loader was freed (spec 6.3 step 7), in [scope]: the queue does not
+   * wait. Still reachable: the record's note says so, unless another build was applied meanwhile.
+   */
+  private fun watchFreed(id: CustomizationId, loader: WeakReference<ClassLoader>) {
+    val hashThen = records.get(id)?.appliedHash
+    scope.launch(CoroutineName("monet-freed-check-$id")) {
+      delay(FREED_CHECK)
+      System.gc()
+      if (loader.get() != null) {
+        LOG.info("the replaced version of $id is still in memory")
+        records.get(id)?.takeIf { it.appliedHash == hashThen }?.let { records.put(it.copy(note = NOT_FREED)) }
+      }
+    }
+  }
+
+  // ---- helpers ----
+
+  /** [block] bounded by [quietWait]; null when it did not finish in time. */
+  private suspend fun <T : Any> bounded(block: suspend () -> T): T? = withTimeoutOrNull(quietWait) { block() }
+
+  private fun observe(pluginId: String) = Observed(gw.loaded(pluginId)?.version, gw.installedJar(pluginId) != null)
+
+  /**
+   * A pre-uninstall call that did not answer in time. Its platform work may still have run (it is not cancellable), so the IDE's
+   * state is read again instead of assuming nothing changed.
+   */
+  private fun busy(id: CustomizationId, plan: Plan, before: Observed, what: String): Report {
+    val now = observe(id.pluginId)
+    val state = if (now == before) {
+      "nothing was changed"
+    }
+    else {
+      "the IDE's state changed meanwhile: ${now.loadedVersion?.let { "version $it is loaded" } ?: "no version is loaded"}, " +
+      "its jar is ${if (now.jarInstalled) "installed" else "not installed"}"
+    }
+    return Report(Outcome.BLOCKED, id.value, "blocked: the IDE is busy ($what did not answer within $quietWait); $state", plan.name)
+  }
+
+  private fun context(id: CustomizationId, version: Int) =
+    DescriptorContext(id, version, gw.ideBranch(), gw.availablePluginIds(), gw.availableModuleNames(), gw.composeEnabled())
+
+  private fun plan(ok: DescriptorResult.Ok, version: Int) = Plan(
+    name = ok.name,
+    version = version,
+    contributions = contributions(ok),
+    toolWindowIds = ok.toolWindowIds,
+    extensionNames = ok.extensions.map { it.qualifiedName }.distinct(),
+  )
+
+  private fun recordedToolWindows(id: CustomizationId): List<String> =
+    records.get(id)?.contributions.orEmpty().filter { it.kind == TOOL_WINDOW }.map { it.name }
+
+  private fun writeOnIds() {
+    ideState.writeOnIds(records.all().filter { it.wanted }.mapTo(HashSet()) { it.id })
+  }
+
+  private fun invalid(id: CustomizationId, problems: List<String>, name: String? = null) =
+    Report(Outcome.INVALID, id.value, "invalid: ${problems.size} problem(s); nothing in the IDE changed", name, problems = problems)
+
+  private fun compileFailed(id: CustomizationId, errors: List<CompileError>, name: String) =
+    Report(Outcome.COMPILE_FAILED, id.value, "compile failed: ${errors.size} error(s); the running version stays as it is", name, errors = errors)
+
+  private fun finish(id: CustomizationId, report: Report): Report {
+    // Inside the queue, after this job's commit and setCurrent: never concurrent with a commit of the same id.
+    try {
+      applied.prune(id)
+    }
+    catch (e: IOException) {
+      LOG.warn("pruning the applied store of $id failed", e)
+    }
+    return report
+  }
+
+  /** The `META-INF/plugin.xml` of [jar] as text, or null when it has none or cannot be read. */
+  private fun readJarDescriptor(jar: Path): String? =
+    try {
+      ZipFile(jar.toFile()).use { zip ->
+        zip.getEntry("META-INF/plugin.xml")?.let { e -> zip.getInputStream(e).use { String(it.readBytes(), Charsets.UTF_8) } }
+      }
+    }
+    catch (e: IOException) {
+      LOG.info("cannot read the descriptor in $jar", e)
+      null
+    }
+
+  private companion object {
+    const val PLUGIN_XML = "plugin.xml"
+    const val COMPOSE_MODULE = "intellij.platform.compose"
+    const val TOOL_WINDOW = "tool window"
+    const val SWITCHED_OFF = "switched off in Plugins settings"
+    const val NOT_FREED = "old version still in memory; a restart frees it"
+    val FREED_CHECK = 20.seconds
+
+    /** Beyond the quiescer's own bound, in case it does not keep it. */
+    val QUIET_GRACE = 5.seconds
+
+    val STARTUP = setOf("com.intellij.postStartupActivity", "com.intellij.backgroundPostStartupActivity")
+    val SETTINGS = setOf("com.intellij.applicationConfigurable", "com.intellij.projectConfigurable")
+
+    fun refusedSnapshot(r: SnapshotResult.Refused) = "refused: ${r.path}: ${r.reason.removePrefix("refused: ")}"
+
+    fun cannotLoadLive(reason: String) = "refused: the IDE cannot load it without a restart: $reason"
+
+    /** Everything the descriptor registers, by kind (spec 6.3 step 9); listeners and startup activities run on their own. */
+    fun contributions(ok: DescriptorResult.Ok): List<Contribution> = buildList {
+      for (e in ok.extensions) add(contributionOf(e))
+      for (action in ok.actionIds) add(Contribution("action", action, false))
+      for (listener in ok.listeners) add(Contribution("listener", listener, true))
+    }
+
+    fun contributionOf(e: ExtensionUse): Contribution {
+      val a = e.attributes
+      return when (e.qualifiedName) {
+        "com.intellij.toolWindow" -> Contribution(TOOL_WINDOW, a["id"] ?: e.implementation ?: "", e.runsOnItsOwn)
+        in SETTINGS -> Contribution("settings page", a["displayName"] ?: a["key"] ?: a["id"] ?: e.implementation ?: "", e.runsOnItsOwn)
+        in STARTUP -> Contribution("startup activity", e.implementation ?: "", true)
+        else -> Contribution(e.qualifiedName.substringAfterLast('.'), a["id"] ?: e.implementation ?: e.qualifiedName, e.runsOnItsOwn)
+      }
+    }
+
+    fun loadedMessage(plan: Plan): String {
+      val own = plan.contributions.filter { it.runsOnItsOwn }
+      val kinds = plan.contributions.map { it.kind }.distinct()
+      return buildString {
+        append("loaded: ").append(plan.name)
+        if (kinds.isNotEmpty()) append(" (").append(kinds.joinToString()).append(")")
+        if (own.isNotEmpty()) append("; runs on its own: ").append(own.joinToString { "${it.kind} ${it.name}" })
+      }
+    }
+  }
+}

@@ -66,6 +66,12 @@ class Platform263Gateway : PlatformGateway {
 
   override fun isDisabled(pluginId: String): Boolean = PluginEnabler.HEADLESS.isDisabled(PluginId.getId(pluginId))
 
+  override fun inPluginSetNotLoaded(pluginId: String): Boolean {
+    requireCustomization(pluginId)
+    val descriptor = PluginManagerCore.getPlugin(PluginId.getId(pluginId)) as? PluginMainDescriptor ?: return false
+    return !PluginManagerCore.isLoaded(descriptor)
+  }
+
   override fun reasonCannotLoad(jar: Path): String? {
     val descriptor = loadMainDescriptor(jar) ?: return "the IDE cannot read the plugin descriptor in ${jar.fileName}"
     requireCustomization(descriptor.pluginId.idString)

@@ -24,6 +24,14 @@ interface PlatformGateway {
   /** Whether [pluginId] is on the IDE's disabled list. */
   fun isDisabled(pluginId: String): Boolean
 
+  /**
+   * Whether the IDE's plugin set has a descriptor for the customization [pluginId] that is not loaded: true for a customization the
+   * IDE found disabled at startup (findings §18.20). That descriptor stays in the set for the whole session, so the platform's
+   * install and uninstall calls would collide with it: callers never install or uninstall such an id live, they stage it for
+   * the next restart.
+   */
+  fun inPluginSetNotLoaded(pluginId: String): Boolean
+
   /** Why the plugin in [jar] cannot be loaded without a restart, or null when it can. Not on the EDT. */
   fun reasonCannotLoad(jar: Path): String?
 
