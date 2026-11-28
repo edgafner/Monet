@@ -129,6 +129,8 @@ class EngineEndToEndTest : MonetLightTestCase() {
         // v2 is no longer loaded, so the error pool no longer attributes it: the report's load errors still name it.
         assertTrue(gw.errorsOf(id.pluginId, java.time.Instant.EPOCH).none { BOOM in it.stack })
         assertTrue(engine.errors(id).toString(), engine.errors(id).any { BOOM in it.stack })
+        // v2 logged before it threw, during its load: the log tap learned its loader from the IDE's "plugin loaded" and kept it.
+        waitUntil(5.seconds) { engine.errors(id).any { LOAD_TIME_MARKER in it.message } }
       }
       finally {
         MessagePool.getInstance().clearErrors()
@@ -176,6 +178,7 @@ class EngineEndToEndTest : MonetLightTestCase() {
       val seen = captureNotifications()
       val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
       val fresh = CustomizationEngine(scope)
+      var disposed = false
       try {
         val id = id("e2e-expire")
         val src = fresh.create(id, "E2E expire", compose = false)
@@ -186,10 +189,11 @@ class EngineEndToEndTest : MonetLightTestCase() {
         assertTrue(created.none { it.isExpired })
 
         Disposer.dispose(fresh)
+        disposed = true
         assertTrue(created.all { it.isExpired })
       }
       finally {
-        Disposer.dispose(fresh)
+        if (!disposed) Disposer.dispose(fresh)
         scope.cancel()
       }
     }
@@ -373,6 +377,7 @@ class EngineEndToEndTest : MonetLightTestCase() {
 
   private companion object {
     const val BOOM = "boom from v2"
+    const val LOAD_TIME_MARKER = "v2 is loading"
     const val OUR_MARKER = "marker from the customization"
     const val OTHER_MARKER = "warning from another plugin"
 
@@ -394,6 +399,7 @@ class EngineEndToEndTest : MonetLightTestCase() {
 
       class Boom : DynamicPluginListener {
         init {
+          com.intellij.openapi.diagnostic.Logger.getInstance(Boom::class.java).warn("$LOAD_TIME_MARKER")
           if (System.nanoTime() != 0L) throw IllegalStateException("$BOOM")
         }
       }

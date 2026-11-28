@@ -6,6 +6,7 @@ import com.intellij.ide.plugins.PluginMainDescriptor
 import com.intellij.ide.plugins.PluginEnabler
 import com.intellij.ide.plugins.PluginManagerCore
 import com.intellij.openapi.application.ApplicationManager
+import com.gafner.monet.engine.CustomizationEngine
 import com.gafner.monet.gateway.Platform263Gateway
 import com.gafner.monet.store.MonetPaths
 import com.gafner.monet.store.MonetPathsService
@@ -76,6 +77,8 @@ abstract class MonetLightTestCase : BasePlatformTestCase() {
     failures.step { deleteTestJarsFromPluginsDir() }
     failures.step { Files.deleteIfExists(PathManager.getStartupScriptDir().resolve(StartupActionScriptManager.ACTION_SCRIPT_FILE)) }
     failures.step { InstalledPluginsState.getInstance().isRestartRequired = false }
+    // The engine service outlives the test: its gateway's in-memory staged list must not reach the next test's pre-flight.
+    failures.step { ApplicationManager.getApplication().getServiceIfCreated(CustomizationEngine::class.java)?.forgetStagedForTests() }
     failures.step { if (this::tmpHome.isInitialized) tmpHome.deleteRecursively() }
     failures.step { super.tearDown() }
     failures.rethrow()

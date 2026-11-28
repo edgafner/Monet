@@ -33,12 +33,13 @@ class LoadNotifier(
       .createNotification(text(id, report), NotificationType.INFORMATION)
     notification.addAction(NotificationAction.createSimple(SHOW_CODE) { snapshotOf(id)?.let { RevealFileAction.openDirectory(it) } })
     notification.addAction(NotificationAction.createSimpleExpiring(DISABLE) { disable(id) })
+    // Shown under the lock: a dispose either comes first (nothing is shown) or finds it in the list and expires it.
     synchronized(lock) {
       if (disposed) return
       created.removeAll { it.isExpired }
       created += notification
+      notification.notify(null)
     }
-    notification.notify(null)
   }
 
   override fun dispose() {

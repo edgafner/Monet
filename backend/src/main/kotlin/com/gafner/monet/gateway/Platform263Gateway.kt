@@ -37,6 +37,7 @@ import com.intellij.platform.buildData.productInfo.ProductInfoLayoutItemKind
 import com.intellij.platform.ide.productInfo.IdeProductInfo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.jetbrains.annotations.TestOnly
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.InvalidPathException
@@ -159,6 +160,12 @@ class Platform263Gateway : PlatformGateway {
   }
 
   override fun stagedByUs(): List<String> = synchronized(staged) { staged.toList() }
+
+  /** Forgets [stagedByUs] without touching the IDE's startup script (the light tests' tearDown deletes that). */
+  @TestOnly
+  fun forgetStagedForTests() {
+    synchronized(staged) { staged.clear() }
+  }
 
   override fun unstage(pluginId: String): Boolean {
     val hash12 = requireNotNull(customizationOrNull(pluginId)) { "not a customization id: $pluginId" }

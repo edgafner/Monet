@@ -1,17 +1,23 @@
 package com.gafner.monet.engine
 
 import com.gafner.monet.testing.MonetLightTestCase
+import com.gafner.monet.testing.TestPluginJars
 import com.intellij.openapi.application.EDT
 import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.application.asContextElement
 import com.intellij.openapi.application.impl.LaterInvocator
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.ui.DialogWrapper
 import com.intellij.openapi.wm.ToolWindow
 import com.intellij.openapi.wm.ToolWindowManager
 import com.intellij.testFramework.replaceService
 import com.intellij.toolWindow.ToolWindowHeadlessManagerImpl
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.net.URLClassLoader
+import javax.swing.JDialog
+import javax.swing.JPanel
+import javax.swing.JWindow
 import kotlin.test.assertFailsWith
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
@@ -92,6 +98,34 @@ class PlatformUiQuiescerTest : MonetLightTestCase() {
 
       ui.restore(token)
       assertTrue(window.isVisible)
+    }
+  }
+
+  /**
+   * Only the window's own class, its dialog wrapper's or its popup's content component's counts (fix round 1): an IDE dialog that
+   * hosts a customization's panel (the Settings dialog on its page) is not the customization's, so Apply never cancels it.
+   * Headless: the predicate takes classes and an unshown component, no window is created.
+   */
+  fun testOnlyWhatTheCustomizationDefinedIsOwned() {
+    val jar = TestPluginJars(tmpHome.resolve("owned")).jar(
+      "owned.jar", "<idea-plugin/>",
+      mapOf(
+        "w/OwnDialog.java" to "package w; public class OwnDialog extends java.awt.Dialog { public OwnDialog() { super((java.awt.Frame) null); } }",
+        "w/OwnPanel.java" to "package w; public class OwnPanel extends javax.swing.JPanel {}",
+      ),
+    )
+    URLClassLoader(arrayOf(jar.toUri().toURL()), ClassLoader.getPlatformClassLoader()).use { loader ->
+      val ownPanel = loader.loadClass("w.OwnPanel").getConstructor().newInstance() as JPanel
+      val ideHost = JPanel().apply { add(ownPanel) }
+
+      assertTrue(PlatformUiQuiescer.isOwnedBy(loader.loadClass("w.OwnDialog"), null, null, loader))
+      assertTrue(PlatformUiQuiescer.isOwnedBy(JDialog::class.java, loader.loadClass("w.OwnDialog"), null, loader))
+      assertTrue(PlatformUiQuiescer.isOwnedBy(JWindow::class.java, null, ownPanel, loader))
+
+      // The IDE's dialog (here: its wrapper class is the platform's) showing the customization's panel somewhere inside.
+      assertFalse(PlatformUiQuiescer.isOwnedBy(JDialog::class.java, DialogWrapper::class.java, null, loader))
+      // An IDE popup whose content is the IDE's panel, with the customization's panel inside it.
+      assertFalse(PlatformUiQuiescer.isOwnedBy(JWindow::class.java, null, ideHost, loader))
     }
   }
 

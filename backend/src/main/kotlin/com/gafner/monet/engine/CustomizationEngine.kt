@@ -15,8 +15,11 @@ import com.gafner.monet.store.IdeStateFile
 import com.gafner.monet.store.MonetPaths
 import com.gafner.monet.store.MonetPathsService
 import com.gafner.monet.store.RecordStore
+import com.intellij.ide.plugins.DynamicPluginListener
+import com.intellij.ide.plugins.IdeaPluginDescriptor
 import com.intellij.ide.plugins.PluginManagerCore
 import com.intellij.openapi.Disposable
+import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.PathManager
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
@@ -28,8 +31,11 @@ import com.intellij.openapi.util.text.StringUtil
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
+import org.jetbrains.annotations.TestOnly
 import java.io.IOException
 import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
@@ -104,10 +110,22 @@ class CustomizationEngine(private val cs: CoroutineScope) : Disposable {
 
   private val queue = EngineQueue(cs) { key -> run(key) }
 
+  /** The customization whose job runs now, if any: its first build has no record yet when the IDE loads it. */
+  @Volatile
+  private var runningFor: CustomizationId? = null
+
   init {
     Disposer.register(this, notifier)
     tap.install()
     refreshTap()
+    // The log tap learns a new build's loader as soon as the IDE has loaded it, so the records written during its load are kept
+    // even when the pipeline rolls it back right after.
+    ApplicationManager.getApplication().messageBus.connect(this).subscribe(
+      DynamicPluginListener.TOPIC,
+      object : DynamicPluginListener {
+        override fun pluginLoaded(pluginDescriptor: IdeaPluginDescriptor) = onLoaded(pluginDescriptor)
+      },
+    )
   }
 
   fun submitApply(id: CustomizationId): JobId = queue.submit(JobKey(id, JobKind.APPLY, sourceHash(id)))
@@ -185,8 +203,24 @@ class CustomizationEngine(private val cs: CoroutineScope) : Disposable {
     uiQuiescer.skipHideForTests = skip
   }
 
+  /** Forgets what the engine's gateway staged in this session; the light tests' tearDown calls it (the service outlives tests). */
+  @TestOnly
+  fun forgetStagedForTests() {
+    gw.forgetStagedForTests()
+  }
+
   override fun dispose() {
     tap.uninstall()
+  }
+
+  private fun onLoaded(descriptor: IdeaPluginDescriptor) {
+    val pluginId = descriptor.pluginId.idString
+    if (!pluginId.startsWith(CustomizationId.PLUGIN_ID_PREFIX)) return
+    val loader = descriptor.pluginClassLoader ?: return
+    val candidates = listOfNotNull(runningFor) + records().all().mapNotNull { CustomizationId.parse(it.id) }
+    val id = candidates.firstOrNull { it.pluginId == pluginId } ?: return
+    // Class lookups: not on the EDT, where the IDE sends this.
+    cs.launch(Dispatchers.Default + CoroutineName("monet-log-tap-$id")) { tap.addOwner(id, loader) }
   }
 
   // ---- jobs ----
@@ -200,6 +234,7 @@ class CustomizationEngine(private val cs: CoroutineScope) : Disposable {
     val ideState = IdeStateFile(paths, ideKey())
     val pipeline = ApplyPipeline(gw, compiler, PluginPackager(gw), SnapshotCopier(), records, applied, uiQuiescer, paths, ideState, cs)
     val lifecycle = Lifecycle(gw, records, applied, uiQuiescer, paths, ideState, pipeline, Instant::now)
+    runningFor = key.id
     val report = try {
       when (key.kind) {
         JobKind.APPLY -> pipeline.apply(requireNotNull(key.id))
@@ -211,6 +246,7 @@ class CustomizationEngine(private val cs: CoroutineScope) : Disposable {
       }
     }
     finally {
+      runningFor = null
       refreshTap()
     }
     val id = key.id
@@ -225,7 +261,7 @@ class CustomizationEngine(private val cs: CoroutineScope) : Disposable {
       val id = CustomizationId.parse(record.id) ?: continue
       gw.classLoaderOf(id.pluginId)?.let { loaders[id] = it }
     }
-    tap.setOwners(loaders)
+    tap.setOwners(loaders, known = loaders.keys + records().all().mapNotNull { CustomizationId.parse(it.id) } + sourceIds(paths()))
   }
 
   // ---- views ----

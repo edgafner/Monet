@@ -16,11 +16,12 @@ import com.intellij.openapi.options.newEditor.SettingsNonModalDialog
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.project.ProjectManager
 import com.intellij.openapi.ui.DialogWrapper
+import com.intellij.openapi.ui.popup.JBPopup
 import com.intellij.openapi.ui.popup.util.PopupUtil
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.openapi.vfs.VirtualFileManager
-import com.intellij.openapi.wm.IdeFrame
 import com.intellij.openapi.wm.ToolWindowManager
+import com.intellij.ui.popup.AbstractPopup
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -70,14 +71,20 @@ class PlatformUiQuiescer(private val gw: PlatformGateway) : UiQuiescer {
   var composeWarmedUp: Boolean = false
     private set
 
+  /**
+   * Closes the windows the customization owns ([isOwnedBy]): never a window of the IDE's that only hosts one of its components
+   * (a Settings dialog showing its settings page). Those are left for [waitForQuiet] to block on, so the user's unapplied edits
+   * there are never thrown away (spec 6.3 step 4).
+   */
   override suspend fun closeOwnedWindows(pluginId: String) {
     val loader = gw.classLoaderOf(pluginId) ?: return
     onEdtInAnyModality {
       for (window in Window.getWindows()) {
-        if (!window.isDisplayable || !isOwnedBy(window, loader)) continue
-        LOG.info("closing a window of $pluginId: ${window.javaClass.name}")
+        if (!window.isDisplayable) continue
         val dialog = DialogWrapper.findInstance(window)
-        val popup = (window as? Container)?.let(::firstChild)?.let(PopupUtil::getPopupContainerFor)
+        val popup = PopupUtil.getPopupFor(window)
+        if (!isOwnedBy(window.javaClass, dialog?.javaClass, popup?.let(::popupContentOf), loader)) continue
+        LOG.info("closing a window of $pluginId: ${window.javaClass.name}")
         when {
           dialog != null -> dialog.close(DialogWrapper.CANCEL_EXIT_CODE)
           popup != null -> popup.cancel()
@@ -157,7 +164,8 @@ class PlatformUiQuiescer(private val gw: PlatformGateway) : UiQuiescer {
 
   /** `Snapshot.sendApplyNotifications()` on the EDT when Compose is available; a no-op when nothing is pending (findings §18.21). */
   override suspend fun afterUninstall(pluginId: String) {
-    if (!gw.composeEnabled()) return
+    // Without the warm-up, reading Snapshot here could run Compose's class initializers from our stack (class comment).
+    if (!composeWarmedUp || !gw.composeEnabled()) return
     val snapshot = composeClass(SNAPSHOT, RUNTIME_MODULE) ?: return
     onEdtInAnyModality {
       try {
@@ -234,22 +242,8 @@ class PlatformUiQuiescer(private val gw: PlatformGateway) : UiQuiescer {
       else -> null
     }?.takeIf { it.isNotBlank() }
 
-  /**
-   * Whether [window] belongs to the customization whose classes [loader] defined: its own class, its dialog wrapper's class, or a
-   * component inside it. The IDE frames are never owned (they host the customization's tool windows), and neither are the
-   * windows of floating or windowed tool windows (hidden later, never closed).
-   */
-  private fun isOwnedBy(window: Window, loader: ClassLoader): Boolean {
-    if (window is IdeFrame || TOOL_WINDOW_PACKAGES.any { window.javaClass.name.startsWith(it) }) return false
-    if (window.javaClass.classLoader === loader) return true
-    if (DialogWrapper.findInstance(window)?.javaClass?.classLoader === loader) return true
-    var owned = false
-    walk(window) { c ->
-      if (c.javaClass.classLoader === loader) owned = true
-      !owned
-    }
-    return owned
-  }
+  /** The component a popup was built with (not the platform's wrapper around it), else its content. */
+  private fun popupContentOf(popup: JBPopup): Component = (popup as? AbstractPopup)?.component ?: popup.content
 
   /** Visits [root] and its components depth first, at most [WALK_LIMIT] of them, while [visit] returns true. */
   private fun walk(root: Component, visit: (Component) -> Boolean) {
@@ -262,8 +256,6 @@ class PlatformUiQuiescer(private val gw: PlatformGateway) : UiQuiescer {
       if (c is Container) c.components.forEach(stack::addLast)
     }
   }
-
-  private fun firstChild(container: Container): Component? = container.components.firstOrNull()
 
   private fun providedBy(project: Project, file: VirtualFile, loader: ClassLoader): Boolean {
     val pair = FileEditorManagerEx.getInstanceEx(project).getEditorsWithProviders(file)
@@ -313,12 +305,22 @@ class PlatformUiQuiescer(private val gw: PlatformGateway) : UiQuiescer {
     private const val RUNTIME_MODULE = "intellij.libraries.compose.runtime.desktop"
     private const val COMPOSE_PLUGIN_ID = "com.intellij.modules.compose"
     private const val PLUGINS_UI_PACKAGE = "com.intellij.ide.plugins.newui."
-    private val TOOL_WINDOW_PACKAGES = listOf("com.intellij.toolWindow.", "com.intellij.openapi.wm.impl.")
     private const val A_DIALOG = "a dialog"
     private const val WALK_LIMIT = 5_000
     private val POLL = 100.milliseconds
     private val TOOL_WINDOW_WAIT = 2.seconds
     private val WARM_UP_LIMIT = 10.seconds
+
+    /**
+     * Whether a window belongs to the customization whose classes [loader] defined: the window's own class ([windowClass]), the
+     * class of its dialog wrapper ([dialogWrapperClass]) or the class of its popup's content component ([popupContent]) is the
+     * customization's. Nothing deeper counts: an IDE window that only hosts a customization's component (a Settings dialog
+     * showing its settings page, an IDE frame showing its tool window) is the IDE's.
+     */
+    fun isOwnedBy(windowClass: Class<*>, dialogWrapperClass: Class<*>?, popupContent: Component?, loader: ClassLoader): Boolean =
+      windowClass.classLoader === loader ||
+      dialogWrapperClass?.classLoader === loader ||
+      popupContent?.javaClass?.classLoader === loader
 
     /**
      * Initializes [actuals] (`androidx.compose.ui.Actuals_skikoKt`, or a fresh copy of it in a test) by calling its no-op
