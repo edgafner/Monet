@@ -240,8 +240,8 @@ object DescriptorRules {
         val a = el.attributes.item(i)
         if (isNamespaceAttr(a)) problems += "refused: XML namespaces are not allowed: ${a.nodeName} on <${el.nodeName}>"
       }
-      if (el.getAttribute("overrides").equals("true", ignoreCase = true)) {
-        problems += "refused: overrides=\"true\" on <${el.nodeName}> would replace something that is not ours"
+      if (el.hasAttribute("overrides")) {
+        problems += "refused: overrides is not allowed (on <${el.nodeName}>): it would replace something that is not ours"
       }
       el.childElements().forEach(::walk)
     }
@@ -297,26 +297,41 @@ object DescriptorRules {
         if (a.nodeName == "xmlns" || a.nodeName.startsWith("xmlns:")) continue
         attrs[a.nodeName] = a.nodeValue
       }
-      val impl = listOf("implementation", "serviceImplementation", "class", "instance", "factoryClass").firstNotNullOfOrNull { attrs[it] }
+      val impl = listOf("implementation", "implementationClass", "serviceImplementation", "class", "instance", "factoryClass").firstNotNullOfOrNull { attrs[it] }
       val own = qn in RUNS_ON_ITS_OWN || (qn in SERVICES && attrs["preload"]?.equals("false", ignoreCase = true) == false)
       out += ExtensionUse(qn, impl, attrs, own)
       if (qn == "com.intellij.toolWindow") attrs["id"]?.takeIf { it.isNotBlank() }?.let { toolWindowIds += it }
     }
   }
 
+  /** What may sit directly under `<actions>`, and inside an `<action>` or `<group>` (nothing else: `<prohibit>`, `<unregister>` and friends change other plugins' or the IDE's actions). */
+  private val ACTIONS_TOP = setOf("action", "group", "reference", "separator")
+  private val ACTION_CHILDREN = setOf(
+    "add-to-group", "keyboard-shortcut", "mouse-shortcut", "override-text", "synonym", "abbreviation",
+    "reference", "separator", "action", "group",
+  )
+
   private fun readActions(el: Element, actionIds: MutableList<String>, problems: MutableList<String>) {
-    fun walk(e: Element) {
+    fun walk(e: Element, allowed: Set<String>) {
       if (isXInclude(e)) return
-      when (e.localName) {
-        "action", "group" -> {
-          val aid = e.getAttribute("id").trim()
-          if (aid.isEmpty()) problems += "refused: ${e.localName} without id (every <action> and <group> needs an id)" else actionIds += aid
+      val n = e.localName
+      if (n !in allowed) {
+        problems += if (n == "unregister") {
+          "refused: <unregister> removes an action, and the IDE does not restore it when the customization is removed"
+        } else {
+          "refused: <${e.nodeName}> is not allowed in <actions>"
         }
-        "unregister" -> problems += "refused: <unregister> removes an action, and the IDE does not restore it when the customization is removed"
+        return
       }
-      e.childElements().forEach(::walk)
+      if (n == "action" || n == "group") {
+        val aid = e.getAttribute("id").trim()
+        if (aid.isEmpty()) problems += "refused: $n without id (every <action> and <group> needs an id)" else actionIds += aid
+        e.childElements().forEach { walk(it, ACTION_CHILDREN) }
+      } else {
+        e.childElements().forEach { walk(it, emptySet()) }
+      }
     }
-    el.childElements().forEach(::walk)
+    el.childElements().forEach { walk(it, ACTIONS_TOP) }
   }
 
   private fun readListeners(el: Element, listeners: MutableList<String>, problems: MutableList<String>) {

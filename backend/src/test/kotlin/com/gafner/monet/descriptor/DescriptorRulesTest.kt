@@ -104,6 +104,29 @@ class DescriptorRulesTest {
   }
 
   @Test
+  fun refusesProhibitAndUnknownActionContent() {
+    val prohibit = problemsOf(withChild("""<actions><prohibit id="EditorCopy"/></actions>""""))
+    assertTrue(prohibit.any { it.startsWith("refused: ") && it.contains("<prohibit> is not allowed in <actions>") }, "$prohibit")
+    val foo = problemsOf(withChild("""<actions><action id="x.say" class="a.Say"><foo/></action></actions>""""))
+    assertTrue(foo.any { it.contains("<foo> is not allowed in <actions>") }, "$foo")
+    assertIs<Ok>(apply(withChild("""<actions><group id="x.g"><action id="x.say" class="a.Say"><add-to-group group-id="x.g"/><keyboard-shortcut keymap="K" first-keystroke="ctrl A"/></action><separator/><reference ref="x.say"/></group></actions>"""")))
+  }
+
+  @Test
+  fun refusesOverridesOfAnyValue() {
+    listOf("1", "false", " true ", "true").forEach { v ->
+      val p = problemsOf(withExtension("""<applicationService serviceImplementation="a.B" overrides="$v"/>""""))
+      assertTrue(p.any { it.startsWith("refused: overrides is not allowed") }, "$v -> $p")
+    }
+  }
+
+  @Test
+  fun readsImplementationClassAlias() {
+    val ok = apply(withExtension("""<postStartupActivity implementationClass="a.P"/>"""")) as Ok
+    assertEquals("a.P", ok.extensions.single().implementation)
+  }
+
+  @Test
   fun refusesNamespacedRoot() {
     val p = problemsOf(base.replace("<idea-plugin>", """<idea-plugin xmlns="http://example.com/ns">""""))
     assertTrue(p.any { it.contains("XML namespaces are not allowed") }, "$p")
