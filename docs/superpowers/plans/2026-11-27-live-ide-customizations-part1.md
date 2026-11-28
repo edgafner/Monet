@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Status:** revision 3 (2026-11-28), after the pre-flight scan; approved by Jonathan on 2026-11-28 (revision 2); revision 2 (2026-11-27) came after review round 1 (rulings at the end). Execution: subagent-driven, with progress shown on the JirAI virtual board. The project was renamed from AIntelliJ to Monet before the first commit; every name in this plan uses the new one.
+**Status:** revision 4 (2026-11-28), after rulings from executing Tasks 1–11 (folded into Tasks 13–23, listed at the end); revision 3 (2026-11-28) came after the pre-flight scan; approved by Jonathan on 2026-11-28 (revision 2); revision 2 (2026-11-27) came after review round 1 (rulings at the end). Execution: subagent-driven, with progress shown on the JirAI virtual board. The project was renamed from AIntelliJ to Monet before the first commit; every name in this plan uses the new one.
 
 **Goal:** Step 0, step 0b and step 1 part 1 of the design: from a Claude Code prompt, Claude writes a customization, applies it, and it runs live in the IDE, survives a restart, and can be disabled and removed, with the IDE plugin installed by hand.
 
@@ -25,7 +25,7 @@
 - Folders: work `~/.monet/` (`customizations/`, `trash/`, `screenshots/`, `state/`); private `~/Library/Application Support/Monet/` on macOS, `$XDG_DATA_HOME/monet` (default `~/.local/share/monet`) on Linux, `%APPDATA%\Monet` on Windows (with `run/` and `seen-ides/`); applied store `<IDE config>/monet/applied/`. Folders 0700, files 0600, set at creation (§5).
 - Endpoint: `127.0.0.1` only, port 0. Headers (matched case-insensitively everywhere) `X-Monet-Nonce`, `X-Monet-Time`, `X-Monet-Session`, `X-Monet-Signature`. Request MAC = lowercase-hex HMAC-SHA256(token, `"monet-req-v1\n" + METHOD + "\n" + path + "\n" + nonce + "\n" + time + "\n" + hex(sha256(body))`). Response MAC = HMAC-SHA256(token, `"monet-resp-v1\n" + nonce + "\n" + status + "\n" + hex(sha256(body))`). Time ±60 s; a nonce once (§7.2). The HMAC key is the token's 32 random bytes; the run file and `connector/contract/signing.json` carry it as lowercase hex, and both sides hex-decode it before signing (test vectors: `openssl dgst -sha256 -mac HMAC -macopt hexkey:<token hex>`).
 - Limits: snapshot 2,000 files / 20 MB / 30 s; compile 120 s; quiet-IDE wait 10 s; connector wait request ≤ 25 s; screenshots kept 20; applied snapshots kept 3 per customization.
-- Claude Code: oldest supported **2.1.328**; tools answered only in `tool.run`, matched by the regex `/^mcp__monet__/`, registered with `isDeferred: false`; file tools refused in the private folder by a `tool.call` guard; every gating hook has `.catch(() => ({ deny: … }))` (§7.3).
+- Claude Code: oldest supported **2.1.328**; tools answered only in `tool.run`, matched by the regex `/^mcp__monet__/`, registered with `isDeferred: false`; file tools refused in the private folder by a `tool.call` guard; every gating hook has a `.catch` that denies: `tool.run` `.catch(() => ({ deny: … }))`, the `tool.call` guard `.catch(($, e, next) => next.called ? next(e) : { deny: … })` (the generated types' pattern, which are the authority) (§7.3). The guard reads `file_path`, `path` and `notebook_path` (findings §18.12).
 
 **Code rules**
 - Coroutines: never catch `CancellationException` or `ProcessCanceledException` without rethrowing; no `GlobalScope`; services take their `CoroutineScope` from the constructor.
@@ -195,9 +195,10 @@ Work in the session scratch folder only. **Ask Jonathan before each proof**: bot
 **Interfaces:**
 - Produces:
   - `@JvmInline value class CustomizationId private constructor(val value: String) { companion object { fun parse(raw: String): CustomizationId? }; val hash12: String; val pluginId: String; val jarName: String }`; `internal fun sha256Hex(s: String): String` (lowercase hex of SHA-256 of the UTF-8 bytes; `hash12` = its first 12 chars) in `CustomizationId.kt`
-  - `class MonetPaths(home: Path, privateRoot: Path, ideConfig: Path) { val work; val customizations; val trash; val screenshots; val state; val privateDir; val run; val seenIdes; val applied: Path; fun ensureSecureDir(dir: Path): Path; fun createSecureFile(file: Path, bytes: ByteArray); fun replaceSecureFile(file: Path, bytes: ByteArray); fun sourceDirOf(id: CustomizationId): Path?; companion object { fun privateRootFor(os: String, env: Map<String, String>, home: Path): Path } }`
+  - `class MonetPaths(home: Path, privateRoot: Path, ideConfig: Path) { val work; val customizations; val trash; val screenshots; val state; val privateDir; val run; val seenIdes; val monetConfig /* <ideConfig>/monet */; val applied /* <monetConfig>/applied */: Path; fun ensureSecureDir(dir: Path): Path; fun createSecureFile(file: Path, bytes: ByteArray); fun replaceSecureFile(file: Path, bytes: ByteArray); fun sourceDirOf(id: CustomizationId): Path?; companion object { fun privateRootFor(os: String, env: Map<String, String>, home: Path): Path } }`
   - `@Service(Service.Level.APP) class MonetPathsService { val paths: MonetPaths; @TestOnly fun useForTests(paths: MonetPaths, parent: Disposable) }` — `paths` is the real roots (`user.home`, `privateRootFor(os.name, System.getenv(), home)`, `PathManager.getConfigDir()`) unless `useForTests` set others, until `parent` is disposed. Consumers read `paths` per use and never cache it (app services outlive a light test).
   - `class InsecureFolderException(val path: Path, val reason: String) : IOException(...)`
+  - *(Revision 4, interface as built:* `monetConfig` was added; the managed roots that `ensureSecureDir` secures from the root down are `work`, `privateDir` and `monetConfig`.*)*
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -522,7 +523,7 @@ fun testTimeoutKillsAndReportsTimedOut() { run { assertIs<CompileResult.TimedOut
 
 **Interfaces:**
 - Consumes: `DescriptorResult.Ok` (Task 7), `CompileResult.Ok` (Task 10), `Snapshot` (Task 6), `PlatformGateway.readDescriptor`, `TestPluginJars`, `MonetLightTestCase.gw` (Task 8).
-- Produces: `class PluginPackager(gw: PlatformGateway) { fun pack(id: CustomizationId, descriptor: DescriptorResult.Ok, classes: Path, snapshot: Snapshot, outDir: Path): PackResult }` writing `outDir/monet-<hash12>.jar`; `sealed interface PackResult { data class Ok(val jar: Path) : PackResult; data class Mismatch(val reason: String) : PackResult }`.
+- Produces: `class PluginPackager(gw: PlatformGateway) { fun pack(id: CustomizationId, descriptor: DescriptorResult.Ok, classes: Path, snapshot: Snapshot, outDir: Path): PackResult }` writing `outDir/monet-<hash12>.tmp.jar` first (the IDE's loader reads only `*.jar` names), then moving it to `outDir/monet-<hash12>.jar` (revision 4: the temporary name as built); `pack` is blocking (file I/O): callers run it on `Dispatchers.IO`; `sealed interface PackResult { data class Ok(val jar: Path) : PackResult; data class Mismatch(val reason: String) : PackResult }`.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -590,6 +591,7 @@ fun testVersionCounterIncreases() { assertEquals(1, records.nextVersion(id)); as
 - Test: `backend/src/test/kotlin/com/gafner/monet/engine/EngineQueueTest.kt` (`kotlinx-coroutines-test`)
 
 **Interfaces:**
+- Consumes: `CompileError` (Task 10), `AttributedError` (Task 9), both `@Serializable`.
 - Produces:
 
 ```kotlin
@@ -599,7 +601,8 @@ fun testVersionCounterIncreases() { assertEquals(1, records.nextVersion(id)); as
 @Serializable data class Report(val outcome: Outcome, val id: String, val message: String, val name: String? = null,
                   val contributions: List<Contribution> = emptyList(), val errors: List<CompileError> = emptyList(),
                   val problems: List<String> = emptyList(), val waitingPlugins: List<String> = emptyList(),
-                  val stack: String? = null, val oldVersionBack: Boolean? = null, val note: String? = null)
+                  val stack: String? = null, val oldVersionBack: Boolean? = null, val note: String? = null,
+                  val loadErrors: List<AttributedError> = emptyList())   // errors the IDE attributed to the new build, read right after its load (Task 14)
 @Serializable @JvmInline value class JobId(val value: String)   // JSON: the plain string
 enum class JobKind { APPLY, DISABLE, ENABLE, REMOVE, RECONCILE }
 data class JobKey(val id: CustomizationId?, val kind: JobKind, val hash: String?, val everywhere: Boolean = false)
@@ -638,11 +641,13 @@ class EngineQueue(scope: CoroutineScope, runner: suspend (JobKey) -> Report) {
 
 **Files:**
 - Create: `backend/src/main/kotlin/com/gafner/monet/engine/ApplyPipeline.kt`, `.../engine/UiQuiescer.kt`
+- Modify: `backend/src/main/kotlin/com/gafner/monet/gateway/PlatformGateway.kt`, `.../gateway/Platform263Gateway.kt`: add `inPluginSetNotLoaded` (below)
 - Create: `backend/src/test/kotlin/com/gafner/monet/engine/FakePlatformGateway.kt`, `.../FakeUiQuiescer.kt`, `.../FakeCompiler.kt`
 - Test: `backend/src/test/kotlin/com/gafner/monet/engine/ApplyPipelineTest.kt`
 
 **Interfaces:**
-- Consumes: Tasks 5–13.
+- Consumes: Tasks 5–13, as built: `PlatformGateway` with `collidingIds(actionIds, toolWindowIds, replacing)` (Task 9); `CompileResult.Ok/Failed/TimedOut` and `CompileError(file, line, column, message)` whose `file` is the absolute path the compiler printed (the snapshot's), `""` when unlocated (Task 10); `KotlinCompilerRunner.compile` may throw `com.intellij.execution.ExecutionException` or `IOException` when the compiler process cannot start (Task 10); `PluginPackager.pack(...)`: `PackResult.Ok(jar)` / `PackResult.Mismatch(reason)`, blocking, writes `monet-<hash12>.tmp.jar` then moves it (Task 11); `ClasspathResult.unresolved` also holds our own and customization ids and transitive core modules, not only what the descriptor declared (Task 9).
+- Gateway calls that do platform work (`uninstall`, `installAndLoad`) are not cancellable once on the EDT (Task 8): after a timeout or cancellation around one, callers re-read `gw.loaded(id)` and `gw.installedJar(id)` and act on what they find, never assume nothing changed.
 - Produces:
 
 ```kotlin
@@ -653,7 +658,10 @@ interface UiQuiescer {
   suspend fun waitForQuiet(max: Duration): QuietResult                               // Blocked(title) after max; Blocked at once if the Plugins page is open
   suspend fun hideAndClose(pluginId: String, toolWindowIds: List<String>): RestoreToken   // hide its tool windows, close its editor tabs
   suspend fun restore(token: RestoreToken)
+  suspend fun afterUninstall(pluginId: String)                                       // after every uninstall of a customization (Task 16: Compose housekeeping)
 }
+// added to PlatformGateway (and Platform263Gateway: the descriptor is in PluginManagerCore's plugin set and not loaded):
+fun inPluginSetNotLoaded(pluginId: String): Boolean   // true for a customization the IDE found disabled at startup (findings §18.20)
 class ApplyPipeline(gw: PlatformGateway, compiler: Compiler, packager: PluginPackager, copier: SnapshotCopier,
                     records: RecordStore, applied: AppliedStore, ui: UiQuiescer, paths: MonetPaths, ideState: IdeStateFile,
                     scope: CoroutineScope, quietWait: Duration = 10.seconds) {
@@ -668,9 +676,9 @@ class ApplyPipeline(gw: PlatformGateway, compiler: Compiler, packager: PluginPac
 ```
 
 Test fakes (in `backend/src/test/.../engine/`; Task 22 extends them):
-- `class FakePlatformGateway(pluginsDir: Path) : PlatformGateway` — `val swapCalls: List<String>` (only `"install"` / `"uninstall"`); `val calls: List<String>` (every call as `"<method>:<plugin id>"`, a jar argument recorded by its descriptor's id, e.g. `"assignUpdateSource:com.gafner.monet.c.<hash12>"`); `val extensionPoints: MutableMap<String, ExtensionPointInfo>` (pre-filled, dynamic, with the extension points the test descriptors use, including `com.intellij.toolWindow`); `var reasonCannotLoad: String?`; `var preflight: Preflight`; `var preflightDelay: Duration`; `var uninstallResult: UninstallResult?`; `var nextInstall: InstallResult?` (used once); `var installDelay: Duration`; `var onUninstall: () -> Unit`; `var oldLoaderStaysReachable: Boolean`; `var readBackIdOverride: String?`; `val lastInstalledJar: Path?`. `readDescriptor(jar)` parses the jar's real `META-INF/plugin.xml` (so the real `PluginPackager` read-back works); installed jars are real files in `pluginsDir`; `classLoaderOf` returns a new `URLClassLoader` per install.
-- `class FakeUiQuiescer : UiQuiescer` — `val calls: List<String>` (method names); `var quiet: QuietResult`; `val lastMax: Duration?`.
-- `class FakeCompiler : Compiler` — `var calls: Int`; `var next: CompileResult?` (used once; default `Ok` with an empty classes folder); `val lastRequest: CompileRequest?`.
+- `class FakePlatformGateway(pluginsDir: Path) : PlatformGateway` — `val swapCalls: List<String>` (only `"install"` / `"uninstall"`); `val calls: List<String>` (every call as `"<method>:<plugin id>"`, a jar argument recorded by its descriptor's id, e.g. `"assignUpdateSource:com.gafner.monet.c.<hash12>"`); `val extensionPoints: MutableMap<String, ExtensionPointInfo>` (pre-filled, dynamic, with the extension points the test descriptors use, including `com.intellij.toolWindow`); `var reasonCannotLoad: String?`; `var preflight: Preflight`; `var preflightDelay: Duration`; `var uninstallResult: UninstallResult?`; `var nextInstall: InstallResult?` (used once); `var installDelay: Duration`; `var onUninstall: () -> Unit`; `var oldLoaderStaysReachable: Boolean`; `var readBackIdOverride: String?`; `val lastInstalledJar: Path?`; `var collidingIds: List<String>` (returned by `collidingIds`, recorded as `"collidingIds:<replacing>"`); `val lastPreflightReplacing: String?`; `val inPluginSetNotLoaded: MutableSet<String>` (backs the method of that name); `var nextInstallErrors: List<AttributedError>` (attached by the next `installAndLoad`, whatever it returns, and returned by `errorsOf` for that id only until the next `install`/`uninstall` call: 263 attributes errors at query time, Task 9). `readDescriptor(jar)` parses the jar's real `META-INF/plugin.xml` (so the real `PluginPackager` read-back works); installed jars are real files in `pluginsDir`; `classLoaderOf` returns a new `URLClassLoader` per install.
+- `class FakeUiQuiescer : UiQuiescer` — `val calls: List<String>` (method names, `afterUninstall` included); `var quiet: QuietResult`; `val lastMax: Duration?`.
+- `class FakeCompiler : Compiler` — `var calls: Int`; `var next: CompileResult?` (used once; default `Ok` with an empty classes folder); `var respond: ((CompileRequest) -> CompileResult)?` (used once, before `next`); `var throwNext: Exception?` (thrown once); `val lastRequest: CompileRequest?`.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -687,7 +695,7 @@ Test fakes (in `backend/src/test/.../engine/`; Task 22 extends them):
 @Test fun ownWindowsClosedBeforeQuietWait() { apply(); assertEquals(listOf("closeOwnedWindows", "waitForQuiet"), ui.calls.take(2)) }
 @Test fun quietWaitUsesTenSeconds() { apply(); assertEquals(10.seconds, ui.lastMax) }
 @Test fun blockedByDialogStagesNothingAndHidesNothing() { ui.quiet = QuietResult.Blocked("Settings"); val r = apply(); assertEquals(Outcome.BLOCKED, r.outcome); assertContains(r.message, "Settings"); assertTrue(applied.pending().isEmpty()); assertFalse("hideAndClose" in ui.calls) }
-@Test fun hidesAndRestoresAroundSwap() { apply(); apply("h2"); assertEquals(listOf("hideAndClose", "uninstall", "install", "restore"), interleaved().takeLast(4)) }
+@Test fun hidesAndRestoresAroundSwap() { apply(); apply("h2"); assertEquals(listOf("hideAndClose", "uninstall", "afterUninstall", "install", "restore"), interleaved().takeLast(5)) }
 @Test fun inFlightMarkedBeforeUninstall() { apply(); gw.onUninstall = { assertEquals(1, applied.inFlight().size) }; apply("h2"); assertTrue(applied.inFlight().isEmpty()) }
 @Test fun unloadRefusedStagesForRestart() { apply(); gw.uninstallResult = UninstallResult.NEEDS_RESTART; assertEquals(Outcome.RESTART_NEEDED, apply("h2").outcome); assertEquals(1, applied.pending().size) }
 @Test fun loadFailurePutsLastGoodBack() { apply(); gw.nextInstall = InstallResult.NeedsRestart("boom"); val r = apply("h2"); assertEquals(Outcome.LOAD_FAILED, r.outcome); assertEquals(true, r.oldVersionBack)
@@ -703,11 +711,19 @@ Test fakes (in `backend/src/test/.../engine/`; Task 22 extends them):
 @Test fun installAfterUninstallIsNotTimedOut() { apply(); gw.installDelay = 300.milliseconds; assertEquals(Outcome.LOADED, applyWithQuietWait(100.milliseconds, "h2").outcome); assertEquals(listOf("install", "uninstall", "install"), gw.swapCalls) }
 @Test fun packMismatchIsInvalid() { gw.readBackIdOverride = "com.gafner.monet.c.000000000000"; val r = apply(); assertEquals(Outcome.INVALID, r.outcome); assertContains(r.problems.single(), "id"); assertTrue(gw.swapCalls.isEmpty()) }
 @Test fun installAppliedSwapsWithoutCompiling() { apply(); compiler.calls = 0; assertEquals(Outcome.LOADED, pipeline.installApplied(id).outcome); assertEquals(0, compiler.calls); assertEquals(listOf("install", "uninstall", "install"), gw.swapCalls); assertTrue(applied.inFlight().isEmpty()) }
+@Test fun collidingIdIsInvalidBeforeCompile() { gw.collidingIds = listOf("x.say"); val r = apply(); assertEquals(Outcome.INVALID, r.outcome); assertTrue(r.problems.single().startsWith("refused: ")); assertContains(r.problems.single(), "x.say"); assertEquals(0, compiler.calls); assertTrue(gw.swapCalls.isEmpty()) }
+@Test fun passesOwnIdAsReplacing() { apply(); assertEquals(id.pluginId, gw.lastPreflightReplacing); assertTrue("collidingIds:${id.pluginId}" in gw.calls) }   // also on a first apply (Task 9 contract)
+@Test fun compileErrorNamesTheSourceFileClaudeEdited() { compiler.respond = { req -> Failed(listOf(CompileError(req.sources.resolve("A.kt").toString(), 2, 18, "Type mismatch"))) }
+  val e = apply().errors.single(); assertEquals(paths.customizations.resolve("health-panel/src/A.kt").toString(), e.file); assertEquals(2, e.line) }
+@Test fun compilerThatCannotStartIsCompileFailed() { compiler.throwNext = IOException("cannot run java"); val r = apply(); assertEquals(Outcome.COMPILE_FAILED, r.outcome); assertContains(r.errors.single().message, "cannot run java"); assertEquals("", r.errors.single().file); assertTrue(gw.swapCalls.isEmpty()) }
+@Test fun loadErrorsReadBeforeRollback() { apply(); gw.nextInstall = InstallResult.NeedsRestart("boom"); gw.nextInstallErrors = listOf(loadErr); val r = apply("h2")
+  assertEquals(Outcome.LOAD_FAILED, r.outcome); assertEquals(true, r.oldVersionBack); assertEquals(listOf(loadErr), r.loadErrors) }   // the rollback's install hides them from a later query
+@Test fun idDisabledAtIdeStartupIsNotInstalledLive() { gw.inPluginSetNotLoaded += id.pluginId; val r = apply(); assertEquals(Outcome.RESTART_NEEDED, r.outcome); assertEquals(1, applied.pending().size); assertTrue(gw.swapCalls.isEmpty()) }
 ```
 
 - [ ] **Step 2:** `./gradlew :backend:test --no-scan --tests '*ApplyPipelineTest*'` → FAIL.
-- [ ] **Step 3:** Implement the nine steps of §6.3 in order. Extension points: every `DescriptorResult.Ok.extensions` entry needs `gw.extensionPoint(name)` non-null and `dynamic`; after packaging `gw.reasonCannotLoad(jar)` must be null. Before uninstall: `applied.markInFlight`; after a confirmed load: `clearInFlight`, `setCurrent`, record update, `ideState.writeOnIds`. `CompileRequest.compose = declaredModules.contains("intellij.platform.compose")` (the fixed block of §6.2). `PackResult.Mismatch(reason)` → `INVALID` with `reason` as the single problem. An `InstallResult.NeedsRestart` from `installAndLoad` (the pre-flight already said `Clear`, and any old jar is already gone) is a load failure (`LOAD_FAILED`, rollback), not "restart needed". Rollback ("the last good build", §6.3 step 8) installs `applied.currentJar(id)`, the build loaded before this apply (`current` moves only after a confirmed load); none → `oldVersionBack = false`. Timeouts: the pre-flight and the other gateway calls **before the uninstall** are wrapped in `withTimeout(quietWait)`, and a timeout there → `BLOCKED` with "the IDE is busy" and nothing changed; once the uninstall has started, uninstall and install run without a timeout (an exit there is recovered by the in-flight mark, §6.3 crash table). The pipeline catches only the `Exception` types it handles, always rethrows `CancellationException` / `ProcessCanceledException`, and never catches `Error` (Task 22's `SimulatedExit`). Freed check: keep a `WeakReference` to the old classloader (`gw.classLoaderOf` before uninstall); a child coroutine in `scope` waits 20 s (after the IDE's own check), then sets the record note if still reachable; the queue does not wait. Messages use the spec's wording.
-- [ ] **Step 4:** Same command → PASS, 27 tests.
+- [ ] **Step 3:** Implement the nine steps of §6.3 in order. Extension points: every `DescriptorResult.Ok.extensions` entry needs `gw.extensionPoint(name)` non-null and `dynamic`; after packaging `gw.reasonCannotLoad(jar)` must be null. IDE id collisions (Task 7 ruling: the IDE unregisters actions by id on unload with no owner check): after the rules and before compiling, `gw.collidingIds(ok.actionIds, ok.toolWindowIds, replacing = id.pluginId)` non-empty → `INVALID`, one `"refused: id <x> is already registered in this IDE"` problem per id. `replacing` is always the customization's own plugin id, for `preflight` too (Task 9 contract). Unresolved classpath entries → `INVALID`, one `"not available in this IDE: <x>"` per entry (never "your declared X": the list also holds ids the descriptor did not declare). Compile: `CompileRequest.sources = <snapshot>/src`; every `CompileError.file` under the snapshot is mapped to the same relative path under `paths.customizations/<id>/` (the file Claude edited) before it goes into the report; `""` stays `""`; a `com.intellij.execution.ExecutionException` or `IOException` from `compile` → `COMPILE_FAILED` with one unlocated error carrying its message. `packager.pack` runs in `withContext(Dispatchers.IO)` (blocking, Task 11). Right after `installAndLoad` returns, and before any rollback or uninstall, read `gw.errorsOf(id.pluginId, <load start>)` into `Report.loadErrors` (263 attributes an error to a plugin at query time, so after an unload it no longer can; Task 9); a `LOAD_FAILED` report's `stack` is the first one's. A customization the IDE found disabled at startup (`gw.inPluginSetNotLoaded(id.pluginId)`) keeps a stale descriptor for the session (findings §18.20): never call `installAndLoad` or `uninstall` for it: while `gw.isDisabled` → `LOAD_FAILED`, "switched off in Plugins settings"; once it is not disabled any more, stage the build for restart → `RESTART_NEEDED`, "a restart finishes switching it on". After every `gw.uninstall` (also the rollback's): `ui.afterUninstall(id.pluginId)`. Before uninstall: `applied.markInFlight`; after a confirmed load: `clearInFlight`, `setCurrent`, record update, `ideState.writeOnIds`. `CompileRequest.compose = declaredModules.contains("intellij.platform.compose")` (the fixed block of §6.2). `PackResult.Mismatch(reason)` → `INVALID` with `reason` as the single problem. An `InstallResult.NeedsRestart` from `installAndLoad` (the pre-flight already said `Clear`, and any old jar is already gone) is a load failure (`LOAD_FAILED`, rollback), not "restart needed". Rollback ("the last good build", §6.3 step 8) installs `applied.currentJar(id)`, the build loaded before this apply (`current` moves only after a confirmed load); none → `oldVersionBack = false`. Timeouts: the pre-flight and the other gateway calls **before the uninstall** are wrapped in `withTimeout(quietWait)`, and a timeout there → `BLOCKED` with "the IDE is busy" and nothing changed; once the uninstall has started, uninstall and install run without a timeout (an exit there is recovered by the in-flight mark, §6.3 crash table). The pipeline catches only the `Exception` types it handles, always rethrows `CancellationException` / `ProcessCanceledException`, and never catches `Error` (Task 22's `SimulatedExit`). Freed check: keep a `WeakReference` to the old classloader (`gw.classLoaderOf` before uninstall); a child coroutine in `scope` waits 20 s (after the IDE's own check), then sets the record note if still reachable; the queue does not wait. Messages use the spec's wording.
+- [ ] **Step 4:** Same command → PASS, 33 tests.
 - [ ] **Step 5: Commit** `feat(engine): apply pipeline with pre-flight, bounded quiet wait, in-flight mark, rollback and full report`
 
 ---
@@ -725,7 +741,7 @@ Test fakes (in `backend/src/test/.../engine/`; Task 22 extends them):
 - [ ] **Step 1: Write the failing tests**
 
 ```kotlin
-@Test fun disableUninstallsAndKeepsSnapshot() { apply(); val r = lc.disable(id); assertEquals(Outcome.DISABLED, r.outcome); assertEquals("uninstall", gw.swapCalls.last()); assertFalse(records.get(id)!!.wanted); assertNotNull(applied.snapshotDir(id, hash)) }
+@Test fun disableUninstallsAndKeepsSnapshot() { apply(); val r = lc.disable(id); assertEquals(Outcome.DISABLED, r.outcome); assertEquals("uninstall", gw.swapCalls.last()); assertEquals("afterUninstall", ui.calls.last()); assertFalse(records.get(id)!!.wanted); assertNotNull(applied.snapshotDir(id, hash)) }
 @Test fun disableOfNotInstalledIsStillOff() { /* NOT_INSTALLED from the gateway → DISABLED, wanted false */ }
 @Test fun enableReinstallsAppliedBuildWithoutCompiling() { apply(); lc.disable(id); compiler.calls = 0; assertEquals(Outcome.ENABLED, lc.enable(id).outcome); assertEquals(0, compiler.calls); assertEquals(sha(applied.currentJar(id)!!), sha(gw.lastInstalledJar!!)) }
 @Test fun enableAfterSourceChangeSaysSo() { apply(); lc.disable(id); sourceDir.resolve("src/A.kt").appendText("//x"); assertEquals("Changed since the last apply", lc.enable(id).note) }
@@ -737,7 +753,7 @@ Test fakes (in `backend/src/test/.../engine/`; Task 22 extends them):
 ```
 
 - [ ] **Step 2:** `./gradlew :backend:test --no-scan --tests '*LifecycleTest*'` → FAIL.
-- [ ] **Step 3:** Implement per the §6.4 table. Enable calls `pipeline.installApplied(id)` (Task 14: the same swap steps, quiet wait and in-flight mark, no compile) and maps its `LOADED` to `ENABLED`; any other outcome is returned as is.
+- [ ] **Step 3:** Implement per the §6.4 table. Disable and remove call `ui.afterUninstall(id.pluginId)` after their uninstall (Task 14); after a timeout or cancellation around an uninstall they re-read `gw.loaded(id)` / `gw.installedJar(id)` and report from what they find (Task 8). Enable calls `pipeline.installApplied(id)` (Task 14: the same swap steps, quiet wait and in-flight mark, no compile) and maps its `LOADED` to `ENABLED`; any other outcome is returned as is.
 - [ ] **Step 4:** Same command → PASS, 9 tests.
 - [ ] **Step 5: Commit** `feat(engine): disable, enable from the applied store, cross-IDE-safe remove`
 
@@ -746,7 +762,7 @@ Test fakes (in `backend/src/test/.../engine/`; Task 22 extends them):
 ## Task 16: The engine service, the real quiescer, and an end-to-end light test
 
 **Files:**
-- Create: `backend/src/main/kotlin/com/gafner/monet/engine/PlatformUiQuiescer.kt`, `.../engine/CustomizationEngine.kt` (`@Service(Service.Level.APP) class CustomizationEngine(private val cs: CoroutineScope) : Disposable`), `.../engine/LoadNotifier.kt`, `.../engine/CustomizationLogTap.kt`
+- Create: `backend/src/main/kotlin/com/gafner/monet/engine/PlatformUiQuiescer.kt` (also holds the Compose housekeeping below: it may touch internals, Global Constraints), `.../engine/CustomizationEngine.kt` (`@Service(Service.Level.APP) class CustomizationEngine(private val cs: CoroutineScope) : Disposable`), `.../engine/LoadNotifier.kt`, `.../engine/CustomizationLogTap.kt`
 - Modify: `Monet.backend.xml` (`notificationGroup id="Monet" displayType="BALLOON"`; no service entries)
 - Test: `src/test/kotlin/com/gafner/monet/engine/EngineEndToEndTest.kt`, `src/test/kotlin/com/gafner/monet/engine/PlatformUiQuiescerTest.kt` (light)
 
@@ -756,7 +772,8 @@ Test fakes (in `backend/src/test/.../engine/`; Task 22 extends them):
   - The queue's runner for `JobKind.RECONCILE` returns `Report(Outcome.LOADED, "*", "nothing to reconcile yet")` until Task 22 replaces that branch.
   - `PlatformUiQuiescer.skipHideForTests: Boolean` (default false; when true, `hideAndClose` hides and closes nothing and returns `RestoreToken(emptyMap(), emptyMap())`).
   - `@Serializable data class CustomizationView(val id: String, val name: String?, val state: String, val sourcePath: String, val contributions: List<Contribution>, val onInOtherIdes: List<String>, val lastJob: String?, val lastReport: Report?, val changedSinceApply: Boolean, val note: String?)` — `state` ∈ "loaded", "restart to apply", "compile failed", "load failed", "disabled", "switched off in Plugins settings", "needs Apply", "unknown customization", "not applied".
-  - `class CustomizationLogTap : java.util.logging.Handler` — installed on the root JUL logger by the engine, removed on dispose; keeps the last 200 records per customization whose logger name (minus a leading `#`) names a class whose classloader is that customization's. `errors(id)` = `gw.errorsOf(id.pluginId, Instant.ofEpochMilli(record.lastLoadedAt))` + tapped records (as `AttributedError`) with `timeMillis ≥ record.lastLoadedAt`.
+  - `class CustomizationLogTap : java.util.logging.Handler` — installed on the root JUL logger by the engine, removed on dispose; keeps the last 200 records per customization whose logger name (minus a leading `#`) names a class whose classloader is that customization's. `errors(id)` = the `loadErrors` of the id's last report (`queue.lastResult(id)`, read by the pipeline right after the load: 263 attributes errors at query time, so once a build is unloaded `errorsOf` no longer finds its errors, Task 9) + `gw.errorsOf(id.pluginId, Instant.ofEpochMilli(record.lastLoadedAt))` + tapped records (as `AttributedError`) with `timeMillis ≥ record.lastLoadedAt`, without duplicates (same `timeMillis` and `message`).
+  - Compose housekeeping (owned by the engine; findings §18.21, Task 11 ruling): `PlatformUiQuiescer.warmUpCompose()`, called once when the engine starts (when `gw.composeEnabled()`), initializes `androidx.compose.ui.Actuals_skikoKt` through the platform's Compose class loader from a thread whose stack holds no customization frame **and none of Monet's classes** (its `<clinit>` keeps a static exception whose stack pins every class on it); `val composeWarmedUp: Boolean`. `PlatformUiQuiescer.afterUninstall(pluginId)` runs `Snapshot.sendApplyNotifications()` on the EDT when `gw.composeEnabled()` (a no-op when nothing is pending; the quiescer does it after every customization's uninstall, a superset of "those that declared Compose", since the old build's modules are not known at that point).
   - `LoadNotifier`: "Claude loaded '<name>' (<kinds>)" with **Show code** (opens the snapshot folder) and **Disable**; "runs on its own" named; all its notifications expired on dispose.
 
 - [ ] **Step 1: Write the failing tests**
@@ -771,7 +788,9 @@ fun testCreateApplyChangeDisableRemove() { run {
   assertEquals(Outcome.DISABLED, awaitDone(engine.submitDisable(id)).outcome); assertNull(action("monet.e2e.say"))
   assertEquals(Outcome.REMOVED, awaitDone(engine.submitRemove(id, everywhere = true)).outcome); loader.ensureCollectedWithinTimeout(10_000) } }
 fun testEditAfterApplyShowsChanged() { run { /* apply; edit src; list().single().changedSinceApply == true */ } }
-fun testThrowingLoadPutsLastGoodBack() { run { /* v1 ok; v2 whose extension class throws when the platform instantiates it at load → LOAD_FAILED, oldVersionBack true, "Say One" action present */ } }
+fun testThrowingLoadPutsLastGoodBack() { run { /* v1 ok; v2 whose extension class throws when the platform instantiates it at load → LOAD_FAILED, oldVersionBack true, "Say One" action present; report.loadErrors and engine.errors(id) name v2's exception although v2 is unloaded */ } }
+fun testReplacedComposeCustomizationIsCollected() { run { /* create(id, "C", compose = true) with a Compose class drawn once off screen (as Task 11's proof, but no test-side housekeeping); apply; draw; apply a changed version;
+  composeWarmedUp is true; GCWatcher on the first build's loader → ensureCollectedWithinTimeout(10_000). Record in findings §18.21 how the "none of Monet's classes" part of the warm-up was proved (same GC test) */ } }
 fun testLoadNotificationOffersShowCodeAndDisable() { run { val seen = captureNotifications()   // subscribe Notifications.TOPIC with testRootDisposable
   awaitDone(engine.submitApply(id)); val n = seen.single { it.groupId == "Monet" }; assertContains(n.content, "E2E"); assertEquals(listOf("Show code", "Disable"), n.actions.map { it.templateText }) } }
 fun testNotificationsExpireOnDispose() { /* dispose a fresh engine instance; every notification it created isExpired */ }
@@ -795,7 +814,7 @@ fun testHideAndRestoreToolWindow() { run { /* a tool window from a test plugin i
   - Plugins page: a showing `SettingsDialog` with `(editor as? SettingsEditor)?.selectedConfigurableId == PluginManagerConfigurable.ID`, or a showing window for which `SettingsNonModalDialog.isSettingsWindow(w)` is true and that contains a showing component from `com.intellij.ide.plugins.newui` (approach to confirm; record);
   - tool windows by id through `ToolWindowManager.getInstance(project)` for each open project; editor tabs whose provider class's classloader is the plugin's (`FileEditorManager`); windows whose content class's classloader is the plugin's.
   - `CustomizationEngine` wires everything with `MonetPathsService`, `RecordStore`, `Platform263Gateway`, `KotlinCompilerRunner(CompilerLocator(ourPluginPath))`. It builds the pipeline, lifecycle and stores from `MonetPathsService.paths` per job (cheap objects), so a light test's temp roots apply to every job.
-- [ ] **Step 4:** Same command → PASS, 12 tests.
+- [ ] **Step 4:** Same command → PASS, 13 tests.
 - [ ] **Step 5: Commit** `feat(engine): engine service, UI quiescer, log tap and load notification; end-to-end light test`
 
 ---
@@ -847,7 +866,7 @@ fun testHideAndRestoreToolWindow() { run { /* a tool window from a test plugin i
   - `LinkServer.start()` (idempotent; does nothing while `linkAllowed == false`), `stop()` (also clears every route), `fun applyApproval()` (stops and removes the run file when the link is switched off), `val port: Int?`, `fun boundAddress(): InetSocketAddress` (throws when not started), `fun route(path: String, handler: suspend (Call) -> Answer)` — a path ending in `/` matches by prefix (`/v1/jobs/`), any other path exactly; a later `route` for the same path replaces the earlier one; an unmatched path → 404. The server itself answers 403 to every path except `/v1/state` while `linkAllowed != true`, before any route runs; `data class Call(val session: String, val body: JsonObject)`; `data class Answer(val status: Int, val body: JsonElement, val headers: Map<String, String> = emptyMap())` — the server adds `X-Monet-Nonce` (the request's) and `X-Monet-Signature` to every answer.
   - `class RunFile(paths: MonetPaths) { fun write(info: RunInfo); fun rewrite(info: RunInfo); fun remove(); fun sweepStale(isAlive: (pid: Long, startedAt: Long) -> Boolean) }`; `@Serializable data class RunInfo(val protocol: Int, val host: String, val port: Int, val token: String, val ide: IdeInfo, val pluginVersion: String, val projects: List<String>)`; `@Serializable data class IdeInfo(val name: String, val version: String, val build: String, val pid: Long, val startedAt: Long, val configDir: String, val pluginsDir: String)`; file name `ide-<pid>.json` in `paths.run`.
   - `@Service(Service.Level.APP) class LinkApproval : Disposable { fun askOnce(); fun allow(); fun deny(); val allowed: Boolean; fun noteSession(session: String) }` over `RecordStore.linkAllowed` (Task 12): `allow()` sets `true`; `deny()` ("Not now") sets `null`, so the next start asks again; `allowed` = `linkAllowed == true`; `askOnce()` asks only while `null`; `false` (switched off) is set only by part 2's tool window, and in tests by `recordsLinkOff()` = `RecordStore.getInstance().linkAllowed = false`. The question is a notification with **Allow** / **Not now**, never a dialog; `noteSession` shows "Claude Code session linked" once per new session id and keeps last-seen times; its notifications expire on dispose.
-  - `@Service(Service.Level.APP) class StartOnce(private val cs: CoroutineScope) { fun trigger(); val starts: Int; @TestOnly fun optInForTests(parent: Disposable); companion object { fun getInstance(): StartOnce } }` — `trigger()` starts the link and submits `RECONCILE` once (`AtomicBoolean`), counting in `starts`; in unit-test mode it does nothing unless opted in. `optInForTests` resets the guard and `starts` to 0 and allows triggers until `parent` is disposed, which stops the link it started and resets both again.
+  - `@Service(Service.Level.APP) class StartOnce(private val cs: CoroutineScope) { fun trigger(osName: String = System.getProperty("os.name")); val starts: Int; @TestOnly fun optInForTests(parent: Disposable); companion object { fun getInstance(): StartOnce } }` — `trigger()` starts the link and submits `RECONCILE` once (`AtomicBoolean`), counting in `starts`; in unit-test mode it does nothing unless opted in. On Windows (`osName` starts with `Windows`, case-insensitive; spec §13, Task 5 ruling: the secure folders are POSIX-only) it starts nothing, does not count, and once logs and notifies (group `Monet`) "Monet does not run on Windows in this version", instead of failing with an `UnsupportedOperationException`. `optInForTests` resets the guard and `starts` to 0 and allows triggers until `parent` is disposed, which stops the link it started and resets both again.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -867,6 +886,9 @@ fun testStartOnceRunsOnceForManyTriggers() { run { StartOnce.getInstance().optIn
 fun testStartOnceIsNoOpInUnitTestModeWithoutOptIn() { StartOnce.getInstance().trigger(); assertEquals(0, StartOnce.getInstance().starts)
   val realRun = MonetPaths.privateRootFor(System.getProperty("os.name"), System.getenv(), Path(System.getProperty("user.home"))).resolve("run"); assertFalse(realRun.resolve("ide-${ProcessHandle.current().pid()}.json").exists()) }
 fun testApprovalNotificationsExpireOnDispose() { /* dispose LinkApproval; its notifications are expired */ }
+fun testStartOnceOnWindowsStartsNothing() { run { StartOnce.getInstance().optInForTests(testRootDisposable); val seen = captureNotifications()   // Notifications.TOPIC, testRootDisposable
+  StartOnce.getInstance().trigger(osName = "Windows 11"); assertEquals(0, StartOnce.getInstance().starts); assertNull(LinkServer.getInstance().port)
+  assertEquals(1, seen.count { it.groupId == "Monet" && it.content.contains("Monet does not run on Windows in this version") }) } }
 // RunFileTest (unit)
 @Test fun writeIsCreateNew0600() { rf.write(info); assertEquals("rw-------", perms(file)); assertFailsWith<FileAlreadyExistsException> { rf.write(info) } }
 @Test fun rewriteReplacesAtomically() { rf.write(info); rf.rewrite(info.copy(projects = listOf("/p"))); assertEquals(listOf("/p"), read(file).projects); assertTrue(dir.listDirectoryEntries("*.tmp").isEmpty()) }
@@ -876,7 +898,7 @@ fun testApprovalNotificationsExpireOnDispose() { /* dispose LinkApproval; its no
 
 - [ ] **Step 2:** `./gradlew :backend:test --no-scan --tests '*RunFileTest*'` and `./gradlew :test --no-scan --tests '*LinkServerTest*'` → both FAIL.
 - [ ] **Step 3:** Implement with `HttpServer.create(InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0)` and `setExecutor(Executors.newFixedThreadPool(4) /* threads named "Monet-link" */)`; per exchange: body limit 1 MiB, `RequestRules.check`, run the route as `cs.async { … }.asCompletableFuture().get(30, SECONDS)` on the pool thread (never `runBlocking`, never the EDT); sign the answer. `dispose()` → `stop(0)`, `shutdownNow()`, `RunFile.remove()`. Token: 32 bytes `SecureRandom`, hex. Start time: `ProcessHandle.current().info().startInstant()`, falling back to `System.currentTimeMillis()` taken when the service starts if the `Optional` is empty (the sweep then treats an `IdeInfo` whose pid is alive as alive).
-- [ ] **Step 4:** Same two commands → PASS, 4 tests (`:backend:test`) and 11 tests (`:test`).
+- [ ] **Step 4:** Same two commands → PASS, 4 tests (`:backend:test`) and 12 tests (`:test`).
 - [ ] **Step 5: Commit** `feat(link): loopback server with its own pool, run file, link approval, start-once`
 
 ---
@@ -931,17 +953,18 @@ fun testReplaysEveryContractFile() { run { val files = contractFiles(); assertEq
 - Create in `connector/tests/`: `fake-io.ts` and one `*.spec.ts` per module
 
 **Interfaces:**
-- Consumes: `tools.json`, `connector/contract/*.json`; the run-file format of Task 18; the mods API facts recorded in Task 4.
+- Consumes: `tools.json`, `connector/contract/*.json`; the run-file format of Task 18; the mods API facts recorded in Task 4 (findings §18): `crypto.subtle` has only `digest` (§18.17); `$.fs.stat(p, { resolve: true })` gives `realPath` (§18.7); answer header names come lower-cased (§18.6).
 - Produces (all pure; Claude Code is reached only through `Io`):
-  - `type Io = { readText(p: string): Promise<string>; list(dir: string): Promise<{ name: string; kind: string; isLink: boolean }[]>; exists(p: string): Promise<boolean>; fetch(url: string, init: { method: string; headers: Record<string, string>; body: string }): Promise<{ status: number; headers: Record<string, string>; text: string }>; now(): Promise<number>; sleep(ms: number): Promise<void>; random(n: number): Uint8Array; hmacSha256Hex(key: Uint8Array, data: string): Promise<string>; sha256Hex(data: string): Promise<string> }` — `register.tsx` builds it from literal `$.fs.*`, `$.http.fetch`, `$.clock.now/sleep` and `crypto.subtle` calls; `link.ts` lowercases answer header names.
+  - `type Io = { readText(p: string): Promise<string>; list(dir: string): Promise<{ name: string; kind: string; isLink: boolean }[]>; exists(p: string): Promise<boolean>; fetch(url: string, init: { method: string; headers: Record<string, string>; body: string }): Promise<{ status: number; headers: Record<string, string>; text: string }>; now(): Promise<number>; sleep(ms: number): Promise<void>; random(n: number): Uint8Array; sha256(data: Uint8Array): Promise<Uint8Array>; stat(p: string, opts: { resolve: true }): Promise<{ kind: string; isLink: boolean; realPath?: string }> }` — no HMAC in `Io` (`crypto.subtle` has only `digest` in mods, findings §18.17); `register.tsx` builds it from literal `$.fs.*`, `$.http.fetch`, `$.clock.now/sleep`, `crypto.subtle.digest('SHA-256', …)` and `crypto.getRandomValues` calls; `link.ts` lowercases answer header names.
   - `type OsFamily = 'mac' | 'linux' | 'windows'`; `osFamily(name: string): OsFamily` in `paths.ts` — one vocabulary for `uname -s` (`Darwin`, `Linux`), node (`darwin`, `linux`, `win32`) and Java (`Mac OS X`, `Linux`, `Windows 11`): `darwin`/`mac*` → mac, `win*` → windows, else linux, case-insensitive. Every function below that takes an OS takes an `OsFamily`.
   - `privateRoot(os: OsFamily, env: Record<string, string | undefined>, home: string): string` (same rules as Task 5)
   - `readRunFiles(io, privateRoot): Promise<RunInfo[]>`; `pickIde(runs: RunInfo[], sessionDir: string): { chosen?: RunInfo; reason: string }`
-  - `requestMac(io, token: Uint8Array, method, path, nonce, time, body)`, `responseMac(io, token: Uint8Array, nonce, status, body)` — the same strings as `Signing.kt`; `token` is the 32 bytes, decoded by `hexToBytes(hex: string): Uint8Array` from `RunInfo.token` (and from `signing.json`)
+  - `hmacSha256Hex(io, key: Uint8Array, data: string): Promise<string>` and `sha256Hex(io, data: string): Promise<string>` in `sign.ts` — HMAC-SHA256 per RFC 2104 on `io.sha256` (64-byte block, `0x36`/`0x5c` pads); `requestMac(io, token: Uint8Array, method, path, nonce, time, body)`, `responseMac(io, token: Uint8Array, nonce, status, body)` — the same strings as `Signing.kt`; `token` is the 32 bytes, decoded by `hexToBytes(hex: string): Uint8Array` from `RunInfo.token` (and from `signing.json`)
   - `class Link` (fields declared explicitly; no parameter properties): `constructor(io: Io, run: RunInfo, session: string)`; `call(path: string, body: unknown): Promise<{ status: number; json: unknown }>` — refuses non-loopback hosts; an answer with a missing or wrong signature, or a nonce other than the one sent, throws `LinkError('IDE not reachable')`; never retries.
   - `checkVersions(link: Link, ours: { protocol: number; pluginVersion: string }): Promise<{ fits: boolean; olderHalf?: 'IDE plugin' | 'Claude plugin'; text: string }>` in `link.ts` — the session's first request: `POST /v1/state` with `ours`, then `versionFits(ours, answer)` (Task 2); `olderHalf` is the answer's when present, else the side with the lower protocol.
   - `callTool(link, name, input, deadlineMs): Promise<string>` — follows `{ job }` with `/v1/jobs/<id>/wait` in ≤ 25 s steps until done or the deadline, then returns "still running; call customization_list for the result".
-  - `realPathByWalk(io, p): Promise<string | null>` (walks each component with `io.list(parent)`; null when any component is a link); `isInPrivateFolder(io, privateRoot, p, os: OsFamily)`, `answerPathAllowed(io, workRoot, p, os: OsFamily)` — case-insensitive for `mac` and `windows`; a target that does not exist yet is judged by its parent.
+  - `realPath(io, p): Promise<string | null>` — `(await io.stat(p, { resolve: true })).realPath` (links followed, `.`/`..` folded; null when absent); the old component walk with `io.list` only if `stat` turns out unavailable (record it); `isInPrivateFolder(io, privateRoot, p, os: OsFamily)`, `answerPathAllowed(io, workRoot, p, os: OsFamily)` — case-insensitive for `mac` and `windows` (a case alias keeps its own spelling in `realPath`, §18.7); a target that does not exist yet (`stat` rejects ENOENT) is judged by its parent's `realPath`.
+  - `guardedPaths(input: Record<string, unknown>): string[]` in `guard.ts` — every string among `file_path`, `path` and `notebook_path` (Read/Write/Edit `file_path`, NotebookEdit `notebook_path`, Grep/Glob `path`, findings §18.12).
   - `claudeVersionOk(v: string): boolean` (≥ 2.1.328)
   - `linkOffText(state: 'no-ide' | 'not-installed' | 'link-off' | 'waiting', ide?: string): string` — the spec's wording.
 
@@ -949,6 +972,7 @@ fun testReplaysEveryContractFile() { run { val files = contractFiles(); assertEq
 
 ```ts
 test('signatures match the contract vectors', async () => { /* signing.json, both directions */ })
+test('hmac-sha256 on sha256 matches openssl', async () => { /* findings §18.17: key 000102…1f, message "monet-req-v1\nPOST\n/tool/echo\nn0nce\n1700000000\nabc" → 4a75039a41dda5e3a38b617c7d5f5d29966a9f6a26f175256eed013c1fd35cc9 */ })
 test('picks the IDE that has the session folder open, else the newest', …)
 test('ignores run files with a non-loopback host', …)
 test('unsignedAnswerIsRefused', async () => {
@@ -959,7 +983,7 @@ test('stops at the deadline with the list hint', …)
 test('version mismatch names the older half', …)                    // checkVersions over contract/version-mismatch.json
 test('os names map to one family', () => { for (const [n, f] of [['Darwin','mac'],['darwin','mac'],['Mac OS X','mac'],['Linux','linux'],['linux','linux'],['win32','windows'],['Windows 11','windows']]) assert.equal(osFamily(n), f) })
 test('replays every per-tool contract pair', …)                     // loop over contract/tools/*.json; count == tools.json size
-test('private-folder guard: direct, .., symlink, case alias, new file', …)   // a real temp dir with a real symlink, through a FakeIo over node:fs
+test('private-folder guard: direct, .., symlink, case alias, new file, each path field', …)   // a real temp dir with a real symlink, through a FakeIo over node:fs (stat → fs.realpath); file_path, path and notebook_path
 test('answer paths outside the work folder are refused', …)
 test('claude version floor 2.1.328', () => { assert.equal(claudeVersionOk('2.1.327'), false); assert.equal(claudeVersionOk('2.1.332'), true) })
 test('link-off texts are distinct', () => { assert.notEqual(linkOffText('not-installed'), linkOffText('link-off')) })
@@ -967,7 +991,7 @@ test('link-off texts are distinct', () => { assert.notEqual(linkOffText('not-ins
 
 - [ ] **Step 2:** `./gradlew connectorTest --no-scan` → FAIL.
 - [ ] **Step 3:** Implement (erasable TypeScript only).
-- [ ] **Step 4:** `./gradlew connectorTest connectorTypecheck --no-scan` → PASS; `build/test-results/connector/junit.xml` lists 15 tests (2 from Task 2 + 13), `skipped="0"`.
+- [ ] **Step 4:** `./gradlew connectorTest connectorTypecheck --no-scan` → PASS; `build/test-results/connector/junit.xml` lists 16 tests (2 from Task 2 + 14), `skipped="0"`.
 - [ ] **Step 5: Commit** `feat(connector): link logic, signing, job waiting and path guards`
 
 ---
@@ -978,12 +1002,12 @@ test('link-off texts are distinct', () => { assert.notEqual(linkOffText('not-ins
 - Modify: `claude-plugin/hooks/register.tsx`, `claude-plugin/hooks/hooks.json`
 - Create: `claude-plugin/hooks/register.test.tsx` (`claude-code/testing`)
 - Create: `claude-plugin/README.md` (what the connector touches, §8.5; the mods API calls and hosts it uses; a note that `network.hosts` declares and does not enforce; the §6.7 recovery steps)
-- Create: `connector/validate-snapshot.txt` (checked-in output of `claude plugin validate claude-plugin`) and `connector/tests/readme.spec.ts` (fails if the README's call and host list differs from the snapshot)
+- Create: `connector/validate-snapshot.txt` (checked-in output of `claude plugin validate claude-plugin`, absolute paths normalized to `<repo>` so the snapshot is machine-independent) and `connector/tests/readme.spec.ts` (fails if the README's call and host list differs from the snapshot)
 - Modify: `connector/tsconfig.json` (add `../claude-plugin/hooks/register.tsx` and the generated types; `"jsx"` as the types require)
-- Modify (only if Task 4 recorded "no sibling imports"): root `build.gradle.kts` — `bundleConnector` writes the concatenated `build/claude-plugin-src/hooks/register.tsx` (`hooks/lib/*.ts`, then `register.tsx` without its `./lib/` imports); `claudePluginShipped` then takes `hooks/register.tsx` from there and no longer includes `hooks/lib/**`
+- Not needed (Task 4: sibling imports work, findings §18.15; kept for reference) — Modify (only if Task 4 recorded "no sibling imports"): root `build.gradle.kts` — `bundleConnector` writes the concatenated `build/claude-plugin-src/hooks/register.tsx` (`hooks/lib/*.ts`, then `register.tsx` without its `./lib/` imports); `claudePluginShipped` then takes `hooks/register.tsx` from there and no longer includes `hooks/lib/**`
 
 **Interfaces:**
-- Consumes: `hooks/lib/*` (Task 20), `tools.json`, the generated types (Task 4).
+- Consumes: `hooks/lib/*` (Task 20), `tools.json`, the generated types (Task 4; `types/VERSION` is the version on line 1, then `#` comment lines: read line 1 only; `claude-code-tools/index.d.ts` varies by account and build).
 - Produces: tools `mcp__monet__<name>` for every entry of `tools.json`; command `/monet` (link state, IDE choice).
 
 - [ ] **Step 1: Write the failing tests** (the kit answers nothing by itself: the test registers `on('fs.read' | 'fs.list' | 'fs.exists' | 'http.fetch' | 'process.run', …)` stubs in the shape Task 4 recorded; the `http.fetch` stub is a fake IDE that signs answers with the `contract/signing.json` token)
@@ -992,18 +1016,18 @@ test('link-off texts are distinct', () => { assert.notEqual(linkOffText('not-ins
 test('registers every tool upfront', …)                 // $.tool.register for each tools.json name, isDeferred:false
 test('tool.run matcher reaches customization_list', …)   // fires tool.run for mcp__monet__customization_list → the stubbed IDE was called once
 test('tool.call for our tools passes through', …)        // next() called; no answer given there
-test('denies each file tool in the private folder', …)   // one case per tool, using each tool's real path field (Task 4)
+test('denies each file tool in the private folder', …)   // one case per tool: Read/Write/Edit file_path, NotebookEdit notebook_path, Grep/Glob path (findings §18.12; Grep/Glob may be absent from a build's tool table: the cases send the event directly and assume nothing about the table)
 test('denies a Write to a not-yet-existing file in the private folder', …)
-test('a guard that throws denies', …)                    // stub fs.list to throw → deny
+test('a guard that throws denies', …)                    // stub fs.stat to throw → deny (through the next.called .catch)
 test('link off → plain explanation', …)                  // no run file → linkOffText('no-ide')
 test('older Claude Code → says the minimum', …)          // $.session.version '2.1.327'
-test('work folder offer once per session', …)            // Task 4's mechanism or the /add-dir text, only once
+test('work folder offer once per session', …)            // $.command.run({ command: 'add-dir', args }) from turn.complete, only once; the /add-dir text when it rejects
 test('the connect command registers by name', …)         // $.command.register({ name: 'monet', … })
 ```
 
 - [ ] **Step 2:** `claude plugin test claude-plugin` → FAIL.
-- [ ] **Step 3:** Implement: `session.start` → version check from `$.session.version`, `$.tool.register` per tool (`isDeferred: false`), then `$.command.register({ name: 'monet', description, argumentHint })` last, inside `try/catch`; `on('tool.run', { tool: /^mcp__monet__/ }, …)` with `.catch(() => ({ deny: 'Monet connector error' }))` → `callTool`; `on('tool.call', { tool: ['Read','Write','Edit','NotebookEdit','Grep','Glob'] }, …)` → `{ deny }` when `isInPrivateFolder` (path field per tool from Task 4) or when `realPathByWalk` returns null inside the private root, with `.catch` → deny; every `$.ui.ask` in `try/catch`. `Io` built from literal `$.…` calls only. OS = `osFamily(<output of $.process.run(['uname','-s'])>)` (`osFamily('win32')` when that fails and `$.env.get('APPDATA')` is set); HOME from `$.env.get('HOME')`. Session id for `new Link(io, run, session)` (`X-Monet-Session`): the one Task 4 found in the mods API, else hex of `io.random(16)` made at `session.start` and kept for the session. The first call of a session is `checkVersions` (Task 20).
-- [ ] **Step 4:** `claude plugin test claude-plugin` → all 10 pass. `claude plugin validate claude-plugin` passes; write its output to `connector/validate-snapshot.txt`; `./gradlew connectorTest --no-scan` passes including `readme.spec.ts` (1 test): `build/test-results/connector/junit.xml` lists 16 tests. Record both outputs in the ledger.
+- [ ] **Step 3:** Implement: `session.start` → version check from `$.session.version`, `$.tool.register` per tool (`isDeferred: false`), then `$.command.register({ name: 'monet', description, argumentHint })` last, inside `try/catch`; `on('tool.run', { tool: /^mcp__monet__/ }, …)` with `.catch(() => ({ deny: 'Monet connector error' }))` → `callTool`; `on('tool.call', { tool: ['Read','Write','Edit','NotebookEdit','Grep','Glob'] }, …)` → `{ deny }` when any of `guardedPaths(input)` (`file_path`, `path`, `notebook_path`) `isInPrivateFolder`, or when `realPath` returns null inside the private root, with `.catch(($, e, next) => next.called ? next(e) : { deny: … })` (the generated types' pattern); Grep and Glob stay in the list (absent from this machine's tool table, present in other builds: harmless); every `$.ui.ask` in `try/catch`. `Io` built from literal `$.…` calls only. OS = `osFamily(<output of $.process.run(['uname','-s'])>)` (`osFamily('win32')` when that fails and `$.env.get('APPDATA')` is set); HOME from `$.env.get('HOME')`. Session id for `new Link(io, run, session)` (`X-Monet-Session`): `await $.session.id()` (findings §18.10; no random fallback). The first call of a session is `checkVersions` (Task 20). Work folder: `$.command.run({ command: 'add-dir', args: <work folder> })` started from `turn.complete` (after `next(e)`, not awaited; it rejects from `tool.run`), once per session; success is read from `classic.DirectoryAdded` (the result is `{}` either way); where it rejects, cannot be drawn, or the person declined, the answer says "type `/add-dir ~/.monet`" (findings §18.16).
+- [ ] **Step 4:** `claude plugin test claude-plugin` → all 10 pass. `claude plugin validate claude-plugin` passes; write its output, absolute paths normalized, to `connector/validate-snapshot.txt`; `./gradlew connectorTest --no-scan` passes including `readme.spec.ts` (1 test, normalizing the same way): `build/test-results/connector/junit.xml` lists 17 tests. Record both outputs in the ledger.
 - [ ] **Step 5: Commit** `feat(connector): the mod serving the tools after the permission check`
 
 ---
@@ -1013,7 +1037,7 @@ test('the connect command registers by name', …)         // $.command.register
 **Files:**
 - Create: `backend/src/main/kotlin/com/gafner/monet/startup/StartupReconciler.kt` (the runner of the `RECONCILE` job; `StartOnce` submits it, Task 18)
 - Modify: `backend/src/main/kotlin/com/gafner/monet/engine/CustomizationEngine.kt`: the `RECONCILE` branch (Task 16's stub) becomes `reconcileReport(StartupReconciler(…).reconcile())`
-- Modify: `backend/src/test/kotlin/com/gafner/monet/engine/FakePlatformGateway.kt` (Task 14): `var onInstall: () -> Unit` (runs when `installAndLoad` starts, before the copy; may throw); `val disabledIds: MutableSet<String>` (backs `isDisabled`); `val extraInstalled: MutableList<PluginInfo>` (added to `installedCustomizations()`); `fun restartedGateway(): FakePlatformGateway` (same `pluginsDir` files and `disabledIds`, nothing loaded, empty call lists)
+- Modify: `backend/src/test/kotlin/com/gafner/monet/engine/FakePlatformGateway.kt` (Task 14): `var onInstall: () -> Unit` (runs when `installAndLoad` starts, before the copy; may throw); `val disabledIds: MutableSet<String>` (backs `isDisabled`); `val extraInstalled: MutableList<PluginInfo>` (added to `installedCustomizations()`); `fun restartedGateway(): FakePlatformGateway` (same `pluginsDir` files and `disabledIds`, nothing loaded, empty call lists; every installed id in `disabledIds` is also in `inPluginSetNotLoaded`, as 263 keeps the descriptor of a plugin it found disabled at startup, findings §18.20)
 - Test: `backend/src/test/kotlin/com/gafner/monet/startup/StartupReconcilerTest.kt` (declares `class SimulatedExit : Error()`: an `Error`, so the pipeline's handlers never swallow it, Task 14)
 
 **Interfaces:**
@@ -1030,7 +1054,7 @@ test('the connect command registers by name', …)         // $.command.register
 @Test fun truncatedJarIsReplaced() { /* installed jar cut in half, not loaded, record wanted → reinstalled from applied current */ }
 @Test fun rebuildsWhenBranchDiffers() { /* record builtForBranch "253", ide 263, jar present but refused → pipeline.rebuild called with the applied hash; the compiler never sees the source dir */ }
 @Test fun userUninstallSetsWantedOff() { /* wanted=on, lastSeenInstalled=true, same branch, jar missing, no in-flight → wanted=false, nothing installed */ }
-@Test fun pluginsPageDisabledSetsWantedOff() { /* jar present, gw.isDisabled(id) → wanted=false, state "switched off in Plugins settings" */ }
+@Test fun pluginsPageDisabledSetsWantedOff() { /* jar present, gw.isDisabled(id), restartedGateway() → wanted=false, state "switched off in Plugins settings"; no "installAndLoad:" or "uninstall:" call for it (stale descriptor, Task 14) */ }
 @Test fun missingSnapshotSaysNeedsApply() { /* applied store dropped → reconcileState "needs Apply", nothing compiled */ }
 @Test fun changedSourceIsFlaggedNotCompiled() { /* source hash != appliedHash → changedSinceApply; compiler not called */ }
 @Test fun unknownPrefixedPluginIsReportedNotLoaded() { /* gw.installedCustomizations() has an id with no record → reported "unknown customization"; no install */ }
@@ -1069,8 +1093,8 @@ fun visibleToolWindowIsFreedAfterChangedApply(fixture: String) { /* apply, show 
 @Test fun customizationsSurviveRestart() { /* two applied; restart same context; both loaded; reconcile reports nothing rebuilt; no dialog */ }
 @Test fun editedSourceAfterRestartStillRunsSnapshot() { … "changed since the last apply" }
 @Test fun oldBranchBuildIsRebuiltAtStartup() { /* IDE stopped: rewrite the jar's until-build to 253.* AND the record's builtForBranch to "253"; start; rebuilt and loaded */ }
-@Test fun switchedOffInPluginsStaysOff() { … }
-@Test fun updateSourceLeavesNoNotice() { /* registry flags on; apply; run the update check; no "Unable to identify where" notification. Control: a plugin dropped in without assignment shows it */ }
+@Test fun switchedOffInPluginsStaysOff() { /* … stays off after the restart; then switch it on in the Plugins page without restarting and applyAndWait → RESTART_NEEDED, never an exception or a second descriptor (the IDE still holds the one it found disabled at startup, findings §18.20, Task 14) */ }
+@Test fun updateSourceLeavesNoNotice() { /* assert the registry flag platform.enable.plugin.update.source.feature is on (the 263.8311.100 default, Task 9); apply; run the update check; no "Unable to identify where" notification. Control: a plugin dropped in without assignment shows it */ }
 @Test fun openDialogsBlockApply() { /* (moved from Task 16: headless light tests cannot show a dialog) openSettingsLater(""); applyAndWait → BLOCKED after about 10 s, message names the dialog's title ("Settings"); closeModalDialogs() == 1;
   openSettingsLater(PluginManagerConfigurable.ID); applyAndWait → BLOCKED within 2 s; closeModalDialogs(); applyAndWait → LOADED */ }
 @Test fun ownPluginUnloadsCleanlyWithLinkRunning() { /* link on, one apply; unload com.gafner.monet through Driver; port closed, run file gone, no K2JVMCompiler process; waitForUnloadChecks(); no "still referenced" line naming com.gafner.monet */ }
@@ -1216,3 +1240,35 @@ The pre-flight scan (`.superpowers/sdd/2026-11-27-live-ide-customizations-part1/
 **Left for Jonathan (needs a product decision; plan unchanged)**
 - F12: spec §6.3 step 7 says the "old version freed" note comes from the IDE's own post-unload check; the plan (round-1 rejection) uses its own weak reference after 20 s. Recommendation: amend the spec to the plan's wording (same user-visible effect, no extra internal hook); until then the spec text and the plan differ here.
 - F06: the secure-folder code is POSIX-only, so on Windows the engine cannot start, while spec §2 says nothing is designed to exclude Windows. Recommendation: accept for v1 (Windows untested) and record it as a known limit in the spec's §13 open risks; an owner-only ACL path is part 2 work.
+
+---
+
+## Execution rulings folded in (2026-11-28)
+
+Rulings and facts from executing Tasks 1–11 (ledger `.superpowers/sdd/2026-11-27-live-ide-customizations-part1/progress.md`), applied in revision 4. One line per ruling (source task → where it went, what changed):
+
+- Task 4 → Task 20: `Io` has `sha256(bytes)` and `random(n)`, no HMAC (`crypto.subtle` has only `digest`, findings §18.17); `sign.ts` builds HMAC-SHA256 on `io.sha256`; new test `hmac-sha256 on sha256 matches openssl` (§18.17 vector); suite 16.
+- Task 4 → Task 21: `X-Monet-Session` is `await $.session.id()`; the `io.random(16)` fallback is dropped.
+- Task 4 → Global Constraints, Tasks 20 and 21, spec §7.3: the path guard reads `file_path`, `path` and `notebook_path` (`guardedPaths`, Task 20); the per-tool test names each field.
+- Task 4 → spec §7.3: the mod itself writes no settings file; Claude Code's own add-dir prompt may offer to remember the folder, which is the user's choice.
+- Task 4 → Task 20: `realPathByWalk` replaced by `realPath(io, p)` over `$.fs.stat(p, { resolve: true }).realPath` (`Io.stat` added); the walk only if `stat` is unavailable; Task 21's throwing-guard test stubs `fs.stat`.
+- Task 4 → Global Constraints, Task 21: the `tool.call` guard's `.catch` is `($, e, next) => next.called ? next(e) : { deny }`, as the generated types show.
+- Task 4 → Task 21: `connector/validate-snapshot.txt` and `readme.spec.ts` normalize absolute paths.
+- Task 4 → Task 21: Grep and Glob stay in the guard list; tests do not assume they are in a build's tool table.
+- Task 4 → (no change): `allowImportingTsExtensions` was already in `connector/tsconfig.json` since Task 2.
+- Task 4 facts → Task 21: no `bundleConnector` (sibling imports work, §18.15); the work folder is added with `$.command.run({ command: 'add-dir', … })` from `turn.complete`, success read from `classic.DirectoryAdded`, the `/add-dir` text kept as fallback (§18.16); `types/VERSION` is read from line 1 only.
+- Task 5 → Task 18: `StartOnce.trigger(osName)` on Windows starts nothing, logs and notifies once "Monet does not run on Windows in this version"; new test `testStartOnceOnWindowsStartsNothing`; `:test` count 12.
+- Task 5 → Task 5 Interfaces (done task; a stated interface later tasks consume): `MonetPaths.monetConfig` (`<ideConfig>/monet`) and the three managed roots, as built.
+- Tasks 7 and 9 → Task 14: `gw.collidingIds(actionIds, toolWindowIds, replacing = own id)` non-empty → `INVALID` before compiling, one "refused: id … is already registered" per id; new test `collidingIdIsInvalidBeforeCompile`; fake gains `collidingIds`.
+- Task 9 → Task 14: `replacing` is always the customization's own plugin id, for `preflight` and `collidingIds`; new test `passesOwnIdAsReplacing`; fake gains `lastPreflightReplacing`.
+- Task 9 → spec §6.5, Task 23: the update-source feature flag is on by default in 263.8311.100; `updateSourceLeavesNoNotice` asserts it is on instead of setting it.
+- Task 9 → Tasks 13, 14, 16: `errorsOf` attributes at query time, so the pipeline reads it right after `installAndLoad`, before any rollback, into the new `Report.loadErrors` (Task 13); the engine's `errors(id)` includes them (Task 16). Placed in the pipeline (Task 14) rather than the engine alone, because the load happens there; new test `loadErrorsReadBeforeRollback`; fake gains `nextInstallErrors`; `testThrowingLoadPutsLastGoodBack` also checks `errors(id)`.
+- Task 9 (minor) → Task 14: unresolved classpath entries are worded "not available in this IDE: …", never "your declared …".
+- Task 10 → Task 14: `CompileError.file` (absolute snapshot path) is mapped to the same relative path under `customizations/<id>/` before the report; `sources = <snapshot>/src`; new test `compileErrorNamesTheSourceFileClaudeEdited`; fake compiler gains `respond`.
+- Task 10 → Task 14: `ExecutionException` / `IOException` from the compiler → `COMPILE_FAILED` with one unlocated error; new test `compilerThatCannotStartIsCompileFailed`; fake compiler gains `throwNext`.
+- Task 11 → Tasks 14, 15, 16: Compose housekeeping is owned by the engine: `PlatformUiQuiescer.warmUpCompose()` once at engine start (no customization frame and none of Monet's classes on the stack) and `afterUninstall(pluginId)` → `Snapshot.sendApplyNotifications()` on the EDT; `UiQuiescer.afterUninstall` added (Task 14), called after every uninstall by the pipeline and by disable/remove (Task 15); my call: after every customization's uninstall, not only Compose ones (the old build's modules are not known there; a no-op when nothing is pending); new test `testReplacedComposeCustomizationIsCollected`; Task 16 count 13; `hidesAndRestoresAroundSwap` and `disableUninstallsAndKeepsSnapshot` check the call.
+- Task 11 → Task 14 (and Task 11 Produces, a done task's stated interface): `PluginPackager.pack` is blocking, called on `Dispatchers.IO`; its temporary file is `monet-<hash12>.tmp.jar`.
+- Task 8 → Tasks 14 and 15: after a timeout or cancellation around `uninstall` / `installAndLoad`, callers re-read `loaded()` / `installedJar()` (stated in Task 14's Interfaces and Task 15's Step 3; no separate test: only pre-uninstall, read-only calls are timed out).
+- Task 8 (findings §18.20, disabled at IDE startup) → Tasks 14, 22, 23: new gateway member `inPluginSetNotLoaded(pluginId)`; the pipeline never installs or uninstalls such an id live (`LOAD_FAILED` while disabled, `RESTART_NEEDED` once enabled); new test `idDisabledAtIdeStartupIsNotInstalledLive`; Task 22's `restartedGateway()` models it and `pluginsPageDisabledSetsWantedOff` asserts no install; Task 23's `switchedOffInPluginsStaysOff` checks the real case after a restart.
+
+Counts after revision 4: Task 14 33, Task 16 13, Task 18 4 + 12, Task 20 suite 16, Task 21 suite 17; Task 24's `test-counts.properties` sums these.

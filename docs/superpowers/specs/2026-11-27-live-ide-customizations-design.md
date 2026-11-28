@@ -437,7 +437,8 @@ it on.
 ### 6.5 Update-source warning (spike finding 3)
 
 The warning comes from the IDE's "plugin update source" feature (`PluginUpdateSourceService`, internal, behind
-registry flags, desktop only). It has no "local" source type, only Marketplace or a named custom repository. Our
+registry flags, desktop only). In 263.8311.100 its flag `platform.enable.plugin.update.source.feature` is **on by
+default**, so the warning shows without anyone switching anything on. *(Checked while building, 2026-11-28.)* It has no "local" source type, only Marketplace or a named custom repository. Our
 own plugin, installed from disk, gets the same warning.
 
 After each load, and for our own plugin at startup, the gateway assigns a custom-repository source with our own
@@ -605,7 +606,8 @@ account can reach it and only the token stands in the way; that matters for remo
   outside the session's own folders, and customization source is outside them. When a session first works on a
   customization, the connector asks whether to add `~/.monet/` to that session. Whether a mod can add the
   folder itself is tested in step 0b; if it cannot, the connector tells the user to type `/add-dir ~/.monet`.
-  It adds this one folder only, for the session only, and changes no settings file.
+  It adds this one folder only, for the session only. The mod itself writes no settings file; Claude Code's own
+  add-dir prompt may offer to remember the folder, which is the user's choice (findings §18.16).
 - **It is quiet when all is well.** No row. One short notice the first time a session links.
 - **It offers, once.** When a 2026.3 IDE is running without our plugin, one row appears above the prompt:
 
@@ -627,7 +629,8 @@ account can reach it and only the token stands in the way; that matters for remo
   checks it at session start and says so on an older one. Every hook that guards or answers a call has a fallback
   that refuses, so a hook that throws never lets a call through.
 - **It refuses Claude's file tools in the private folder** with a `tool.call` guard on Read, Write, Edit,
-  NotebookEdit, Grep and Glob, comparing the real location of `file_path` or `path` (links resolved). It cannot
+  NotebookEdit, Grep and Glob, comparing the real location of `file_path`, `path` or `notebook_path` (links
+  resolved; NotebookEdit's field is `notebook_path`, findings §18.12). It cannot
   refuse a shell command (§5, §8.5).
 - **Where nothing can be drawn** (`claude -p`, the Agent SDK), the tools still work and answer in text. Every
   question is wrapped so that, where questions cannot be asked, the connector answers with the text of the offer
