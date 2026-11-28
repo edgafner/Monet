@@ -3,12 +3,5 @@
         <module name="intellij.platform.backend"/>
         <module name="intellij.platform.kernel.backend"/>
         <module name="Monet.shared"/>
-
-        <module name="intellij.java.frontback.psi"/>
-        <plugin id="org.jetbrains.kotlin"/>
     </dependencies>
-
-    <extensions defaultExtensionNs="com.intellij">
-        <platform.rpc.backend.remoteApiProvider implementation="com.gafner.BackendRpcApiProvider"/>
-    </extensions>
 </idea-plugin>
