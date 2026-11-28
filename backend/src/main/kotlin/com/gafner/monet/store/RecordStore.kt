@@ -57,6 +57,29 @@ class RecordStore : SerializablePersistentStateComponent<RecordStore.State>(Stat
     updateState { it.copy(records = it.records + (r.id to r)) }
   }
 
+  /**
+   * Atomically replaces the record of [id] with [transform] of it, only when it exists and [predicate] holds for it as it is at
+   * that moment. Returns whether it changed. Both functions may run more than once (the update retries on a concurrent change),
+   * so they must be pure. [transform] must keep the id.
+   */
+  fun updateIf(id: String, predicate: (CustomizationRecord) -> Boolean, transform: (CustomizationRecord) -> CustomizationRecord): Boolean {
+    var changed = false
+    updateState { state ->
+      val current = state.records[id]
+      if (current == null || !predicate(current)) {
+        changed = false
+        state
+      }
+      else {
+        val next = transform(current)
+        require(next.id == id) { "updateIf must keep the id '$id', not '${next.id}'" }
+        changed = true
+        state.copy(records = state.records + (id to next))
+      }
+    }
+    return changed
+  }
+
   fun remove(id: CustomizationId) {
     updateState { it.copy(records = it.records - id.value) }
   }

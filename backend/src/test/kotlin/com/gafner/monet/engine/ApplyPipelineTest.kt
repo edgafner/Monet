@@ -281,6 +281,79 @@ class ApplyPipelineTest {
     assertEquals(Outcome.RESTART_NEEDED, r.outcome); assertEquals(1, applied.pending().size); assertTrue(gw.swapCalls.isEmpty())
   }
 
+  // ---- fix round 1 ----
+
+  @Test fun freedCheckKeepsADisableWrittenMeanwhile() = runTest {
+    pipeline = newPipeline(scope = this)
+    apply(); gw.oldLoaderStaysReachable = true; apply("h2")
+    // A Disable (Task 15) runs within the 20 s: same applied hash, wanted off.
+    records.put(records.get(id)!!.copy(wanted = false))
+    advanceTimeBy(21.seconds)
+    val r = records.get(id)!!
+    assertFalse(r.wanted); assertEquals("old version still in memory; a restart frees it", r.note)
+  }
+
+  @Test fun freedCheckNeverWritesOverALaterLoadOfTheSameHash() = runTest {
+    pipeline = newPipeline(scope = this)
+    apply(); gw.oldLoaderStaysReachable = true; apply("h2")
+    // A later job loaded the same build again within the 20 s (an Enable, a rebuild): another load time.
+    val later = records.get(id)!!.copy(lastLoadedAt = records.get(id)!!.lastLoadedAt + 1)
+    records.put(later)
+    advanceTimeBy(21.seconds)
+    assertEquals(later, records.get(id))
+  }
+
+  @Test fun startupDisabledAndStillDisabledIsSwitchedOff() {
+    gw.inPluginSetNotLoaded += id.pluginId; gw.disabledIds += id.pluginId
+    val r = apply()
+    assertEquals(Outcome.LOAD_FAILED, r.outcome); assertContains(r.message, "switched off in Plugins settings")
+    assertTrue(gw.swapCalls.isEmpty()); assertTrue(applied.pending().isEmpty()); assertTrue(gw.calls.none { it.startsWith("stageForRestart:") })
+  }
+
+  @Test fun disabledIdNotInPluginSetGoesThroughTheDisabledInstall() {
+    gw.disabledIds += id.pluginId
+    val r = apply()
+    assertEquals(Outcome.LOAD_FAILED, r.outcome); assertContains(r.message, "switched off in Plugins settings"); assertEquals(false, r.oldVersionBack)
+    assertEquals(listOf("install"), gw.swapCalls)
+    assertTrue(gw.installedJar(id.pluginId) != null)
+    // The IDE's state wins; current names the installed build, so startup does not "repair" it to another one.
+    val rec = records.get(id)!!
+    assertFalse(rec.wanted); assertTrue(rec.lastSeenInstalled); assertEquals(hashes["h1"], applied.currentHash(id)); assertTrue(applied.inFlight().isEmpty())
+  }
+
+  @Test fun compileErrorUnderTheRealSnapshotPathIsMapped() {
+    // On macOS the temp folder is /var/..., a link to /private/var/...: the compiler may print either.
+    compiler.respond = { req -> Failed(listOf(CompileError(req.sources.toRealPath().resolve("A.kt").toString(), 3, 1, "x"))) }
+    assertEquals(paths.customizations.resolve("health-panel/src/A.kt").toString(), apply().errors.single().file)
+  }
+
+  @Test fun rollbackMovesTheInFlightMarkToTheLastGoodBuild() {
+    apply()
+    val marks = ArrayList<String?>()
+    gw.onInstall = { marks += applied.inFlight().singleOrNull()?.second?.parent?.fileName?.toString() }
+    gw.nextInstall = InstallResult.NeedsRestart("boom")
+    apply("h2")
+    assertEquals(listOf(hashes["h2"], hashes["h1"]), marks); assertTrue(applied.inFlight().isEmpty())
+  }
+
+  @Test fun rollbackUninstallRunsUnderTheLastGoodMark() {
+    apply()
+    val marks = ArrayList<String?>()
+    gw.onUninstall = { marks += applied.inFlight().singleOrNull()?.second?.parent?.fileName?.toString() }
+    gw.nextLoadMissesExtensions = true
+    val r = apply("h2")
+    assertEquals(Outcome.LOAD_FAILED, r.outcome); assertContains(r.message, "extensions are not registered"); assertEquals(true, r.oldVersionBack)
+    // The swap's uninstall of h1 under h2's mark; the rollback's uninstall of the failed h2 already under h1's.
+    assertEquals(listOf(hashes["h2"], hashes["h1"]), marks); assertTrue(applied.inFlight().isEmpty())
+    assertEquals(listOf("install", "uninstall", "install", "uninstall", "install"), gw.swapCalls)
+  }
+
+  @Test fun unloadRefusedLeavesThePendingMarkAndNoInFlightMark() {
+    apply(); gw.uninstallResult = UninstallResult.NEEDS_RESTART
+    apply("h2")
+    assertEquals(hashes["h2"], applied.pending().single().second.parent.fileName.toString()); assertTrue(applied.inFlight().isEmpty())
+  }
+
   private companion object {
     val HEALTH = Xml(
       """

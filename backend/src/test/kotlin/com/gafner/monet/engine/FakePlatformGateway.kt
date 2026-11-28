@@ -62,6 +62,12 @@ class FakePlatformGateway(private val pluginsDir: Path, private val log: Mutable
   var unresolved: List<String> = emptyList()
   /** Attached to the id of the next [installAndLoad], whatever it returns; [errorsOf] returns them until the next install or uninstall. */
   var nextInstallErrors: List<AttributedError> = emptyList()
+  /** Backs [isDisabled]. A disabled id not loaded is only copied in by [installAndLoad], which answers Disabled (as 263 does). */
+  val disabledIds: MutableSet<String> = HashSet()
+  /** When true, the next load that succeeds registers none of its extensions (so the pipeline's verify fails); used once. */
+  var nextLoadMissesExtensions: Boolean = false
+  /** Runs when [installAndLoad] starts, before the copy; may throw. */
+  var onInstall: () -> Unit = {}
   /** Backs [inPluginSetNotLoaded]. */
   val inPluginSetNotLoaded: MutableSet<String> = HashSet()
 
@@ -100,7 +106,7 @@ class FakePlatformGateway(private val pluginsDir: Path, private val log: Mutable
 
   override fun isDisabled(pluginId: String): Boolean {
     record("isDisabled", pluginId)
-    return false
+    return pluginId in disabledIds
   }
 
   override fun inPluginSetNotLoaded(pluginId: String): Boolean {
@@ -139,14 +145,21 @@ class FakePlatformGateway(private val pluginsDir: Path, private val log: Mutable
     errors[info.id] = nextInstallErrors
     nextInstallErrors = emptyList()
     delay(installDelay)
+    onInstall()
     nextInstall?.let { result ->
       nextInstall = null
       if (result == InstallResult.Disabled) copyIn(jar, info.id)
       return result
     }
     if (info.id in loadedPlugins) return InstallResult.NeedsRestart("an older version is still loaded")
+    if (info.id in disabledIds) {
+      copyIn(jar, info.id)
+      return InstallResult.Disabled
+    }
     val installed = copyIn(jar, info.id)
-    loadedPlugins[info.id] = info.copy(path = installed)
+    val missing = nextLoadMissesExtensions
+    nextLoadMissesExtensions = false
+    loadedPlugins[info.id] = info.copy(path = installed, extensionNames = if (missing) emptyList() else info.extensionNames)
     loaders[info.id] = URLClassLoader(arrayOf(installed.toUri().toURL()), null)
     return InstallResult.Loaded
   }

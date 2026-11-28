@@ -3,6 +3,7 @@ package com.gafner.monet.store
 import com.gafner.monet.snapshot.Snapshot
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.FileTime
 import java.nio.file.attribute.PosixFilePermissions
 import java.time.Instant
@@ -14,6 +15,7 @@ import kotlin.io.path.listDirectoryEntries
 import kotlin.io.path.setPosixFilePermissions
 import kotlin.io.path.name
 import kotlin.io.path.readBytes
+import kotlin.io.path.readText
 import kotlin.io.path.writeText
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
@@ -72,6 +74,40 @@ class AppliedStoreTest {
     assertEquals(s2.hash, store.currentHash(id))
     assertEquals(sha(jar1), sha(store.lastGoodJar(id)!!))
     assertEquals(sha(jar2), sha(store.currentJar(id)!!))
+  }
+
+  @Test
+  fun recommitOfAStoredHashKeepsItsSnapshotAndSwapsOnlyTheJar() {
+    val first = snap(1)
+    val stored = store.commit(first, jar(1))
+    store.setCurrent(id, first.hash)
+    val build = stored.parent
+    val snapshotDir = store.snapshotDir(id, first.hash)!!
+    val buildKey = Files.readAttributes(build, BasicFileAttributes::class.java).fileKey()
+    val snapshotKey = Files.readAttributes(snapshotDir, BasicFileAttributes::class.java).fileKey()
+
+    // Same hash again (a re-apply of identical source, or a rebuild): a new staged copy and a new jar.
+    val again = snap(1)
+    val newJar = jar(99)
+    assertEquals(stored, store.commit(again, newJar))
+
+    // By construction the build folder and its snapshot are never removed: they are the same folders (same file keys) as before.
+    assertEquals(buildKey, Files.readAttributes(build, BasicFileAttributes::class.java).fileKey())
+    assertEquals(snapshotKey, Files.readAttributes(snapshotDir, BasicFileAttributes::class.java).fileKey())
+    assertEquals("content 1", snapshotDir.resolve("a.txt").readText())
+    assertEquals(sha(newJar), sha(store.currentJar(id)!!))
+    // The staged copy is dropped, and no temp file is left in the build folder.
+    assertFalse(Files.exists(again.dir))
+    assertEquals(setOf(SNAPSHOT_DIR, id.jarName), build.listDirectoryEntries().map { it.name }.toSet())
+  }
+
+  @Test
+  fun recommitGivenTheStoredSnapshotItselfNeverDeletesIt() {
+    val first = snap(1)
+    store.commit(first, jar(1))
+    val storedDir = store.snapshotDir(id, first.hash)!!
+    store.commit(Snapshot(id, storedDir, first.hash, first.files), jar(2))
+    assertEquals("content 1", storedDir.resolve("a.txt").readText())
   }
 
   @Test
@@ -233,6 +269,8 @@ class AppliedStoreTest {
     assertFalse(Files.exists(paths.monetConfig))
     assertFalse(Files.exists(root))
   }
+
+  private val SNAPSHOT_DIR = "snapshot"
 
   private fun hashOf(n: Int) = "hash%02d".format(n)
 

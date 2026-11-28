@@ -3,6 +3,8 @@ package com.gafner.monet.store
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 class RecordStoreUnitTest {
   @Test
@@ -33,5 +35,19 @@ class RecordStoreUnitTest {
     s.remove(id)
     assertEquals(2, s.nextVersion(id))
     assertEquals(emptyList(), s.all())
+  }
+
+  @Test
+  fun updateIfChangesOnlyWhenThePredicateHolds() {
+    val id = CustomizationId.parse("my-theme")!!
+    val s = RecordStore()
+    assertFalse(s.updateIf(id.value, { true }, { it.copy(note = "x") }))
+    assertEquals(emptyList(), s.all())
+    s.put(CustomizationRecord(id = id.value, wanted = true, appliedHash = "h1"))
+    assertFalse(s.updateIf(id.value, { it.appliedHash == "h2" }, { it.copy(note = "x") }))
+    assertEquals(null, s.get(id)!!.note)
+    assertTrue(s.updateIf(id.value, { it.appliedHash == "h1" }, { it.copy(note = "x") }))
+    assertEquals(CustomizationRecord(id = id.value, wanted = true, appliedHash = "h1", note = "x"), s.get(id))
+    assertFailsWith<IllegalArgumentException> { s.updateIf(id.value, { true }, { it.copy(id = "other") }) }
   }
 }

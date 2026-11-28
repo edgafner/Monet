@@ -8,6 +8,7 @@ import com.gafner.monet.descriptor.DescriptorContext
 import com.gafner.monet.descriptor.DescriptorResult
 import com.gafner.monet.descriptor.DescriptorRules
 import com.gafner.monet.descriptor.ExtensionUse
+import com.gafner.monet.gateway.AttributedError
 import com.gafner.monet.gateway.InstallResult
 import com.gafner.monet.gateway.PlatformGateway
 import com.gafner.monet.gateway.Preflight
@@ -55,10 +56,11 @@ private val LOG = logger<ApplyPipeline>()
  * [AppliedStore.prune] (called at the end of every job here) never runs concurrently with an [AppliedStore.commit] of the same id.
  * The objects are cheap; the engine may build one per job.
  *
- * Time limits: the gateway and UI calls **before** the uninstall that wait for the IDE are bounded by [quietWait] (a timeout there
- * is [Outcome.BLOCKED], "the IDE is busy", with what the IDE's state is then, re-read rather than assumed). Once the uninstall has
- * started, the uninstall and the installs run without a time limit: their platform work is not cancellable, and an exit in the
- * middle is recovered at the next start through the in-flight mark (spec 6.3 crash table).
+ * Time limits: the calls before the quiet check that wait for the IDE (the pre-flight, closing its own windows, the quiet check
+ * itself) are bounded by [quietWait]; a timeout there is [Outcome.BLOCKED], "the IDE is busy", with the IDE's state re-read rather
+ * than assumed. After the quiet check nothing is bounded: hiding its tool windows, the uninstall and the installs run to the end
+ * (their platform work is not cancellable), and an exit in the middle is recovered at the next start through the in-flight mark
+ * (spec 6.3 crash table).
  *
  * Only the exception types it handles are caught; [CancellationException] and [ProcessCanceledException] are always rethrown,
  * and an [Error] is never caught. Anything else that escapes becomes the queue's [Outcome.INTERNAL_ERROR].
@@ -241,31 +243,39 @@ class ApplyPipeline(
     }
   }
 
-  /** [error] with its file, when it is under [compileRoot], moved to the same place under the source folder Claude edited. */
+  /**
+   * [error] with its file, when it is under [compileRoot], moved to the same place under the source folder Claude edited. The
+   * root is compared both as given and as its real path (on macOS `/var` is a link to `/private/var`), so no absolute snapshot
+   * path reaches the report.
+   */
   private fun sourcePathOf(id: CustomizationId, error: CompileError, compileRoot: Path): CompileError {
     if (error.file.isEmpty()) return error
     val file = try {
-      Path.of(error.file).normalize()
+      Path.of(error.file).toAbsolutePath().normalize()
     }
     catch (_: InvalidPathException) {
       return error
     }
-    val root = compileRoot.normalize()
-    if (!file.startsWith(root)) return error
-    return error.copy(file = paths.customizations.resolve(id.value).resolve(root.relativize(file).toString()).toString())
+    val files = listOfNotNull(file, realPathOrNull(file))
+    val roots = listOfNotNull(compileRoot.toAbsolutePath().normalize(), realPathOrNull(compileRoot))
+    for (root in roots) {
+      val match = files.firstOrNull { it.startsWith(root) } ?: continue
+      return error.copy(file = paths.customizations.resolve(id.value).resolve(root.relativize(match).toString()).toString())
+    }
+    return error
   }
 
   // ---- steps 3 to 9: the swap ----
 
   private suspend fun swap(id: CustomizationId, jar: Path, hash: String, plan: Plan): Report {
     val pluginId = id.pluginId
-    if (gw.isDisabled(pluginId)) {
-      // The IDE's state wins (spec 6.4): the engine never switches it on.
-      return Report(Outcome.LOAD_FAILED, id.value, "load failed: it is $SWITCHED_OFF; switch it on there first", plan.name, oldVersionBack = false)
-    }
     if (gw.inPluginSetNotLoaded(pluginId)) {
       // The IDE found it disabled at startup and keeps that descriptor for the session (findings §18.20): installing or
-      // uninstalling it live would collide with it, so only a restart can switch it on.
+      // uninstalling it live would collide with it. Still disabled: the IDE's state wins (spec 6.4). Switched on since: only a
+      // restart can load it.
+      if (gw.isDisabled(pluginId)) {
+        return Report(Outcome.LOAD_FAILED, id.value, "load failed: it is $SWITCHED_OFF; switch it on there first", plan.name, oldVersionBack = false)
+      }
       return stageForRestart(id, jar, hash, plan, "restart needed: a restart finishes switching it on", emptyList())
     }
 
@@ -281,7 +291,7 @@ class ApplyPipeline(
       return Report(Outcome.BLOCKED, id.value, "blocked: a dialog is open in the IDE (${quiet.title})", plan.name)
     }
 
-    // Step 5.
+    // Step 5. From here on nothing is time-bounded: the quiet check has just passed, and the platform work is not cancellable.
     val old = gw.loaded(pluginId)
     val oldJarInstalled = gw.installedJar(pluginId) != null
     var token: RestoreToken? = null
@@ -289,8 +299,7 @@ class ApplyPipeline(
     try {
       if (old != null) {
         oldLoader = gw.classLoaderOf(pluginId)?.let { WeakReference(it) }
-        val hide = (plan.toolWindowIds + recordedToolWindows(id)).distinct()
-        token = bounded { ui.hideAndClose(pluginId, hide) } ?: return busy(id, plan, before, "hiding its tool windows (some may be hidden now)")
+        token = ui.hideAndClose(pluginId, (plan.toolWindowIds + recordedToolWindows(id)).distinct())
       }
       // Step 6's mark, written before the uninstall: an exit from here on leaves the NEW build for startup to install.
       applied.markInFlight(id, jar)
@@ -298,10 +307,11 @@ class ApplyPipeline(
         val result = gw.uninstall(pluginId)
         ui.afterUninstall(pluginId)
         if (result == UninstallResult.NEEDS_RESTART) {
-          // The old version is still there; the pending mark covers the restart.
+          // The old version is still there. The pending mark is written first, so there is never a moment with neither mark.
+          val report = stageForRestart(id, jar, hash, plan, "restart needed: the IDE cannot unload the running version", emptyList())
           applied.clearInFlight(id)
           token?.let { ui.restore(it) }
-          return stageForRestart(id, jar, hash, plan, "restart needed: the IDE cannot unload the running version", emptyList())
+          return report
         }
       }
 
@@ -314,46 +324,41 @@ class ApplyPipeline(
         is Load.Threw -> "the install failed: ${load.message}"
         is Load.Answered -> when (val r = load.result) {
           InstallResult.Loaded -> verify(pluginId, plan)
-          InstallResult.Disabled -> {
-            applied.clearInFlight(id)
-            token?.let { ui.restore(it) }
-            oldLoader?.let { watchFreed(id, it) }
-            return Report(
-              Outcome.LOAD_FAILED, id.value, "load failed: the IDE installed it, but it is $SWITCHED_OFF", plan.name,
-              oldVersionBack = false, loadErrors = loadErrors, stack = loadErrors.firstOrNull()?.stack,
-            )
-          }
+          InstallResult.Disabled -> return switchedOffAfterInstall(id, hash, plan, token, oldLoader, loadErrors)
           // The pre-flight said Clear and any old jar is already gone: this is a load failure, not "restart needed".
           is InstallResult.NeedsRestart -> "the IDE did not load it (${r.reason})"
         }
       }
       if (failure == null) {
-        // current moves first: an exit between the two leaves an in-flight mark for the current build, which startup clears.
+        // current, then the record, then the in-flight mark: an exit in between leaves an in-flight mark for the current build,
+        // which startup clears, and never a record that lags behind what is installed.
         applied.setCurrent(id, hash)
+        val record = CustomizationRecord(
+          id = id.value,
+          name = plan.name,
+          wanted = true,
+          appliedHash = hash,
+          builtForBranch = gw.ideBranch(),
+          lastSeenInstalled = true,
+          version = plan.version,
+          contributions = plan.contributions.map { ContributionState(it.kind, it.name, it.runsOnItsOwn) },
+          note = null,
+          lastLoadedAt = loadStart.toEpochMilli(),
+        )
+        records.put(record)
+        writeOnIds()
         applied.clearInFlight(id)
+        oldLoader?.let { watchFreed(id, it, record) }
         gw.assignUpdateSource(pluginId)
         token?.let { ui.restore(it) }
-        records.put(
-          CustomizationRecord(
-            id = id.value,
-            name = plan.name,
-            wanted = true,
-            appliedHash = hash,
-            builtForBranch = gw.ideBranch(),
-            lastSeenInstalled = true,
-            version = plan.version,
-            contributions = plan.contributions.map { ContributionState(it.kind, it.name, it.runsOnItsOwn) },
-            note = null,
-            lastLoadedAt = loadStart.toEpochMilli(),
-          ),
-        )
-        writeOnIds()
-        oldLoader?.let { watchFreed(id, it) }
         return Report(Outcome.LOADED, id.value, loadedMessage(plan), plan.name, plan.contributions, loadErrors = loadErrors)
       }
 
-      // Step 8: take the new build out and put the last good one (the build that was current before this apply) back.
+      // Step 8: take the new build out and put the last good one (the build that was current before this apply) back. The
+      // in-flight mark moves to the last good build first (or goes, when there is none): an exit during the rollback must not
+      // leave the failed build for startup to install.
       val lastGood = applied.currentJar(id)
+      if (lastGood != null) applied.markInFlight(id, lastGood) else applied.clearInFlight(id)
       var removed = true
       if (gw.loaded(pluginId) != null || gw.installedJar(pluginId) != null) {
         removed = gw.uninstall(pluginId) != UninstallResult.NEEDS_RESTART
@@ -361,15 +366,15 @@ class ApplyPipeline(
       }
       var back = false
       if (lastGood != null && removed) {
-        applied.markInFlight(id, lastGood)
         val again = install(lastGood)
         back = again is Load.Answered && again.result == InstallResult.Loaded && gw.loaded(pluginId) != null
-        if (back) gw.assignUpdateSource(pluginId)
       }
+      val installedNow = gw.installedJar(pluginId) != null
+      records.updateIf(id.value, { true }) { it.copy(lastSeenInstalled = installedNow) }
       applied.clearInFlight(id)
+      records.get(id)?.let { r -> oldLoader?.let { watchFreed(id, it, r) } }
+      if (back) gw.assignUpdateSource(pluginId)
       token?.let { ui.restore(it) }
-      records.get(id)?.let { records.put(it.copy(lastSeenInstalled = gw.installedJar(pluginId) != null)) }
-      oldLoader?.let { watchFreed(id, it) }
       val after = when {
         back -> "the previous version is running again"
         lastGood == null -> "there was no earlier version to put back"
@@ -394,6 +399,42 @@ class ApplyPipeline(
       }
       throw e
     }
+  }
+
+  /**
+   * The IDE copied the new build in, but the id is switched off in Plugins settings (the old version, if any, is already gone).
+   * The IDE's state wins (spec 6.4): `wanted = false`, `lastSeenInstalled = true`. `current` moves to this build, because it is
+   * the jar that is installed now: startup then finds installed == current and does not "repair" it back to an older build, and a
+   * later Enable installs what was applied last. No rollback: any build of this id would be off as well.
+   */
+  private suspend fun switchedOffAfterInstall(
+    id: CustomizationId,
+    hash: String,
+    plan: Plan,
+    token: RestoreToken?,
+    oldLoader: WeakReference<ClassLoader>?,
+    loadErrors: List<AttributedError>,
+  ): Report {
+    applied.setCurrent(id, hash)
+    val existing = records.get(id) ?: CustomizationRecord(id = id.value)
+    val record = existing.copy(
+      name = plan.name,
+      wanted = false,
+      appliedHash = hash,
+      builtForBranch = gw.ideBranch(),
+      lastSeenInstalled = true,
+      version = plan.version,
+      contributions = plan.contributions.map { ContributionState(it.kind, it.name, it.runsOnItsOwn) },
+    )
+    records.put(record)
+    writeOnIds()
+    applied.clearInFlight(id)
+    oldLoader?.let { watchFreed(id, it, record) }
+    token?.let { ui.restore(it) }
+    return Report(
+      Outcome.LOAD_FAILED, id.value, "load failed: the IDE installed it, but it is $SWITCHED_OFF", plan.name,
+      oldVersionBack = false, loadErrors = loadErrors, stack = loadErrors.firstOrNull()?.stack,
+    )
   }
 
   /** Keeps [jar] for the next restart (spec 6.3 step 3): pending mark, the IDE's own staging, and the record says it is wanted. */
@@ -440,16 +481,18 @@ class ApplyPipeline(
 
   /**
    * Looks again 20 s later whether the old version's class loader was freed (spec 6.3 step 7), in [scope]: the queue does not
-   * wait. Still reachable: the record's note says so, unless another build was applied meanwhile.
+   * wait. Still reachable: only the record's note is set, atomically, and only while the record is still the one written for
+   * this swap ([written]: same applied hash and load time). Anything a later job wrote (a Disable's `wanted = false`) is kept.
    */
-  private fun watchFreed(id: CustomizationId, loader: WeakReference<ClassLoader>) {
-    val hashThen = records.get(id)?.appliedHash
+  private fun watchFreed(id: CustomizationId, loader: WeakReference<ClassLoader>, written: CustomizationRecord) {
+    val hashThen = written.appliedHash
+    val loadedAtThen = written.lastLoadedAt
     scope.launch(CoroutineName("monet-freed-check-$id")) {
       delay(FREED_CHECK)
       System.gc()
       if (loader.get() != null) {
         LOG.info("the replaced version of $id is still in memory")
-        records.get(id)?.takeIf { it.appliedHash == hashThen }?.let { records.put(it.copy(note = NOT_FREED)) }
+        records.updateIf(id.value, { it.appliedHash == hashThen && it.lastLoadedAt == loadedAtThen }) { it.copy(note = NOT_FREED) }
       }
     }
   }
@@ -521,6 +564,14 @@ class ApplyPipeline(
     }
     catch (e: IOException) {
       LOG.info("cannot read the descriptor in $jar", e)
+      null
+    }
+
+  private fun realPathOrNull(p: Path): Path? =
+    try {
+      p.toRealPath()
+    }
+    catch (_: IOException) {
       null
     }
 

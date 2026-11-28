@@ -43,11 +43,23 @@ class AppliedStore(private val paths: MonetPaths, private val root: Path = paths
 
   /**
    * Stores [snapshot] and [jar] as build `<snapshot.hash>`. The snapshot folder is moved in (copied when it cannot be moved),
-   * the jar is copied under the stable name. An already stored build of the same hash is replaced. Returns the stored jar.
+   * the jar is copied under the stable name. Returns the stored jar.
+   *
+   * When a build of the same hash is already stored with its snapshot, that build folder is never removed: the same tree hash
+   * means the same content, so its snapshot is kept, [snapshot]'s folder is dropped (unless it is the stored one itself), and only
+   * the jar is replaced, atomically (a forced temp file in the build folder, then an atomic move over the jar). There is no moment
+   * at which the build, or the only copy of its snapshot, is missing.
    */
   fun commit(snapshot: Snapshot, jar: Path): Path {
     val id = snapshot.id
     val build = buildPath(id, snapshot.hash)
+    val storedSnapshot = build.resolve(SNAPSHOT)
+    if (Files.isDirectory(storedSnapshot, LinkOption.NOFOLLOW_LINKS)) {
+      val target = build.resolve(id.jarName)
+      paths.replaceSecureFile(target, Files.readAllBytes(jar))
+      if (snapshot.dir.toAbsolutePath().normalize() != storedSnapshot.toAbsolutePath().normalize()) deleteTree(snapshot.dir)
+      return target
+    }
     val tmp = secureBuildsDir(id).resolve("${build.fileName}.${UUID.randomUUID()}.tmp")
     paths.ensureSecureDir(tmp)
     try {
