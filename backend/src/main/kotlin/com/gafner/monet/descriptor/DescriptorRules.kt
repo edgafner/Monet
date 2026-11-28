@@ -10,6 +10,8 @@ import org.xml.sax.SAXParseException
 import java.io.IOException
 import java.io.StringReader
 import java.io.StringWriter
+import javax.xml.parsers.ParserConfigurationException
+import javax.xml.transform.TransformerException
 import javax.xml.XMLConstants
 import javax.xml.parsers.DocumentBuilderFactory
 import javax.xml.transform.OutputKeys
@@ -100,6 +102,10 @@ object DescriptorRules {
       return Invalid(listOf(parseProblem(e)))
     } catch (e: IOException) {
       return Invalid(listOf("refused: not well-formed XML: ${e.message}"))
+    } catch (e: ParserConfigurationException) {
+      return Invalid(listOf("refused: not well-formed XML: ${e.message}"))
+    } catch (e: IllegalArgumentException) {
+      return Invalid(listOf("refused: not well-formed XML: ${e.message}"))
     }
 
     val problems = mutableListOf<String>()
@@ -109,8 +115,9 @@ object DescriptorRules {
     }
 
     for (i in 0 until root.attributes.length) {
-      val n = root.attributes.item(i).nodeName
-      if (n == "xmlns" || n.startsWith("xmlns:")) continue
+      val a = root.attributes.item(i)
+      val n = a.nodeName
+      if (isNamespaceAttr(a)) continue // reported by checkEverywhere
       problems += "refused: attribute $n on <idea-plugin> (the engine writes those itself)"
     }
     checkEverywhere(root, problems)
@@ -147,7 +154,8 @@ object DescriptorRules {
       }
     }
 
-    if (name.isNullOrBlank()) problems += "refused: the descriptor needs a non-empty <name>"
+    val shownName = name.orEmpty().trim().removePrefix("Customization:").trim()
+    if (shownName.isEmpty()) problems += "refused: the descriptor needs a non-empty <name>"
 
     // dependencies: the engine adds the platform; everything else has to exist in this IDE
     plugins.add(PLATFORM_PLUGIN)
@@ -163,12 +171,18 @@ object DescriptorRules {
 
     if (problems.isNotEmpty()) return DescriptorResult.Invalid(problems.distinct())
 
-    val shownName = name!!.removePrefix(NAME_PREFIX).trim()
     val orderedPlugins = plugins.toList()
     val orderedModules = modules.toList()
     rebuild(doc, root, ctx, shownName, orderedPlugins, orderedModules, kept)
+    val xml = try {
+      serialize(doc)
+    } catch (e: TransformerException) {
+      return Invalid(listOf("refused: not well-formed XML: ${e.message}"))
+    } catch (e: IllegalArgumentException) {
+      return Invalid(listOf("refused: not well-formed XML: ${e.message}"))
+    }
     return DescriptorResult.Ok(
-      xml = serialize(doc),
+      xml = xml,
       name = shownName,
       declaredPlugins = orderedPlugins,
       declaredModules = orderedModules,
@@ -184,7 +198,7 @@ object DescriptorRules {
   // ---- parsing ----
 
   private fun parse(rawXml: String): Document {
-    val factory = DocumentBuilderFactory.newInstance()
+    val factory = DocumentBuilderFactory.newDefaultInstance()
     factory.isNamespaceAware = true
     factory.isXIncludeAware = false
     factory.isExpandEntityReferences = false
@@ -212,12 +226,20 @@ object DescriptorRules {
 
   // ---- checks ----
 
+  private fun isNamespaceAttr(a: Node) =
+    a.nodeName == "xmlns" || a.nodeName.startsWith("xmlns:") || a.prefix != null || a.namespaceURI != null
+
   private fun isXInclude(el: Element) = el.namespaceURI == XINCLUDE_NS || el.nodeName.startsWith("xi:")
 
   /** Things that are refused wherever they sit in the tree. */
   private fun checkEverywhere(root: Element, problems: MutableList<String>) {
     fun walk(el: Element) {
       if (isXInclude(el)) problems += "refused: xi:include is not allowed (<${el.nodeName}>)"
+      if (el.prefix != null || el.namespaceURI != null) problems += "refused: XML namespaces are not allowed: <${el.nodeName}>"
+      for (i in 0 until el.attributes.length) {
+        val a = el.attributes.item(i)
+        if (isNamespaceAttr(a)) problems += "refused: XML namespaces are not allowed: ${a.nodeName} on <${el.nodeName}>"
+      }
       if (el.getAttribute("overrides").equals("true", ignoreCase = true)) {
         problems += "refused: overrides=\"true\" on <${el.nodeName}> would replace something that is not ours"
       }
@@ -253,15 +275,18 @@ object DescriptorRules {
     toolWindowIds: MutableList<String>,
     problems: MutableList<String>,
   ) {
-    val ns = when {
-      el.hasAttribute("defaultExtensionNs") -> el.getAttribute("defaultExtensionNs")
-      el.hasAttribute("xmlns") -> el.getAttribute("xmlns")
-      else -> ""
-    }.trim()
+    val ns = el.getAttribute("defaultExtensionNs").trim()
+    if (ns.isEmpty()) {
+      problems += "refused: use <extensions defaultExtensionNs=\"…\"> with named elements (legacy xmlns or a bare <extensions> is not allowed)"
+      return
+    }
     for (e in el.childElements()) {
       if (isXInclude(e)) continue
-      val local = e.localName
-      val qn = if (ns.isEmpty()) local else "$ns.$local"
+      if (e.hasAttribute("point")) {
+        problems += "refused: use <extensions defaultExtensionNs=\"…\"> with named elements, not point=\"${e.getAttribute("point")}\" on <${e.nodeName}>"
+        continue
+      }
+      val qn = "$ns.${e.localName}"
       if (qn in REFUSED_EXTENSION_POINTS) {
         problems += "refused: extension point $qn opens the IDE to the network or to outside commands"
         continue
@@ -283,11 +308,11 @@ object DescriptorRules {
     fun walk(e: Element) {
       if (isXInclude(e)) return
       when (e.localName) {
-        "action" -> e.getAttribute("id").trim().takeIf { it.isNotEmpty() }?.let { actionIds += it }
-        "group" -> {
-          val gid = e.getAttribute("id").trim()
-          if (gid.isEmpty()) problems += "refused: group without id (every <group> needs an id)" else actionIds += gid
+        "action", "group" -> {
+          val aid = e.getAttribute("id").trim()
+          if (aid.isEmpty()) problems += "refused: ${e.localName} without id (every <action> and <group> needs an id)" else actionIds += aid
         }
+        "unregister" -> problems += "refused: <unregister> removes an action, and the IDE does not restore it when the customization is removed"
       }
       e.childElements().forEach(::walk)
     }
@@ -355,8 +380,10 @@ object DescriptorRules {
 
   private fun serialize(doc: Document): String {
     doc.xmlStandalone = true
-    val t = TransformerFactory.newInstance().apply {
+    val t = TransformerFactory.newDefaultInstance().apply {
       setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true)
+      setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "")
+      setAttribute(XMLConstants.ACCESS_EXTERNAL_STYLESHEET, "")
     }.newTransformer()
     t.setOutputProperty(OutputKeys.ENCODING, "UTF-8")
     t.setOutputProperty(OutputKeys.INDENT, "yes")

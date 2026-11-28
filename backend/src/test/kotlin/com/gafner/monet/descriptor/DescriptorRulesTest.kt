@@ -68,6 +68,61 @@ class DescriptorRulesTest {
     val ok = apply(base.replace("<name>", "<id>com.gafner.monet</id><version>99</version><name>")) as Ok
     assertFalse(ok.xml.contains("com.gafner.monet<"))
     assertFalse(ok.xml.contains("<version>99"))
+    listOf("<id>", "<name>", "<version>", "<vendor>", "<idea-version ").forEach { tag ->
+      assertEquals(1, Regex(Regex.escape(tag)).findAll(ok.xml).count(), "$tag in ${ok.xml}")
+    }
+  }
+
+  private fun problemsOf(xml: String) = (apply(xml) as Invalid).problems
+
+  @Test
+  fun refusesExtensionPointNamedByPointAttribute() {
+    val p = problemsOf(withExtension("""<extension point="com.intellij.httpRequestHandler" implementation="a.B"/>""""))
+    assertTrue(p.any { it.startsWith("refused: ") && it.contains("point=") }, "$p")
+  }
+
+  @Test
+  fun refusesNamespacedExtensionElements() {
+    val bare = problemsOf(withChild("""<extensions><httpRequestHandler xmlns="com.intellij" implementation="a.B"/></extensions>""""))
+    assertTrue(bare.any { it.contains("XML namespaces are not allowed") }, "$bare")
+    val prefixed = problemsOf(withChild("""<extensions><i:jbProtocolCommand xmlns:i="com.intellij" implementation="a.B"/></extensions>""""))
+    assertTrue(prefixed.any { it.contains("XML namespaces are not allowed") }, "$prefixed")
+  }
+
+  @Test
+  fun refusesExtensionsWithoutDefaultNamespace() {
+    val p = problemsOf(withChild("""<extensions><httpRequestHandler implementation="a.B"/></extensions>""""))
+    assertTrue(p.any { it.contains("defaultExtensionNs") }, "$p")
+    val legacy = problemsOf(withChild("""<extensions xmlns="com.intellij"><postStartupActivity implementation="a.P"/></extensions>""""))
+    assertTrue(legacy.any { it.contains("defaultExtensionNs") }, "$legacy")
+  }
+
+  @Test
+  fun refusesPrefixedAttributes() {
+    val p = problemsOf(withExtension("""<applicationService xmlns:x="u" serviceImplementation="a.B" x:overrides="true"/>""""))
+    assertTrue(p.any { it.contains("XML namespaces are not allowed") && it.contains("x:overrides") }, "$p")
+  }
+
+  @Test
+  fun refusesNamespacedRoot() {
+    val p = problemsOf(base.replace("<idea-plugin>", """<idea-plugin xmlns="http://example.com/ns">""""))
+    assertTrue(p.any { it.contains("XML namespaces are not allowed") }, "$p")
+  }
+
+  @Test
+  fun refusesUnregisterAndIdlessActions() {
+    val unreg = problemsOf(withChild("""<actions><unregister id="EditorCopy"/></actions>""""))
+    assertTrue(unreg.any { it.startsWith("refused: ") && it.contains("<unregister>") }, "$unreg")
+    val idless = problemsOf(withChild("""<actions><action class="a.Say" text="Say"/></actions>""""))
+    assertTrue(idless.any { it.startsWith("refused: ") && it.contains("action without id") }, "$idless")
+  }
+
+  @Test
+  fun refusesUnknownTopLevelElementAndBlankName() {
+    val p = problemsOf(withChild("<change-notes>x</change-notes>"))
+    assertTrue(p.any { it.startsWith("refused: ") && it.contains("change-notes") }, "$p")
+    val blank = problemsOf(base.replace("Health Panel", " Customization:  "))
+    assertTrue(blank.any { it.contains("<name>") }, "$blank")
   }
 
   @Test
