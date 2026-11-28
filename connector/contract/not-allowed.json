@@ -1,0 +1,21 @@
+{
+  "given": "The user has not allowed the link in the IDE yet. /v1/state still answers; every other path is a 403. Placeholders: <pluginVersion> is the IDE plugin's version; ide holds the IDE's name, version and build.",
+  "exchanges": [
+    {
+      "request": { "method": "POST", "path": "/v1/state", "body": { "protocol": 1, "pluginVersion": "1.0.0" } },
+      "answer": {
+        "status": 200,
+        "body": {
+          "link": "waiting for approval in the IDE",
+          "protocol": 1,
+          "pluginVersion": "<pluginVersion>",
+          "ide": { "name": "<name>", "version": "<version>", "build": "<build>" }
+        }
+      }
+    },
+    {
+      "request": { "method": "POST", "path": "/v1/tools/customization_list", "body": {} },
+      "answer": { "status": 403, "body": { "link": "waiting for approval in the IDE" } }
+    }
+  ]
+}

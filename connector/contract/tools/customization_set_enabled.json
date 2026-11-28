@@ -1,0 +1,13 @@
+{
+  "given": "Another job is running in the IDE (one job runs at a time), so this one is still waiting when the tool answers. Placeholders: <job> is a job id (job-<uuid>).",
+  "exchanges": [
+    {
+      "request": {
+        "method": "POST",
+        "path": "/v1/tools/customization_set_enabled",
+        "body": { "id": "contract-toggle", "enabled": false }
+      },
+      "answer": { "status": 200, "body": { "job": "<job>", "state": "running" } }
+    }
+  ]
+}

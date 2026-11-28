@@ -1,0 +1,72 @@
+{
+  "given": "A source folder contract-cutoff with one action (id monet.contract.cutoff, class t.Say) that compiles and loads. The first wait (maxMs 0) is cut off and the job goes on; the next wait gets the report; the list then shows it as the last job. Placeholders: <job> is the job id of the apply (job-<uuid>), <work> the work folder (~/.monet).",
+  "exchanges": [
+    {
+      "request": { "method": "POST", "path": "/v1/tools/customization_apply", "body": { "id": "contract-cutoff" } },
+      "answer": { "status": 200, "body": { "job": "<job>", "state": "running" } }
+    },
+    {
+      "request": { "method": "POST", "path": "/v1/jobs/<job>/wait", "body": { "maxMs": 0 } },
+      "answer": { "status": 200, "body": { "job": "<job>", "state": "running" } }
+    },
+    {
+      "request": { "method": "POST", "path": "/v1/jobs/<job>/wait", "body": { "maxMs": 25000 } },
+      "answer": {
+        "status": 200,
+        "body": {
+          "job": "<job>",
+          "state": "done",
+          "report": {
+            "outcome": "LOADED",
+            "id": "contract-cutoff",
+            "message": "loaded: Contract cutoff (action)",
+            "name": "Contract cutoff",
+            "contributions": [{ "kind": "action", "name": "monet.contract.cutoff", "runsOnItsOwn": false }],
+            "errors": [],
+            "problems": [],
+            "waitingPlugins": [],
+            "stack": null,
+            "oldVersionBack": null,
+            "note": null,
+            "loadErrors": []
+          }
+        }
+      }
+    },
+    {
+      "request": { "method": "POST", "path": "/v1/tools/customization_list", "body": {} },
+      "answer": {
+        "status": 200,
+        "body": {
+          "customizations": [
+            {
+              "id": "contract-cutoff",
+              "name": "Contract cutoff",
+              "state": "loaded",
+              "sourcePath": "<work>/customizations/contract-cutoff",
+              "contributions": [{ "kind": "action", "name": "monet.contract.cutoff", "runsOnItsOwn": false }],
+              "onInOtherIdes": [],
+              "lastJob": "<job>",
+              "lastReport": {
+                "outcome": "LOADED",
+                "id": "contract-cutoff",
+                "message": "loaded: Contract cutoff (action)",
+                "name": "Contract cutoff",
+                "contributions": [{ "kind": "action", "name": "monet.contract.cutoff", "runsOnItsOwn": false }],
+                "errors": [],
+                "problems": [],
+                "waitingPlugins": [],
+                "stack": null,
+                "oldVersionBack": null,
+                "note": null,
+                "loadErrors": []
+              },
+              "changedSinceApply": false,
+              "note": null
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

@@ -30,3 +30,9 @@ class ContractDirProvider(@get:InputDirectory @get:PathSensitive(PathSensitivity
 tasks.test {
   jvmArgumentProviders += ContractDirProvider(rootProject.layout.projectDirectory.dir("connector/contract").let { d -> provider { d } })
 }
+
+// The one tool definition (claude-plugin/tools.json, spec §7.1) is packed into the backend jar as monet/tools.json, so the IDE
+// half serves exactly the tools the connector registers.
+tasks.processResources {
+  from(rootProject.layout.projectDirectory.file("claude-plugin/tools.json")) { into("monet") }
+}

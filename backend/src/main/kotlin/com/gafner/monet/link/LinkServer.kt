@@ -1,6 +1,8 @@
 package com.gafner.monet.link
 
+import com.gafner.monet.engine.CustomizationEngine
 import com.gafner.monet.store.MonetPathsService
+import com.gafner.monet.tools.ToolHandlers
 import com.gafner.monet.store.RecordStore
 import com.intellij.ide.plugins.PluginManagerCore
 import com.intellij.openapi.Disposable
@@ -109,8 +111,8 @@ class LinkServer(private val cs: CoroutineScope) : Disposable {
   }
 
   /**
-   * Starts the link unless it is running or switched off (`linkAllowed == false`): sweeps stale run files, binds, writes the run
-   * file with a new token. Throws when it cannot (then nothing is left running).
+   * Starts the link unless it is running or switched off (`linkAllowed == false`): sweeps stale run files, binds, registers the
+   * tool routes ([ToolHandlers]), writes the run file with a new token. Throws when it cannot (then nothing is left running).
    */
   fun start() {
     synchronized(lock) {
@@ -137,6 +139,8 @@ class LinkServer(private val cs: CoroutineScope) : Disposable {
         val ready = Running(server, pool, port, tokenBytes, tokenHex, RequestRules(port, tokenBytes, NonceCache(clock = clock), clock), runFile, startedAt)
         server.executor = pool
         server.createContext("/") { exchange -> handle(ready, exchange) }
+        // The real routes (state, tools, jobs), after the bind and before the first request can arrive.
+        ToolHandlers(CustomizationEngine.getInstance()).register(this)
         server.start()
         runFile.write(runInfo(ready, projectPaths(null, null)))
         ready

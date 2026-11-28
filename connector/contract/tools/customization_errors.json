@@ -1,0 +1,9 @@
+{
+  "given": "A source folder contract-errors, never applied, so the IDE attributes nothing to it. Each error is { timeMillis, message, stack }.",
+  "exchanges": [
+    {
+      "request": { "method": "POST", "path": "/v1/tools/customization_errors", "body": { "id": "contract-errors" } },
+      "answer": { "status": 200, "body": { "id": "contract-errors", "errors": [] } }
+    }
+  ]
+}

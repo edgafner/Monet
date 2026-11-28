@@ -1,0 +1,18 @@
+{
+  "given": "The link is allowed; the connector speaks protocol 2, the IDE plugin protocol 1. Placeholders: <pluginVersion> is the IDE plugin's version; ide holds the IDE's name, version and build.",
+  "exchanges": [
+    {
+      "request": { "method": "POST", "path": "/v1/state", "body": { "protocol": 2, "pluginVersion": "9.9.9" } },
+      "answer": {
+        "status": 200,
+        "body": {
+          "link": "version mismatch",
+          "protocol": 1,
+          "pluginVersion": "<pluginVersion>",
+          "olderHalf": "IDE plugin",
+          "ide": { "name": "<name>", "version": "<version>", "build": "<build>" }
+        }
+      }
+    }
+  ]
+}

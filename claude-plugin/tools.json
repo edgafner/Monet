@@ -1,1 +1,113 @@
-{ "protocol": 1, "tools": [] }
+{
+  "protocol": 1,
+  "tools": [
+    {
+      "name": "customization_list",
+      "description": "Lists every IDE customization: its state in this IDE (loaded, restart to apply, compile failed, load failed, disabled, switched off in Plugins settings, needs Apply, not applied, unknown customization), the other IDEs that have it on, its source folder, what it contributes, whether the source changed since the last Apply, and its last job with that job's report. Call it first, and after a wait for a job was cut off: the job goes on in the IDE and its report shows up here.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "customization_create",
+      "description": "Creates the source folder of a new customization with a starter plugin.xml (shown name: the given name) and an empty src/ folder, and returns the folder's path. Write the Kotlin code under src/ and the extensions in plugin.xml with your own file tools, then call customization_apply. Set compose to true for UI drawn with Compose/Jewel: it adds the fixed Compose and Jewel dependency block.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The folder name: 1 to 40 lowercase letters, digits and hyphens, starting and ending with a letter or digit.",
+            "pattern": "^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$"
+          },
+          "name": {
+            "type": "string",
+            "description": "The name shown in the IDE, for example \"Word counter\".",
+            "minLength": 1
+          },
+          "compose": {
+            "type": "boolean",
+            "description": "Add the Compose/Jewel dependency block. Default false.",
+            "default": false
+          }
+        },
+        "required": ["id", "name"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "customization_apply",
+      "description": "Compiles the customization's source folder and loads it into the running IDE without a restart, replacing the version that runs now. Returns its report: LOADED, COMPILE_FAILED (with the compile errors), INVALID (the refused plugin.xml elements), LOAD_FAILED (the last good version is put back), BLOCKED (a dialog is open or the IDE is busy; try again), RESTART_NEEDED, NOT_FOUND, REPLACED or INTERNAL_ERROR. Applying the same code again while it runs, or just after, attaches to that job.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The customization id (its folder name).",
+            "pattern": "^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$"
+          }
+        },
+        "required": ["id"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "customization_set_enabled",
+      "description": "Disables a customization (unloads it and keeps its applied build) or enables it again from that build, without compiling. Returns the report: DISABLED, ENABLED, NOT_FOUND, BLOCKED, RESTART_NEEDED or INTERNAL_ERROR.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The customization id (its folder name).",
+            "pattern": "^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$"
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "true to enable, false to disable."
+          }
+        },
+        "required": ["id", "enabled"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "customization_remove",
+      "description": "Removes a customization from this IDE: unloads it and drops its build and record. Its source folder moves to ~/.monet/trash/ (never deleted) when no other IDE has it on; otherwise it stays and the report names those IDEs, unless everywhere is true. Returns the report: REMOVED, NOT_FOUND, BLOCKED, RESTART_NEEDED or INTERNAL_ERROR.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The customization id (its folder name).",
+            "pattern": "^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$"
+          },
+          "everywhere": {
+            "type": "boolean",
+            "description": "Move the source folder to the trash even when other IDEs still have it on. Default false.",
+            "default": false
+          }
+        },
+        "required": ["id"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "customization_errors",
+      "description": "Returns the exceptions the IDE attributes to a customization since its last load, and the log records written by that customization's own classes. Never log lines of other plugins. Call it after an Apply that loaded but does not behave, or after LOAD_FAILED.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The customization id (its folder name).",
+            "pattern": "^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$"
+          }
+        },
+        "required": ["id"],
+        "additionalProperties": false
+      }
+    }
+  ]
+}

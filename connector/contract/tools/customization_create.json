@@ -1,0 +1,16 @@
+{
+  "given": "No customizations. Placeholders: <work> is the work folder (~/.monet).",
+  "exchanges": [
+    {
+      "request": {
+        "method": "POST",
+        "path": "/v1/tools/customization_create",
+        "body": { "id": "contract-create", "name": "Contract create", "compose": false }
+      },
+      "answer": {
+        "status": 200,
+        "body": { "id": "contract-create", "path": "<work>/customizations/contract-create" }
+      }
+    }
+  ]
+}

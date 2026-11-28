@@ -1,0 +1,27 @@
+{
+  "given": "A source folder contract-list made by customization_create (name \"Contract list\"), never applied. Placeholders: <work> is the work folder (~/.monet).",
+  "exchanges": [
+    {
+      "request": { "method": "POST", "path": "/v1/tools/customization_list", "body": {} },
+      "answer": {
+        "status": 200,
+        "body": {
+          "customizations": [
+            {
+              "id": "contract-list",
+              "name": null,
+              "state": "not applied",
+              "sourcePath": "<work>/customizations/contract-list",
+              "contributions": [],
+              "onInOtherIdes": [],
+              "lastJob": null,
+              "lastReport": null,
+              "changedSinceApply": false,
+              "note": null
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

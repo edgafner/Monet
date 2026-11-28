@@ -142,6 +142,23 @@ intellijPlatform {
     buildSearchableOptions = false
 }
 
+// ---- Contract files for the root light tests ------------------------------------------------------------------------------
+// ContractReplayTest (a root light test) reads connector/contract through the system property monet.contractDir, as the
+// backend's SigningTest does; the provider declares the folder as an input.
+abstract class MonetContractDirArgument : CommandLineArgumentProvider {
+    @get:InputDirectory
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val dir: DirectoryProperty
+
+    override fun asArguments(): Iterable<String> = listOf("-Dmonet.contractDir=${dir.get().asFile.absolutePath}")
+}
+
+tasks.test {
+    jvmArgumentProviders += objects.newInstance<MonetContractDirArgument>().apply {
+        dir.set(layout.projectDirectory.dir("connector/contract"))
+    }
+}
+
 // ---- Tier b: the `uiTest` task ------------------------------------------------------------------------------------
 // Hands the UI-test JVM its inputs as system properties. Typed providers keep everything lazy and configuration-cache safe:
 // the zip is a real task input that infers the buildPlugin dependency (no dependsOn to drift, no glob that could pick a stale
