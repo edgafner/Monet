@@ -70,6 +70,21 @@ interface PlatformGateway {
   /** Plugin ids this gateway staged for the next restart. */
   fun stagedByUs(): List<String>
 
+  /**
+   * Takes back every install that the IDE's startup action script would do at the next start for the customization [pluginId]:
+   * the copy (or unzip) commands whose source or target is its `monet-<hash12>.jar`. Every other command (another plugin's,
+   * or a delete) is left as it is. [pluginId] also leaves [stagedByUs]. Returns whether a command was removed.
+   *
+   * @throws java.io.IOException when the action script cannot be read or written
+   */
+  fun unstage(pluginId: String): Boolean
+
+  /**
+   * Deletes `pluginsDir()/monet-<hash12>.jar` of the customization [pluginId] when no version of it is loaded (also one loaded but
+   * disabled on disk). False, deleting nothing, when it is loaded or there is no such file. Nothing else is touched.
+   */
+  fun deleteUnloadedJar(pluginId: String): Boolean
+
   /** `pluginsDir()/monet-<hash12>.jar` for [pluginId] if that file exists, loaded or not. */
   fun installedJar(pluginId: String): Path?
 

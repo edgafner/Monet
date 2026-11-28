@@ -40,17 +40,22 @@ private val LOG = logger<Lifecycle>()
  *   otherwise the report names the IDEs that still use it. The source is never deleted.
  *
  * Taking a customization out mirrors the pipeline's steps 4 and 5: its windows are closed and the IDE must be quiet (both
- * bounded by [quietWait]), its tool windows are hidden, then it is uninstalled. The uninstall is bounded by [quietWait] too
- * (nothing is installed after it, so a timeout loses nothing): after a timeout, and after a cancellation, the IDE's state is read
- * again ([PlatformGateway.loaded], [PlatformGateway.installedJar]) and the result follows what is found, never what was assumed.
+ * bounded by [quietWait]; after a timeout the IDE's state is read again and reported), its tool windows are hidden, then it is
+ * uninstalled. As in the pipeline, the hide and the uninstall are not time-bounded: the quiet check has just passed, and the
+ * platform's uninstall is not cancellable, so a timeout would only leave a state nobody knows. After a cancellation the IDE's
+ * state is read again ([PlatformGateway.loaded], [PlatformGateway.installedJar]) and the record follows what is found.
  * A customization the IDE found disabled at startup ([PlatformGateway.inPluginSetNotLoaded]) is never uninstalled live.
  *
- * Crash marks: the pending and in-flight marks of the id are cleared before the uninstall, so an exit at any point after it never
- * leaves a build for startup to install. `wanted` is written off only after the uninstall: an exit in between leaves a record
- * that is wanted, was installed and is now missing, which the startup check turns off (spec 6.6), the same end state.
+ * Crash marks: before the uninstall, the pending and in-flight marks of the id are cleared and the IDE's own staged install of
+ * it is taken back ([PlatformGateway.unstage]), so an exit at any point after it never leaves a build for the next start to
+ * install. `wanted` is written off only after the uninstall: an exit in between leaves a record that is wanted, was installed and
+ * is now missing, which the startup check turns off (spec 6.6), the same end state.
+ *
+ * Remove also deletes a jar of the id that is installed but not loaded ([PlatformGateway.deleteUnloadedJar]): one the IDE found
+ * disabled at startup, or one left when the uninstall found nothing to unload.
  *
  * @param clock the time in the trash folder's name (UTC, `yyyyMMdd'T'HHmmss`)
- * @param quietWait the bound of each IDE call before and including the uninstall (spec: the quiet-IDE wait, 10 s)
+ * @param quietWait the bound of each IDE call before the hide and the uninstall (spec: the quiet-IDE wait, 10 s)
  */
 class Lifecycle(
   private val gw: PlatformGateway,
@@ -127,6 +132,9 @@ class Lifecycle(
     val name = record?.name
     val taken = takeOut(id, name)
     if (taken is TakeOut.Stopped) return taken.report
+    // Nothing of it is loaded, but a jar may be there: one the IDE found disabled at startup, or one the uninstall did not know.
+    val jarDeleted = (taken is TakeOut.SwitchedOffAtStartup || (taken is TakeOut.Gone && taken.result != UninstallResult.UNINSTALLED)) &&
+                     gw.deleteUnloadedJar(id.pluginId)
 
     // Off first, then the store, then the record: an exit in between leaves a record that is off (shown as "needs Apply" once
     // its build is gone), never a build without a record that a later check could take for something to install.
@@ -137,7 +145,8 @@ class Lifecycle(
 
     val ide = when (taken) {
       is TakeOut.NeedsRestart -> "the IDE removes the running version at the next start"
-      is TakeOut.SwitchedOffAtStartup -> "it was $SWITCHED_OFF; its jar stays there until you uninstall it on the Plugins page"
+      is TakeOut.SwitchedOffAtStartup ->
+        if (jarDeleted) "it was $SWITCHED_OFF; its jar is deleted" else "it was $SWITCHED_OFF; its jar stays until you uninstall it on the Plugins page"
       else -> "removed from this IDE"
     }
     val others = ideState.othersHaving(id.value)
@@ -184,10 +193,11 @@ class Lifecycle(
 
     // Not bounded (the quiet check has just passed): losing the token would leave its windows hidden for good.
     val token = if (gw.loaded(pluginId) != null) ui.hideAndClose(pluginId, recordedToolWindows(id)) else null
-    // Before the uninstall: an exit from here on must not leave a build for startup to install.
+    // Before the uninstall: an exit from here on must not leave a build for the next start to install.
     clearMarks(id)
+    // Not bounded either: the platform's uninstall runs to the end once it started, so a timeout would only hide what it did.
     val result = try {
-      withTimeoutOrNull(quietWait) { gw.uninstall(pluginId) }
+      gw.uninstall(pluginId)
     }
     catch (e: Exception) {
       if (e is CancellationException || e is ProcessCanceledException) {
@@ -200,17 +210,6 @@ class Lifecycle(
       throw e
     }
 
-    if (result == null) {
-      // Timed out. The uninstall is not cancellable once on the EDT, so it may have happened anyway: look.
-      val now = observe(pluginId)
-      if (now.loadedVersion == null && !now.jarInstalled) {
-        ui.afterUninstall(pluginId)
-        return TakeOut.Gone(UninstallResult.UNINSTALLED)
-      }
-      token?.let { t -> withTimeoutOrNull(quietWait) { ui.restore(t) } }
-      noteWhatIsThere(id)
-      return TakeOut.Stopped(busy(id, name, before, "the uninstall"))
-    }
     ui.afterUninstall(pluginId)
     if (result == UninstallResult.NEEDS_RESTART) {
       // Still loaded until the next start: its windows come back meanwhile.
@@ -261,9 +260,17 @@ class Lifecycle(
     return Report(Outcome.BLOCKED, id.value, "blocked: the IDE is busy ($what did not answer within $quietWait); $state", name)
   }
 
+  /** Our pending and in-flight marks, then the IDE's own staged install of it: nothing of it is installed at the next start. */
   private fun clearMarks(id: CustomizationId) {
     applied.clearPending(id)
     applied.clearInFlight(id)
+    try {
+      gw.unstage(id.pluginId)
+    }
+    catch (e: IOException) {
+      // The disable or remove itself goes on; at worst the next start installs the staged build, and the startup check sees it.
+      LOG.warn("cannot take back the staged install of $id", e)
+    }
   }
 
   /** `wanted` off and `lastSeenInstalled` from the IDE, then this IDE's state file. */

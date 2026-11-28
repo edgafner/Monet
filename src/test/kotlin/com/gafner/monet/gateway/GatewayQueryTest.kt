@@ -11,6 +11,8 @@ import com.intellij.ide.plugins.PluginInstaller
 import com.intellij.ide.plugins.PluginManagerCore
 import com.intellij.ide.plugins.PluginXmlPathResolver
 import com.intellij.ide.plugins.loadDescriptor
+import com.intellij.ide.startup.StartupActionScriptManager
+import com.intellij.openapi.application.PathManager
 import com.intellij.openapi.extensions.PluginId
 import com.intellij.openapi.updateSettings.impl.PluginUpdateSourceService
 import com.intellij.openapi.util.registry.Registry
@@ -87,6 +89,26 @@ class GatewayQueryTest : MonetLightTestCase() {
       PluginInstaller.installAfterRestart(otherDescriptor, other, null, false) // not through our gateway
       assertTrue(gw.stagedByUs().isEmpty())
       assertIs<Preflight.RestartNeeded>(gw.preflight(v1, null))
+    }
+  }
+
+  /** Disable and remove take back an install staged for the next restart; another plugin's command stays. */
+  fun testUnstageRemovesOnlyThatCustomizationsInstall() {
+    run {
+      val script = PathManager.getStartupScriptDir().resolve(StartupActionScriptManager.ACTION_SCRIPT_FILE)
+      gw.stageForRestart(v2, ID)
+      val otherDescriptor = loadDescriptor(other, false, PluginXmlPathResolver.DEFAULT_PATH_RESOLVER)!!
+      PluginInstaller.installAfterRestart(otherDescriptor, other, null, false) // not through our gateway
+      val ours = v2.fileName.toString()
+      val before = StartupActionScriptManager.loadActionScript(script)
+      assertTrue(before.toString(), before.any { ours in it.toString() })
+      assertTrue(gw.unstage(ID))
+      val after = StartupActionScriptManager.loadActionScript(script)
+      assertFalse(after.toString(), after.any { ours in it.toString() })
+      assertEquals(after.toString(), before.filterNot { ours in it.toString() }.map { it.toString() }, after.map { it.toString() })
+      assertTrue(after.toString(), after.any { other.fileName.toString() in it.toString() })
+      assertTrue(gw.stagedByUs().isEmpty())
+      assertFalse(gw.unstage(ID))
     }
   }
 

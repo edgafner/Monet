@@ -39,6 +39,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.nio.file.Files
+import java.nio.file.InvalidPathException
 import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
@@ -158,6 +159,30 @@ class Platform263Gateway : PlatformGateway {
   }
 
   override fun stagedByUs(): List<String> = synchronized(staged) { staged.toList() }
+
+  override fun unstage(pluginId: String): Boolean {
+    val hash12 = requireNotNull(customizationOrNull(pluginId)) { "not a customization id: $pluginId" }
+    val name = jarName(hash12)
+    val script = PathManager.getStartupScriptDir().resolve(StartupActionScriptManager.ACTION_SCRIPT_FILE)
+    // The platform's own writers (addActionCommand and friends) are static synchronized on the class: same lock, no lost command.
+    val removed = synchronized(StartupActionScriptManager::class.java) {
+      if (!Files.isRegularFile(script)) return@synchronized false
+      val commands = StartupActionScriptManager.loadActionScript(script)
+      val kept = commands.filterNot { installsJarNamed(it, name) }
+      if (kept.size == commands.size) return@synchronized false
+      if (kept.isEmpty()) Files.deleteIfExists(script) else StartupActionScriptManager.saveActionScript(kept, script)
+      true
+    }
+    synchronized(staged) { staged -= pluginId }
+    return removed
+  }
+
+  override fun deleteUnloadedJar(pluginId: String): Boolean {
+    requireCustomization(pluginId)
+    if (isLoadedAtAll(pluginId)) return false
+    val jar = installedJar(pluginId) ?: return false
+    return Files.deleteIfExists(jar)
+  }
 
   override fun installedJar(pluginId: String): Path? {
     val hash12 = customizationOrNull(pluginId) ?: return null
@@ -366,6 +391,28 @@ class Platform263Gateway : PlatformGateway {
     }
     return actions + toolWindows
   }
+
+  /**
+   * Whether [command] copies or unzips a file named [name], by its source or its target. Only `getSource()` is public; the target
+   * is read from `toString()`, which in 263 is `copy[<source>,<target>]` / `unzip[<source>,<target>]` (the part after the last comma).
+   */
+  private fun installsJarNamed(command: StartupActionScriptManager.ActionCommand, name: String): Boolean {
+    val source = when (command) {
+      is StartupActionScriptManager.CopyCommand -> command.source
+      is StartupActionScriptManager.UnzipCommand -> command.source
+      else -> return false
+    }
+    val target = command.toString().removeSuffix("]").substringAfterLast(',', missingDelimiterValue = "")
+    return fileNameOf(source) == name || fileNameOf(target) == name
+  }
+
+  private fun fileNameOf(path: String): String? =
+    try {
+      if (path.isBlank()) null else Path.of(path.trim()).fileName?.toString()
+    }
+    catch (_: InvalidPathException) {
+      null
+    }
 
   /** Why the IDE's startup action script makes a restart pending, or null when it has no commands. */
   private fun pendingStartupActions(): String? {

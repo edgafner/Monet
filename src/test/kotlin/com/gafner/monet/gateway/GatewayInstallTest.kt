@@ -163,6 +163,20 @@ class GatewayInstallTest : MonetLightTestCase() {
     }
   }
 
+  /** Remove deletes a jar of the id that is not loaded; a loaded one is refused. */
+  fun testDeleteUnloadedJarRefusesLoadedAndDeletesUnloaded() {
+    run {
+      assertEquals(InstallResult.Loaded, gw.installAndLoad(v1))
+      assertFalse(gw.deleteUnloadedJar(ID))
+      assertNotNull(gw.installedJar(ID))
+      assertEquals(UninstallResult.UNINSTALLED, gw.uninstall(ID))
+      copyIntoPluginsDir(v2)
+      assertTrue(gw.deleteUnloadedJar(ID))
+      assertNull(gw.installedJar(ID))
+      assertFalse(gw.deleteUnloadedJar(ID))
+    }
+  }
+
   private fun callV(): String = gw.classLoaderOf(ID)!!.loadClass("t.V").getMethod("v").invoke(null) as String
 
   private fun copyIntoPluginsDir(jar: Path) {

@@ -1,5 +1,6 @@
 package com.gafner.monet.engine
 
+import com.gafner.monet.gateway.Preflight
 import com.gafner.monet.gateway.UninstallResult
 import com.gafner.monet.snapshot.SnapshotCopier
 import com.gafner.monet.store.AppliedStore
@@ -162,6 +163,76 @@ class LifecycleTest {
   @Test fun ideStateFileTracksOnIds() = t {
     apply(); assertEquals(setOf("health-panel"), ownStateFileIds())
     lc.disable(id); assertEquals(emptySet(), ownStateFileIds())
+  }
+
+  @Test fun disableTakesBackStagedInstall() = t {
+    apply()
+    // A later apply that needed a restart: our pending mark and the IDE's staged install.
+    gw.preflight = Preflight.RestartNeeded(emptyList(), "x")
+    sourceDir.resolve("src/A.kt").appendText("//v2")
+    assertEquals(Outcome.RESTART_NEEDED, pipeline.apply(id).outcome)
+    assertEquals(listOf(id.pluginId), gw.stagedByUs()); assertEquals(1, applied.pending().size)
+    gw.preflight = Preflight.Clear
+    lc.disable(id)
+    assertTrue("unstage:${id.pluginId}" in gw.calls); assertTrue(gw.stagedByUs().isEmpty()); assertTrue(applied.pending().isEmpty())
+    // Taken back before the uninstall: an exit after it leaves nothing to install.
+    assertTrue(gw.calls.indexOf("unstage:${id.pluginId}") < gw.calls.indexOf("uninstall:${id.pluginId}"))
+  }
+
+  @Test fun removeTakesBackStagedInstall() = t {
+    apply()
+    gw.stageForRestart(applied.currentJar(id)!!, id.pluginId)
+    lc.remove(id, false)
+    assertTrue("unstage:${id.pluginId}" in gw.calls); assertTrue(gw.stagedByUs().isEmpty())
+  }
+
+  @Test fun removeDeletesJarTheIdeFoundDisabledAtStartup() = t {
+    apply()
+    // As after a restart with the id switched off: its jar is in the plugins folder, nothing is loaded.
+    gw.uninstall(id.pluginId); gw.disabledIds += id.pluginId
+    gw.installAndLoad(applied.currentJar(id)!!); gw.inPluginSetNotLoaded += id.pluginId
+    assertNotNull(gw.installedJar(id.pluginId))
+    val swapsBefore = gw.swapCalls.size
+    val r = lc.remove(id, false)
+    assertEquals(Outcome.REMOVED, r.outcome); assertNull(gw.installedJar(id.pluginId)); assertContains(r.message, "its jar is deleted")
+    assertEquals(swapsBefore, gw.swapCalls.size) // never uninstalled live
+  }
+
+  @Test fun removeDeletesLeftoverJarWhenUninstallFoundNothing() = t {
+    apply(); gw.uninstallResult = UninstallResult.NOT_INSTALLED
+    lc.remove(id, false)
+    assertTrue("deleteUnloadedJar:${id.pluginId}" in gw.calls); assertNull(gw.installedJar(id.pluginId))
+  }
+
+  @Test fun disableWhileBlockedChangesNothing() = t {
+    apply()
+    ui.quiet = QuietResult.Blocked("Settings")
+    val r = lc.disable(id)
+    assertEquals(Outcome.BLOCKED, r.outcome); assertContains(r.message, "Settings")
+    assertTrue(records.get(id)!!.wanted); assertNotNull(gw.loaded(id.pluginId)); assertEquals(listOf("install"), gw.swapCalls)
+    assertEquals(setOf("health-panel"), ownStateFileIds()); assertFalse("hideAndClose" in ui.calls) // the first apply hid nothing
+  }
+
+  @Test fun disableWhenUnloadNeedsRestart() = t {
+    apply(); gw.uninstallResult = UninstallResult.NEEDS_RESTART
+    val r = lc.disable(id)
+    assertEquals(Outcome.RESTART_NEEDED, r.outcome); assertFalse(records.get(id)!!.wanted)
+    // Still loaded until the restart: its windows come back; nothing is staged to install it again.
+    assertEquals("uninstall", gw.swapCalls.last()); assertEquals(listOf("afterUninstall", "restore"), ui.calls.takeLast(2))
+    assertTrue(applied.pending().isEmpty()); assertTrue(gw.stagedByUs().isEmpty())
+  }
+
+  @Test fun enableWhenAlreadyOnSwapsNothing() = t {
+    apply()
+    val r = lc.enable(id)
+    assertEquals(Outcome.ENABLED, r.outcome); assertContains(r.message, "already on"); assertEquals(listOf("install"), gw.swapCalls)
+  }
+
+  @Test fun twoRemovesInTheSameSecondGetDistinctTrashFolders() = t {
+    apply(); lc.remove(id, false)
+    create(); apply(); lc.remove(id, false)
+    val names = paths.trash.listDirectoryEntries().map { it.name }.sorted()
+    assertEquals(listOf("health-panel-20261128T101530", "health-panel-20261128T101530-2"), names)
   }
 
   private companion object {

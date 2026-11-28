@@ -172,6 +172,18 @@ class FakePlatformGateway(private val pluginsDir: Path, private val log: Mutable
 
   override fun stagedByUs(): List<String> = staged.toList()
 
+  /** Takes [pluginId] off the staged list; true when it was on it. */
+  override fun unstage(pluginId: String): Boolean {
+    record("unstage", pluginId)
+    return staged.remove(pluginId)
+  }
+
+  override fun deleteUnloadedJar(pluginId: String): Boolean {
+    record("deleteUnloadedJar", pluginId)
+    if (pluginId in loadedPlugins) return false
+    return Files.deleteIfExists(jarPath(pluginId))
+  }
+
   override fun installedJar(pluginId: String): Path? {
     record("installedJar", pluginId)
     return jarPath(pluginId).takeIf { Files.isRegularFile(it) }
