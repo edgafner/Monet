@@ -21,3 +21,12 @@ dependencies {
     }
     testImplementation(libs.kotlin.serialization.json.jvm)
 }
+
+// The shared signing test vectors (connector/contract) reach the tests as the system property monet.contractDir; the provider declares them as an input.
+class ContractDirProvider(@get:InputDirectory @get:PathSensitive(PathSensitivity.RELATIVE) val dir: Provider<Directory>) : CommandLineArgumentProvider {
+  override fun asArguments(): Iterable<String> = listOf("-Dmonet.contractDir=${dir.get().asFile.absolutePath}")
+}
+
+tasks.test {
+  jvmArgumentProviders += ContractDirProvider(rootProject.layout.projectDirectory.dir("connector/contract").let { d -> provider { d } })
+}

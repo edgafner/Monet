@@ -1,0 +1,12 @@
+{
+  "token": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "nonce": "6e6f6e63652d30303031",
+  "time": 1790000000000,
+  "method": "POST",
+  "path": "/v1/state",
+  "body": "{\"query\":\"hello\"}",
+  "requestMac": "2e7d322789748183d3a253dca643d8dee6d6bccbb65dd9ead4444896c772bd6c",
+  "status": 200,
+  "responseBody": "{\"ok\":true}",
+  "responseMac": "c7634917afee2a6d9624b96f58178460ae4256280bd12863df3ac285f6cdc748"
+}
