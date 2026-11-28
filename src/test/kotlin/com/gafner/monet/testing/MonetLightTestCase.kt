@@ -16,12 +16,16 @@ import com.intellij.openapi.extensions.PluginId
 import com.intellij.testFramework.common.timeoutRunBlocking
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.delay
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.io.path.ExperimentalPathApi
 import kotlin.io.path.deleteRecursively
 import kotlin.io.path.exists
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeSource
 
 /**
  * Base of every platform light test that needs our plugin. Tier a, run with `./gradlew :test`.
@@ -32,7 +36,7 @@ import kotlin.time.Duration.Companion.seconds
  * - Paths are rooted in [tmpHome], never in the real `~/.monet` or the real private folder.
  * - Every plugin id a test installs goes into [testPluginIds], so [tearDown] can unload it.
  *
- * Later tasks extend it (waiting helpers).
+ * Later tasks extend it.
  */
 @OptIn(ExperimentalPathApi::class)
 abstract class MonetLightTestCase : BasePlatformTestCase() {
@@ -81,6 +85,23 @@ abstract class MonetLightTestCase : BasePlatformTestCase() {
   protected fun run(body: suspend CoroutineScope.() -> Unit) {
     timeoutRunBlocking(60.seconds) { body() }
   }
+
+  /** Polls [cond] every 50 ms; fails the test when it is still false after [max]. */
+  protected suspend fun waitUntil(max: Duration, cond: () -> Boolean) {
+    val deadline = TimeSource.Monotonic.markNow() + max
+    while (!cond()) {
+      if (deadline.hasPassedNow()) fail("condition still false after $max")
+      delay(50.milliseconds)
+    }
+  }
+
+  /** Whether a live process below this test JVM has `K2JVMCompiler` on its command line (the compiler Task 10 starts). */
+  protected fun childJavaWithK2JVMCompilerAlive(): Boolean =
+    ProcessHandle.current().descendants().anyMatch { process ->
+      val info = process.info()
+      process.isAlive && (info.commandLine().orElse("") + " " + info.arguments().orElse(emptyArray()).joinToString(" "))
+        .contains("K2JVMCompiler")
+    }
 
   /**
    * Fails unless the plugins folder the IDE installs into is the test sandbox's: IJPGP's
