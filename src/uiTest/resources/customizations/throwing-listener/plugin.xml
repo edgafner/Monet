@@ -1,0 +1,9 @@
+<idea-plugin>
+  <name>UI test throwing load</name>
+  <dependencies>
+    <plugin id="com.intellij.modules.platform"/>
+  </dependencies>
+  <actions>
+    <action id="monet.uitest.throws.say" class="uitest.tl.Say" text="Monet UI Test Say"/>
+  </actions>
+</idea-plugin>
