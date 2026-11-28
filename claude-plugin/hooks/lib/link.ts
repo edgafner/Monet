@@ -104,7 +104,8 @@ export class Link {
   }
 }
 
-export type VersionCheck = { fits: boolean; olderHalf?: 'IDE plugin' | 'Claude plugin'; text: string }
+/** `waiting`: the versions fit, and the link still waits for the person to allow it in the IDE. */
+export type VersionCheck = { fits: boolean; waiting?: true; olderHalf?: 'IDE plugin' | 'Claude plugin'; text: string }
 
 /**
  * The session's first request (spec §7.4): `POST /v1/state` with our versions. On a mismatch says which half is older and the
@@ -118,7 +119,7 @@ export async function checkVersions(link: Link, ours: { protocol: number; plugin
   if (status !== 200 || typeof a.protocol !== 'number') return { fits: false, text: `Monet: ${ideName} gave no link state (status ${status}).` }
   const theirs = { protocol: a.protocol }
   if (versionFits(ours, theirs)) {
-    if (a.link === 'waiting for approval in the IDE') return { fits: true, text: linkOffText('waiting', ideName) }
+    if (a.link === 'waiting for approval in the IDE') return { fits: true, waiting: true, text: linkOffText('waiting', ideName) }
     return { fits: true, text: `Monet: linked to ${typeof ide?.version === 'string' ? `${ideName} ${ide.version}` : ideLabel(link.run)}.` }
   }
   const said = a.olderHalf === 'IDE plugin' || a.olderHalf === 'Claude plugin' ? a.olderHalf : undefined

@@ -6,8 +6,9 @@ export function claudeVersionOk(v: string): boolean {
   const m = /^\s*(\d+)\.(\d+)\.(\d+)/.exec(v)
   if (!m) return false
   const got = [Number(m[1]), Number(m[2]), Number(m[3])]
-  for (let i = 0; i < 3; i++) {
-    if (got[i] !== MIN_CLAUDE_VERSION[i]) return got[i] > MIN_CLAUDE_VERSION[i]
+  for (const [i, want] of MIN_CLAUDE_VERSION.entries()) {
+    const have = got[i] ?? 0
+    if (have !== want) return have > want
   }
   return true
 }

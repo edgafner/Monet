@@ -37,8 +37,8 @@ export async function hmacSha256Hex(io: Io, key: Uint8Array, data: string): Prom
   const inner = new Uint8Array(BLOCK)
   const outer = new Uint8Array(BLOCK)
   for (let i = 0; i < BLOCK; i++) {
-    inner[i] = k[i] ^ 0x36
-    outer[i] = k[i] ^ 0x5c
+    inner[i] = (k[i] ?? 0) ^ 0x36
+    outer[i] = (k[i] ?? 0) ^ 0x5c
   }
   const innerHash = await io.sha256(concat(inner, UTF8.encode(data)))
   return bytesToHex(await io.sha256(concat(outer, innerHash)))

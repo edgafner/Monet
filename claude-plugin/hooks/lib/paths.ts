@@ -5,12 +5,13 @@ export type OsFamily = 'mac' | 'linux' | 'windows'
 
 /**
  * The family of an OS name as `uname -s` (`Darwin`, `Linux`), node (`darwin`, `linux`, `win32`) or Java's `os.name` (`Mac OS X`,
- * `Linux`, `Windows 11`) spells it, case-insensitively: `darwin…`/`mac…` → mac, `win…` → windows, anything else → linux.
+ * `Linux`, `Windows 11`) spells it, case-insensitively: `darwin…`/`mac…` → mac, `win…` → windows, anything else → linux. On
+ * Windows a `uname` from Git Bash, MSYS2 or Cygwin says `MINGW64_NT-10.0…`, `MSYS_NT-…` or `CYGWIN_NT-…`: windows too.
  */
 export function osFamily(name: string): OsFamily {
   const n = name.trim().toLowerCase()
   if (n.startsWith('darwin') || n.startsWith('mac')) return 'mac'
-  if (n.startsWith('win')) return 'windows'
+  if (n.startsWith('win') || n.startsWith('mingw') || n.startsWith('msys') || n.startsWith('cygwin')) return 'windows'
   return 'linux'
 }
 
@@ -18,7 +19,7 @@ function sepOf(os: OsFamily): string {
   return os === 'windows' ? '\\' : '/'
 }
 
-function isSep(c: string, os: OsFamily): boolean {
+function isSep(c: string | undefined, os: OsFamily): boolean {
   return c === '/' || (os === 'windows' && c === '\\')
 }
 

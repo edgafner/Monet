@@ -101,6 +101,7 @@ export async function pickIde(io: Io, runs: RunInfo[], sessionDir: string, os: O
   }
   const candidates = [...newestFirst(open), ...newestFirst(others)]
   const chosen = candidates[0]
+  if (chosen === undefined) return { candidates, reason: 'no IDE with the Monet plugin is running' }
   const reason = open.length === 1
     ? `${ideLabel(chosen)} has this folder open`
     : open.length > 1

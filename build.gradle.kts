@@ -260,6 +260,9 @@ val connectorTest = tasks.register<Exec>("connectorTest") {
     // The specs replay the contract files and check them against tools.json (Task 20).
     inputs.dir(connectorDir.dir("contract"))
     inputs.file(layout.projectDirectory.file("claude-plugin/tools.json"))
+    // readme.spec.ts compares the README's call and host lists with the checked-in validate output (Task 21).
+    inputs.file(connectorDir.file("validate-snapshot.txt"))
+    inputs.file(layout.projectDirectory.file("claude-plugin/README.md"))
     outputs.dir(layout.buildDirectory.dir("test-results/connector"))
     // Locals, not the script-level vals: a doFirst that reaches for a script property cannot be stored by the configuration cache.
     val resultsDir = layout.buildDirectory.dir("test-results/connector")
@@ -276,13 +279,15 @@ val connectorTest = tasks.register<Exec>("connectorTest") {
 }
 
 val connectorTypecheck = tasks.register<Exec>("connectorTypecheck") {
-    description = "Type-checks claude-plugin/hooks/lib and the connector specs (tsc, no emit)."
+    description = "Type-checks claude-plugin/hooks (the mod and its lib) and the connector specs (tsc, no emit)."
     group = "verification"
     dependsOn(connectorNpmCi)
     workingDir = connectorDir.asFile
     inputs.dir(connectorDir.dir("tests"))
     inputs.dir(layout.projectDirectory.dir("claude-plugin/hooks"))
     inputs.file(connectorDir.file("tsconfig.json"))
+    // The mod (register.tsx and its test) is checked against the committed mods API types.
+    inputs.dir(layout.projectDirectory.dir("claude-plugin/.claude-plugin/types"))
     commandLine(nodeCommand("npx", "tsc", "-p", "."))
     // Nothing is emitted: a marker output lets Gradle skip the task when its inputs have not changed.
     val marker = layout.buildDirectory.file("tmp/connectorTypecheck.ok")

@@ -1,5 +1,5 @@
 import { describe, test } from 'node:test'; import assert from 'node:assert/strict'
-import { readdirSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import { checkVersions, Link, LinkError } from '../../claude-plugin/hooks/lib/link.ts'
 import { ANSWER_PATH_KEYS, callTool } from '../../claude-plugin/hooks/lib/wait.ts'
 import { CONTRACT_DIR, fakeIde, fakeIo, nodeResponseMac, OTHER_TOKEN_HEX, readJson, runInfo, TOKEN_HEX, TOOLS_JSON, WORK_FOLDER, type FakeHandler, type FakeIo } from './fake-io.ts'
@@ -218,6 +218,12 @@ describe('link', () => {
     const perTool = files.filter((f) => f.name.startsWith('tools/'))
     assert.equal(perTool.length, toolNames.length, 'one contract file per tool in tools.json')
     assert.deepEqual(perTool.map((f) => f.name.slice('tools/'.length, -'.json'.length)).sort(), toolNames)
+    // The mod test (claude-plugin/hooks/register.test.tsx; the kit has no file system) carries copies of the signing token and
+    // the tool names, in tools.json's order: they must not drift.
+    const modTest = readFileSync(new URL('../../claude-plugin/hooks/register.test.tsx', import.meta.url), 'utf8')
+    assert.ok(modTest.includes(`const TOKEN = '${readJson(new URL('signing.json', CONTRACT_DIR)).token}'`), 'register.test.tsx carries the signing.json token')
+    const names = /const TOOL_NAMES = (\[[^\]]*\])/.exec(modTest)?.[1] ?? assert.fail('register.test.tsx has no TOOL_NAMES')
+    assert.deepEqual(JSON.parse(names.replace(/'/g, '"')), readJson(TOOLS_JSON).tools.map((t: any) => t.name), 'register.test.tsx TOOL_NAMES = tools.json')
     // The connector checks answer paths under ANSWER_PATH_KEYS only: no recorded answer may carry a path under any other key.
     const looksLikePath = (v: string) => v.startsWith('/') || v.startsWith('<work>') || v.startsWith('~/') || /^[A-Za-z]:[\\/]/.test(v)
     const pathKeys = new Set<string>()

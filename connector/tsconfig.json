@@ -8,7 +8,18 @@
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
     "types": ["node"],
-    "skipLibCheck": true
+    "skipLibCheck": true,
+    "jsx": "react",
+    "jsxFactory": "h",
+    "jsxFragmentFactory": "Fragment"
   },
-  "include": ["../claude-plugin/hooks/lib/**/*.ts", "tests/**/*.ts"]
+  "include": [
+    "../claude-plugin/hooks/lib/**/*.ts",
+    "../claude-plugin/hooks/register.tsx",
+    "../claude-plugin/hooks/register.test.tsx",
+    "../claude-plugin/.claude-plugin/types/claude-code/index.d.ts",
+    "../claude-plugin/.claude-plugin/types/claude-code-tools/index.d.ts",
+    "../claude-plugin/.claude-plugin/types/claude-code-mcp/index.d.ts",
+    "tests/**/*.ts"
+  ]
 }

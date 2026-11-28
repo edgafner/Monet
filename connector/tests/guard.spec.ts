@@ -2,7 +2,7 @@ import { describe, test, after } from 'node:test'; import assert from 'node:asse
 import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { guardedPaths } from '../../claude-plugin/hooks/lib/guard.ts'
+import { guardTarget, guardedPaths } from '../../claude-plugin/hooks/lib/guard.ts'
 import { isInPrivateFolder, type OsFamily } from '../../claude-plugin/hooks/lib/paths.ts'
 import { FakeIo, fakeIo } from './fake-io.ts'
 import type { IoStat } from '../../claude-plugin/hooks/lib/io.ts'
@@ -70,5 +70,21 @@ describe('guard', () => {
       assert.deepEqual(hits, [true], JSON.stringify(input))
     }
     assert.deepEqual(await Promise.all(guardedPaths({ path: outside, file_path: join(outside, 'a.kt') }).map((p) => inPriv(p))), [false, false])
+
+    // The path the mod judges for a raw value: `~` under home, a relative path under the session folder, absolute as given.
+    assert.equal(guardTarget('~', '/h', '/p', 'mac'), '/h')
+    assert.equal(guardTarget('~/Library/x', '/h', '/p', 'mac'), '/h/Library/x')
+    assert.equal(guardTarget('~/x', '/h/', '/p', 'linux'), '/h/x')
+    assert.equal(guardTarget('~\\x', 'C:\\Users\\u', 'C:\\p', 'windows'), 'C:\\Users\\u\\x')
+    assert.equal(guardTarget('~\\x', '/h', '/p', 'linux'), '/p/~\\x', 'a backslash is a name character off windows')
+    assert.equal(guardTarget('~other/x', '/h', '/p', 'mac'), '/p/~other/x')
+    assert.equal(guardTarget('src/a.kt', '/h', '/p', 'mac'), '/p/src/a.kt')
+    assert.equal(guardTarget('../../h/x', '/h', '/p/q', 'linux'), '/p/q/../../h/x')
+    assert.equal(guardTarget('/abs/x', '/h', '/p', 'mac'), '/abs/x')
+    assert.equal(guardTarget('C:/x', 'C:\\h', 'C:\\p', 'windows'), 'C:/x')
+    assert.equal(guardTarget('\\\\srv\\s', 'C:\\h', 'C:\\p', 'windows'), '\\\\srv\\s')
+    assert.equal(guardTarget('', '/h', '/p', 'mac'), '')
+    // Joined with a relative part, `..` is folded by the real-location check like any other path.
+    assert.equal(await inPriv(guardTarget(`../Monet/run/ide-1.json`, '/nowhere', outside, here)), true, 'relative .. into the private folder')
   })
 })

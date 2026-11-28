@@ -13,7 +13,7 @@ const here: OsFamily = process.platform === 'darwin' ? 'mac' : process.platform 
 
 describe('paths', () => {
   test('os names map to one family', () => {
-    for (const [n, f] of [['Darwin', 'mac'], ['darwin', 'mac'], ['Mac OS X', 'mac'], ['Linux', 'linux'], ['linux', 'linux'], ['win32', 'windows'], ['Windows 11', 'windows']] as const) {
+    for (const [n, f] of [['Darwin', 'mac'], ['darwin', 'mac'], ['Mac OS X', 'mac'], ['Linux', 'linux'], ['linux', 'linux'], ['win32', 'windows'], ['Windows 11', 'windows'], ['MINGW64_NT-10.0-22631', 'windows'], ['MSYS_NT-10.0', 'windows'], ['CYGWIN_NT-10.0', 'windows']] as const) {
       assert.equal(osFamily(n), f, n)
     }
     assert.equal(osFamily('FreeBSD'), 'linux')
