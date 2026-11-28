@@ -401,9 +401,12 @@ val verifyTestCounts = tasks.register("verifyTestCounts") {
         check(problems.isEmpty()) { "verifyTestCounts[$tierName] failed:\n  " + problems.joinToString("\n  ") }
     }
     // It runs its own tier's tests (a lone `verifyTestCounts -Ptier=a` must never pass on the XML of an earlier run): tier a is
-    // `check` (backend and root tests, connector tests, typecheck, version and zip checks), tier b the two UI tasks. The task names
+    // `:check` and `:backend:check` (backend and root tests, connector tests, typecheck, version and zip checks), tier b the two UI tasks. The task names
     // come from the property lazily, so this is configuration-cache safe. Without -Ptier nothing is added and the task fails.
-    dependsOn(tier.map { if (it == "a") listOf("check") else if (it == "b") listOf("uiTest", "uiTestRustRover") else emptyList() })
+    // `orElse("none")`: without -Ptier the provider still has a value, so configuration succeeds and doLast says what is missing.
+    // Tier a names the backend's check too: a task's dependency "check" is this project's alone (only the command line runs
+    // every project's), and backend/build/test-results/test is one of tier a's folders.
+    dependsOn(tier.orElse("none").map { if (it == "a") listOf(":check", ":backend:check") else if (it == "b") listOf(":uiTest", ":uiTestRustRover") else emptyList() })
     // After every test task, in case another tier's task is also requested.
     mustRunAfter(":test", ":backend:test", ":uiTest", ":uiTestRustRover", connectorTest)
 }
