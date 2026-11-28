@@ -6,7 +6,16 @@
     </dependencies>
 
     <extensions defaultExtensionNs="com.intellij">
-        <!-- The engine's balloons (LoadNotifier). -->
+        <!-- The engine's balloons (LoadNotifier), "Claude Code session linked", the Windows notice. -->
         <notificationGroup id="Monet" displayType="BALLOON"/>
+        <!-- The link question (LinkApproval): it stays until it is answered. -->
+        <notificationGroup id="Monet link" displayType="STICKY_BALLOON"/>
+        <!-- The one-time start (StartOnce) and the run file's project list. -->
+        <postStartupActivity implementation="com.gafner.monet.startup.StartOnceActivity"/>
     </extensions>
+
+    <applicationListeners>
+        <listener class="com.gafner.monet.startup.StartOnceAppListener" topic="com.intellij.ide.AppLifecycleListener"/>
+        <listener class="com.gafner.monet.link.ProjectsListener" topic="com.intellij.openapi.project.ProjectManagerListener"/>
+    </applicationListeners>
 </idea-plugin>

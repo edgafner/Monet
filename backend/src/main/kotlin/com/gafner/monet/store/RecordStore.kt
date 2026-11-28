@@ -5,6 +5,7 @@ import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.State
 import com.intellij.openapi.components.Storage
 import com.intellij.openapi.components.StoragePathMacros
+import com.intellij.openapi.components.service
 import com.intellij.util.xmlb.annotations.OptionTag
 
 /** One kind of thing a customization contributes (an action, a theme, ...) and whether it works without the rest. */
@@ -101,4 +102,8 @@ class RecordStore : SerializablePersistentStateComponent<RecordStore.State>(Stat
     set(value) {
       updateState { it.copy(linkAllowed = value) }
     }
+
+  companion object {
+    fun getInstance(): RecordStore = service()
+  }
 }

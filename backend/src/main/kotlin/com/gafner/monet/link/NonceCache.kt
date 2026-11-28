@@ -1,7 +1,11 @@
 package com.gafner.monet.link
 
-/** Remembers nonces for [ttlMillis] (120 s, twice the ±60 s time window, so a replay inside the window is always caught). Thread-safe. */
-class NonceCache(private val ttlMillis: Long = 120_000, private val clock: () -> Long = System::currentTimeMillis) {
+/**
+ * Remembers nonces for [ttlMillis] (150 s). A request is accepted while its time is within ±60 s, so the same signed request can
+ * pass the time check for up to 120 s after it was first seen (sent 60 s ahead, replayed 60 s behind); the extra 30 s keeps a
+ * nonce remembered strictly longer than that. Thread-safe.
+ */
+class NonceCache(private val ttlMillis: Long = DEFAULT_TTL_MILLIS, private val clock: () -> Long = System::currentTimeMillis) {
   private val seen = LinkedHashMap<String, Long>()
 
   /** True if [nonce] was not seen within the window (and records it); false for a repeat. */
@@ -15,5 +19,9 @@ class NonceCache(private val ttlMillis: Long = 120_000, private val clock: () ->
     if (seen.containsKey(nonce)) return false
     seen[nonce] = now
     return true
+  }
+
+  companion object {
+    const val DEFAULT_TTL_MILLIS: Long = 150_000
   }
 }
