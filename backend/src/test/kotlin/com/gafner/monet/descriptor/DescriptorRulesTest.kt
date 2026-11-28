@@ -183,8 +183,13 @@ class DescriptorRulesTest {
   fun refusesDependencyOnAnotherCustomization() {
     val p = (apply(depOn("com.gafner.monet.c.abcdef123456")) as Invalid).problems
     assertTrue(p.single().startsWith("refused: dependency on another customization"), "$p")
-    // our own plugin's id is not a customization
-    assertIs<Ok>(apply(depOn("com.gafner.monet"), ctx.copy(availablePlugins = ctx.availablePlugins + "com.gafner.monet")))
+  }
+
+  @Test
+  fun refusesDependencyOnMonetItself() {
+    // Refused even when the IDE has it (it always does): our own id is not a customization, but a customization may not need it.
+    val p = (apply(depOn("com.gafner.monet"), ctx.copy(availablePlugins = ctx.availablePlugins + "com.gafner.monet")) as Invalid).problems
+    assertEquals(listOf("refused: a customization cannot depend on Monet itself"), p)
   }
 
   @Test

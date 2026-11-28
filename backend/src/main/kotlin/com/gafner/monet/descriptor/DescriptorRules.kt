@@ -86,6 +86,8 @@ object DescriptorRules {
   private const val NAME_PREFIX = "Customization: "
   private const val XINCLUDE_NS = "http://www.w3.org/2001/XInclude"
   private const val CUSTOMIZATION_PREFIX = CustomizationId.PLUGIN_ID_PREFIX
+  /** Our own plugin's id. `com.gafner.monet.c.` (with the trailing `.c.`) is the customizations' prefix, not this. */
+  private const val MONET_PLUGIN_ID = "com.gafner.monet"
 
   /** Elements the engine writes itself; whatever Claude wrote for them is dropped without comment. */
   private val ENGINE_OWNED = setOf("id", "version", "vendor", "idea-version")
@@ -257,6 +259,8 @@ object DescriptorRules {
           when {
             pid.isEmpty() -> problems += "refused: <plugin> in <dependencies> needs an id"
             pid.startsWith(CUSTOMIZATION_PREFIX, ignoreCase = true) -> problems += "refused: dependency on another customization ($pid)"
+            // Our own plugin unloads and updates on its own; a customization tied to it would be unloaded with it.
+            pid.equals(MONET_PLUGIN_ID, ignoreCase = true) -> problems += "refused: a customization cannot depend on Monet itself"
             else -> plugins += pid
           }
         }

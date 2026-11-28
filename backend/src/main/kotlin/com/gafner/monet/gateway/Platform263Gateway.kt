@@ -176,6 +176,7 @@ class Platform263Gateway : PlatformGateway {
     val newId = newDescriptor.pluginId.idString
     requireCustomization(newId)
     replacing?.let(::requireCustomization)
+    require(replacing != null || !isLoadedAtAll(newId)) { "$newId is loaded: pass its plugin id as replacing" }
 
     // Quick checks first: anything already waiting for a restart means this swap waits for it too.
     val staged = stagedByUs()
@@ -210,7 +211,10 @@ class Platform263Gateway : PlatformGateway {
         Preflight.RestartNeeded(others.toList(), "other plugins would be loaded, unloaded or changed with it: ${others.joinToString()}")
       else -> Preflight.RestartNeeded(
         emptyList(),
-        DynamicPlugins.validateCanLoadWithoutRestart(newDescriptor) ?: "the IDE cannot load it without a restart",
+        // The old build going out is the likelier blocker when replacing; then the new one coming in.
+        replacing?.let(::reasonCannotUnload)?.let { "the installed version cannot be unloaded: $it" }
+        ?: DynamicPlugins.validateCanLoadWithoutRestart(newDescriptor)
+        ?: "the IDE cannot load it without a restart",
       )
     }
   }
@@ -232,11 +236,13 @@ class Platform263Gateway : PlatformGateway {
         if (!Files.isDirectory(lib)) emptyList() else Files.newDirectoryStream(lib, "*.jar").use { it.sorted() }
       }
 
-    // A module without jars of its own has its classes in its plugin's jars (the core's are already in).
+    // A module without jars of its own has its classes in its plugin's jars. A core module that is in neither its own class path
+    // nor the layout has no jars we can name: it is reported unresolved rather than silently left out.
     fun moduleJars(module: ContentModuleDescriptor): List<Path> =
       module.ownClassPath?.takeIf { it.isNotEmpty() }
       ?: layout.moduleJars[module.moduleId.name]
-      ?: if (module.parent.pluginId == PluginManagerCore.CORE_ID) emptyList() else mainJars(module.parent)
+      ?: if (module.parent.pluginId == PluginManagerCore.CORE_ID) emptyList<Path>().also { unresolved += module.moduleId.name }
+      else mainJars(module.parent)
 
     lateinit var addPlugin: (PluginModuleDescriptor) -> Unit
 
@@ -252,8 +258,9 @@ class Platform263Gateway : PlatformGateway {
         // A plugin alias declared by a content module (`com.intellij.modules.xml` and the like) means that module.
         is ContentModuleDescriptor -> addModule(descriptor)
         is PluginMainDescriptor ->
-          // The core (and its aliases such as com.intellij.modules.platform) adds nothing beyond the core jars.
-          if (descriptor.pluginId != PluginManagerCore.CORE_ID && visited.add(descriptor)) {
+          // The core (and its aliases such as com.intellij.modules.platform) adds nothing beyond the core jars; Monet and the
+          // customizations never add anything (a customization may not depend on them).
+          if (descriptor.pluginId != PluginManagerCore.CORE_ID && !isOurs(descriptor.pluginId.idString) && visited.add(descriptor)) {
             jars += mainJars(descriptor)
             for (module in descriptor.contentModules) {
               if (module.moduleLoadingRule == ModuleLoadingRule.EMBEDDED && pluginSet.findEnabledModule(module.moduleId) === module) {
@@ -266,13 +273,16 @@ class Platform263Gateway : PlatformGateway {
 
     for (id in declaredPlugins) {
       val descriptor = pluginSet.findEnabledPlugin(PluginId.getId(id))
-      if (descriptor == null || isDisabled(descriptor.pluginId.idString)) unresolved += id else addPlugin(descriptor)
+      if (descriptor == null || isDisabled(descriptor.pluginId.idString) || isOurs(descriptor.pluginId.idString)) unresolved += id
+      else addPlugin(descriptor)
     }
     for (name in declaredModules) {
       val module = pluginSet.findEnabledModule(PluginModuleId.getId(name, PluginModuleId.JETBRAINS_NAMESPACE))
       if (module == null || isDisabled(module.pluginId.idString)) unresolved += name else addModule(module)
     }
-    return ClasspathResult(jars.filter { Files.exists(it) }, unresolved)
+    val (present, missing) = jars.partition { Files.exists(it) }
+    if (missing.isNotEmpty()) LOG.warn("compile classpath: ${missing.size} jar(s) named by the IDE do not exist: ${missing.joinToString()}")
+    return ClasspathResult(present, unresolved.distinct())
   }
 
   override fun extensionPoint(qualifiedName: String): ExtensionPointInfo? {
@@ -418,6 +428,9 @@ class Platform263Gateway : PlatformGateway {
       val after = target.sortedResolvedDescriptors
       return ((before - after) + (after - before)).mapTo(LinkedHashSet()) { it.pluginId.idString }
     }
+
+    /** Our own plugin or a customization. */
+    fun isOurs(pluginId: String): Boolean = pluginId == OWN_PLUGIN_ID || pluginId.startsWith(CustomizationId.PLUGIN_ID_PREFIX)
 
     /** [assignUpdateSource] serves customizations and our own plugin (spec §6.5), nothing else. */
     fun requireOursOrCustomization(pluginId: String) {

@@ -16,6 +16,7 @@ import com.intellij.openapi.updateSettings.impl.PluginUpdateSourceService
 import com.intellij.openapi.util.registry.Registry
 import java.nio.file.Path
 import java.time.Instant
+import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 
 /**
@@ -25,6 +26,7 @@ import kotlin.test.assertIs
 class GatewayQueryTest : MonetLightTestCase() {
   private lateinit var jars: TestPluginJars
   private lateinit var v1: Path
+  private lateinit var v2: Path
   private lateinit var v9: Path
   private lateinit var other: Path
 
@@ -33,6 +35,7 @@ class GatewayQueryTest : MonetLightTestCase() {
     testPluginIds += listOf(ID, OTHER)
     jars = TestPluginJars(tmpHome.resolve("jars"))
     v1 = jars.customization(CID, "1", extraXml = """<actions><group id="$GROUP_ID" text="Monet query test"/></actions>""")
+    v2 = jars.customization(CID, "2", extraXml = """<actions><group id="$GROUP_ID" text="Monet query test 2"/></actions>""")
     v9 = jars.customization(CID, "9")
     other = jars.customization(OTHER_CID, "1")
   }
@@ -47,6 +50,27 @@ class GatewayQueryTest : MonetLightTestCase() {
       DisabledPluginsState.setEnabledState(setOf(PluginId.getId(OTHER)), false) // loaded but disabled on disk
       val p = gw.preflight(v1, null) as Preflight.RestartNeeded
       assertTrue(p.toString(), OTHER in p.otherPlugins)
+    }
+  }
+
+  /** The path Task 14 takes: v1 loaded, v2 (same id, same jar name, same group id) replacing it. */
+  fun testPreflightClearForReplace() {
+    run {
+      assertEquals(InstallResult.Loaded, gw.installAndLoad(v1))
+      assertEquals(Preflight.Clear, gw.preflight(v2, ID))
+      // Its id is loaded, so the caller must say it replaces it.
+      assertFailsWith<IllegalArgumentException> { gw.preflight(v2, null) }
+    }
+  }
+
+  /** Control for the replace path: our own id leaving and coming back is not "another plugin", but a disabled OTHER is. */
+  fun testReplacePreflightStillNamesAnotherPluginThatWouldChange() {
+    run {
+      assertEquals(InstallResult.Loaded, gw.installAndLoad(v1))
+      assertEquals(InstallResult.Loaded, gw.installAndLoad(other))
+      DisabledPluginsState.setEnabledState(setOf(PluginId.getId(OTHER)), false) // loaded but disabled on disk
+      val p = gw.preflight(v2, ID) as Preflight.RestartNeeded
+      assertEquals(p.toString(), listOf(OTHER), p.otherPlugins)
     }
   }
 
@@ -85,6 +109,14 @@ class GatewayQueryTest : MonetLightTestCase() {
     assertTrue(gw.composeEnabled())
     assertTrue("intellij.platform.jewel.ui" in gw.availableModuleNames())
     assertEquals("263", gw.ideBranch())
+  }
+
+  /** A customization may not depend on Monet (DescriptorRules refuses it); the classpath never carries Monet's jars either. */
+  fun testClasspathNeverHasMonetItself() {
+    val cp = gw.compileClasspath(listOf("com.gafner.monet"), emptyList())
+    assertEquals(listOf("com.gafner.monet"), cp.unresolved)
+    val ours = ourPluginPath().toAbsolutePath().normalize()
+    assertFalse(cp.jars.toString(), cp.jars.any { it.toAbsolutePath().normalize().startsWith(ours) })
   }
 
   fun testUnknownModuleIsUnresolved() {

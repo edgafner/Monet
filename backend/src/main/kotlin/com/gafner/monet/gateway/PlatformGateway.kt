@@ -8,7 +8,8 @@ import java.time.Instant
  * Everything the engine asks of the IDE's plugin machinery, in one place. The implementation for branch 263 is
  * [Platform263Gateway], the only code (with `engine/PlatformUiQuiescer.kt`) that touches `@Internal` platform calls.
  *
- * Plugin ids here are always customization ids (`com.gafner.monet.c.` + hash12), never our own plugin's.
+ * Plugin ids here are customization ids (`com.gafner.monet.c.` + hash12), never our own plugin's, except in [assignUpdateSource]
+ * and [updateSourceOf], which also serve our own plugin (`com.gafner.monet`, spec §6.5).
  */
 interface PlatformGateway {
   /** The descriptor in [jar], read with the IDE's own loader, or null when it cannot be read. */
@@ -79,6 +80,11 @@ interface PlatformGateway {
    * something, when the IDE's startup script has pending commands (anyone's), when the IDE already wants a restart, or when the
    * IDE's own check says the new plugin set cannot be reached live or would load, unload or change any other plugin. Changes
    * nothing. Not on the EDT.
+   *
+   * Contract: when a version of the same customization is loaded, [replacing] is its plugin id (the one being replaced).
+   *
+   * @throws IllegalArgumentException when the IDE cannot read the descriptor in [newJar], its id or [replacing] is not a
+   *   customization id, or its id is loaded and [replacing] is null.
    */
   suspend fun preflight(newJar: Path, replacing: String?): Preflight
 
@@ -86,11 +92,15 @@ interface PlatformGateway {
    * The compile classpath for a descriptor that declares [declaredPlugins] and [declaredModules] (spec §6.2): the IDE's core jars
    * (its boot class path), plus the jars of each declared module with its own `<dependencies>` transitively, plus each declared
    * plugin's jars and those of its embedded content modules. Nothing else from the IDE: code that uses an undeclared module must
-   * not compile. A declared id this IDE does not have enabled is in [ClasspathResult.unresolved].
+   * not compile. A declared id this IDE does not have enabled, our own plugin or a customization (never on a customization's
+   * classpath), and a module whose jars the IDE does not name are in [ClasspathResult.unresolved].
    */
   fun compileClasspath(declaredPlugins: List<String>, declaredModules: List<String>): ClasspathResult
 
-  /** The application-level extension point [qualifiedName] (`com.intellij.toolWindow`), or null when the IDE has none by that name. */
+  /**
+   * The extension point [qualifiedName] (`com.intellij.toolWindow`): application-level, else project-level (looked up in the
+   * default project), or null when the IDE has none by that name.
+   */
   fun extensionPoint(qualifiedName: String): ExtensionPointInfo?
 
   /** The errors in the IDE's error pool that the IDE attributes to [pluginId] and that were reported at or after [since]. */
