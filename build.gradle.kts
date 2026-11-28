@@ -1,4 +1,7 @@
+import java.util.Properties
 import java.util.zip.ZipFile
+import javax.xml.parsers.DocumentBuilderFactory
+import org.w3c.dom.Element
 import org.gradle.api.tasks.testing.logging.TestExceptionFormat
 import org.jetbrains.intellij.platform.gradle.TestFrameworkType
 import org.jetbrains.intellij.platform.gradle.tasks.PrepareSandboxTask
@@ -242,6 +245,9 @@ tasks.register<Test>("uiTestRustRover") {
     configureUiTest()
     systemProperty("monet.uiTest.product", "RR")
     filter { includeTestsMatching("*RustRoverCompileTest*") }
+    // One IDE at a time: with `org.gradle.parallel` both tasks in one invocation would launch their IDEs together, fight over the
+    // JMX port and trip Starter's KillOutdatedProcesses on each other (exit 143 / port 10500 in use).
+    mustRunAfter("uiTest")
 }
 
 // ---- Connector tooling (development only, never shipped) ---------------------------------------------------------------
@@ -332,6 +338,69 @@ val checkClaudePluginVersion = tasks.register("checkClaudePluginVersion") {
 
 tasks.named("check") {
     dependsOn(connectorTest, connectorTypecheck, checkClaudePluginVersion)
+}
+
+// ---- Test-count gate ------------------------------------------------------------------------------------------------------
+// `-Ptier=a` (check: backend, root light tests, connector) or `-Ptier=b` (uiTest, uiTestRustRover). Reads ONLY the result folders
+// that docs/testing/test-counts.properties lists for that tier, so a stale uiTest XML left from an earlier tier-b run is never
+// counted in tier a. Fails when a listed folder is missing or empty, when any test errored, failed or was skipped (except the
+// skips named `allowedSkip.<class>.<method>` in the properties file, each with its reason), and when the number of tests in a
+// folder is below its minimum. Counting <testcase> elements is the same for JUnit's and node's JUnit reporters (node nests suites).
+val verifyTestCounts = tasks.register("verifyTestCounts") {
+    description = "Fails when a tier's test results are missing, skipped, failing, or fewer than docs/testing/test-counts.properties demands."
+    group = "verification"
+    val tier = providers.gradleProperty("tier")
+    val countsFile = layout.projectDirectory.file("docs/testing/test-counts.properties")
+    val rootDirectory = layout.projectDirectory
+    inputs.file(countsFile)
+    inputs.property("tier", tier.orElse("none"))
+    // A result is a measurement of the run just made: never up to date.
+    outputs.upToDateWhen { false }
+    doLast {
+        val tierName = tier.orNull
+        check(tierName == "a" || tierName == "b") { "verifyTestCounts needs -Ptier=a or -Ptier=b" }
+        val props = Properties().also { p -> countsFile.asFile.reader(Charsets.UTF_8).use { p.load(it) } }
+        val minimums = props.stringPropertyNames().filter { it.startsWith("$tierName.") }.associate { it.removePrefix("$tierName.") to it }
+        check(minimums.isNotEmpty()) { "docs/testing/test-counts.properties lists no result folder for tier $tierName" }
+        val allowedSkips = props.stringPropertyNames().filter { it.startsWith("allowedSkip.") }
+            .associate { it.removePrefix("allowedSkip.") to props.getProperty(it) }
+        val problems = mutableListOf<String>()
+        val summary = mutableListOf<String>()
+        for ((folder, key) in minimums) {
+            val minimum = props.getProperty(key).trim().toInt()
+            val dir = rootDirectory.dir(folder).asFile
+            val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".xml") }?.sortedBy { it.name }.orEmpty()
+            if (files.isEmpty()) { problems += "$folder: no result XML (missing folder or the task did not run)"; continue }
+            var tests = 0; var errors = 0; var failures = 0
+            val skippedUnexpected = mutableListOf<String>(); val skippedAllowed = mutableListOf<String>()
+            val factory = DocumentBuilderFactory.newInstance()
+            for (file in files) {
+                val doc = factory.newDocumentBuilder().parse(file)
+                val cases = doc.getElementsByTagName("testcase")
+                for (i in 0 until cases.length) {
+                    val case = cases.item(i) as Element
+                    tests++
+                    fun has(tag: String) = case.getElementsByTagName(tag).length > 0
+                    if (has("error")) errors++
+                    if (has("failure")) failures++
+                    if (has("skipped")) {
+                        val name = case.getAttribute("classname") + "." + case.getAttribute("name").removeSuffix("()")
+                        (if (name in allowedSkips) skippedAllowed else skippedUnexpected) += name
+                    }
+                }
+            }
+            summary += "$folder: $tests tests (minimum $minimum), ${skippedAllowed.size} allowed skip(s), ${skippedUnexpected.size} unexpected skip(s), $errors errors, $failures failures"
+            if (tests < minimum) problems += "$folder: $tests tests, below the minimum $minimum"
+            if (errors > 0) problems += "$folder: $errors errors"
+            if (failures > 0) problems += "$folder: $failures failures"
+            if (skippedUnexpected.isNotEmpty()) problems += "$folder: skipped tests not on the allow-list: $skippedUnexpected"
+            for (name in skippedAllowed) println("verifyTestCounts: allowed skip $name: ${allowedSkips.getValue(name)}")
+        }
+        summary.forEach { println("verifyTestCounts[$tierName] $it") }
+        check(problems.isEmpty()) { "verifyTestCounts[$tierName] failed:\n  " + problems.joinToString("\n  ") }
+    }
+    // After every test task that can produce a folder it reads, so the XML is the one just written.
+    mustRunAfter(":test", ":backend:test", ":uiTest", ":uiTestRustRover", connectorTest)
 }
 
 // ---- Zip layout check ----------------------------------------------------------------------------------------------------

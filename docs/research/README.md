@@ -7,7 +7,7 @@ These files are dated records and use the project's working name, **AIntelliJ**.
 
 | Path | What it is |
 |---|---|
-| `2026-11-25-live-ide-ui-findings.md` | **Start here.** All findings, in 17 sections. The design refers to them as "findings §N" |
+| `2026-11-25-live-ide-ui-findings.md` | **Start here.** All findings: §1 to §17 (research and spikes) and §18 (step 0b and part 1 proofs, §18.1 to §18.23, the last one the real-IDE Starter tests). The design refers to them as "findings §N" |
 | `2026-11-27-install-research/` | Raw results of five read-only research threads about installing the IDE plugin from the Claude Code side. Summarized in findings §14 to §16. Only `claude-plugin-capabilities.md` was re-checked by a second agent; the other four were not, and the main facts were re-checked by hand |
 | `spikes/2026-11-26-mini-plugin-loader/` | The first throwaway test: compile a tiny plugin with a standalone Kotlin compiler and load it live. Results in findings §13 |
 | `spikes/2026-11-27-mod-connector/` | The second throwaway test: a Claude Code mod that shows "Install and connect" and forwards tools to a stand-in server. Results in findings §17 |

@@ -2,8 +2,12 @@
 
 Date: 2026-11-27
 Status: **third version, approved by Jonathan on 2026-11-28** (after review round 1, §14). Six reviews
-(platform calls, Claude Code mods, security, architecture, testing, agy) are folded in. Nothing is built. The
-implementation plan for step 0 and step 1, part 1 (§11) is written against this version:
+(platform calls, Claude Code mods, security, architecture, testing, agy) are folded in. Part 1 (step 0, step 0b, step 1 part 1, §11) is built on the branch
+`feature/live-customizations-part1` (2026-11-28): tier a (check, 337 tests: backend 213, root light tests 107, connector 17) and
+tier b (IDE Starter: 11 IntelliJ IDEA tests of which 1 deliberate skip, 1 RustRover test) pass the `verifyTestCounts` gate, and
+`claude plugin validate` / `claude plugin test` pass (11 tests). The by-hand checklist A to G
+([`docs/testing/by-hand-checklist.md`](../../testing/by-hand-checklist.md)) is still **pending, by hand (Jonathan)**. Part 2 is not
+built. The implementation plan for step 0 and step 1, part 1 (§11) is written against this version:
 [`docs/superpowers/plans/2026-11-27-live-ide-customizations-part1.md`](../plans/2026-11-27-live-ide-customizations-part1.md).
 Research and spike results: [`docs/research/2026-11-25-live-ide-ui-findings.md`](../../research/2026-11-25-live-ide-ui-findings.md)
 (sections are referred to below as "findings §N")
