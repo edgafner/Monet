@@ -6,7 +6,10 @@ import com.intellij.ide.plugins.PluginMainDescriptor
 import com.intellij.ide.plugins.PluginEnabler
 import com.intellij.ide.plugins.PluginManagerCore
 import com.intellij.openapi.application.ApplicationManager
+import com.gafner.monet.store.MonetPaths
+import com.gafner.monet.store.MonetPathsService
 import com.intellij.openapi.application.PathManager
+import com.intellij.openapi.components.service
 import com.intellij.openapi.extensions.PluginId
 import com.intellij.testFramework.common.timeoutRunBlocking
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
@@ -44,6 +47,8 @@ abstract class MonetLightTestCase : BasePlatformTestCase() {
   override fun setUp() {
     super.setUp()
     tmpHome = Files.createTempDirectory("monet-light-")
+    // Every path the services use is under the temp folder, never the real ~/.monet or the real private folder.
+    service<MonetPathsService>().useForTests(MonetPaths(tmpHome, tmpHome.resolve("private"), tmpHome.resolve("config")), testRootDisposable)
   }
 
   override fun tearDown() {

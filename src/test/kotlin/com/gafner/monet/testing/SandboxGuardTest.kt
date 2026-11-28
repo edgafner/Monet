@@ -1,6 +1,8 @@
 package com.gafner.monet.testing
 
+import com.gafner.monet.store.MonetPathsService
 import com.intellij.ide.plugins.PluginManagerCore
+import com.intellij.openapi.components.service
 import com.intellij.openapi.extensions.PluginId
 import java.nio.file.Files
 
@@ -16,5 +18,13 @@ class SandboxGuardTest : MonetLightTestCase() {
     assertNotNull(descriptor)
     val jar = descriptor!!.pluginPath.resolve("compiler/kotlin-compiler-embeddable-2.4.21.jar")
     assertTrue("missing $jar", Files.isRegularFile(jar))
+  }
+
+  /** No test touches the real `~/.monet`, the real private folder or the real applied store: the service holds temp roots. */
+  fun testPathsServiceUsesTempRoots() {
+    val p = service<MonetPathsService>().paths
+    assertTrue(p.work.startsWith(tmpHome))
+    assertTrue(p.privateDir.startsWith(tmpHome))
+    assertTrue(p.applied.startsWith(tmpHome))
   }
 }
