@@ -1,4 +1,7 @@
 [versions]
+# The compiler Monet ships in <plugin>/compiler/ and runs as a separate process: the spike's working set.
+bundled-kotlin = "2.4.21"
+bundled-coroutines = "1.10.2"
 kotlin-serialization = "1.9.0"
 junit4 = "4.13.2"
 coroutines-test = "1.10.2"
@@ -22,3 +25,12 @@ junit-platform-launcher = { module = "org.junit.platform:junit-platform-launcher
 coroutines-core-uitest = { module = "org.jetbrains.intellij.deps.kotlinx:kotlinx-coroutines-core-jvm", version.ref = "coroutines-uitest-fork" }
 kodein-di = { module = "org.kodein.di:kodein-di-jvm", version.ref = "kodein" }
 teamcity-service-messages = { module = "org.jetbrains.teamcity:serviceMessages", version.ref = "teamcity-service-messages" }
+bundled-kotlin-compiler = { module = "org.jetbrains.kotlin:kotlin-compiler-embeddable", version.ref = "bundled-kotlin" }
+bundled-kotlin-compose = { module = "org.jetbrains.kotlin:kotlin-compose-compiler-plugin-embeddable", version.ref = "bundled-kotlin" }
+bundled-kotlin-stdlib = { module = "org.jetbrains.kotlin:kotlin-stdlib", version.ref = "bundled-kotlin" }
+bundled-kotlin-script-runtime = { module = "org.jetbrains.kotlin:kotlin-script-runtime", version.ref = "bundled-kotlin" }
+bundled-kotlin-reflect = { module = "org.jetbrains.kotlin:kotlin-reflect", version.ref = "bundled-kotlin" }
+bundled-kotlin-daemon = { module = "org.jetbrains.kotlin:kotlin-daemon-embeddable", version.ref = "bundled-kotlin" }
+bundled-coroutines-core = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm", version.ref = "bundled-coroutines" }
+bundled-trove4j = { module = "org.jetbrains.intellij.deps:trove4j", version = "1.0.20200330" }
+bundled-annotations = { module = "org.jetbrains:annotations", version = "26.0.2" }

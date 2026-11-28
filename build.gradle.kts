@@ -1,5 +1,7 @@
+import java.util.zip.ZipFile
 import org.gradle.api.tasks.testing.logging.TestExceptionFormat
 import org.jetbrains.intellij.platform.gradle.TestFrameworkType
+import org.jetbrains.intellij.platform.gradle.tasks.PrepareSandboxTask
 
 plugins {
     id("org.jetbrains.intellij.platform")
@@ -32,6 +34,30 @@ kotlin {
         languageVersion = JavaLanguageVersion.of(javaToolchainVersion)
         vendor = JvmVendorSpec.JETBRAINS
     }
+}
+
+// ---- Bundled compiler and Claude plugin (packed outside lib/) -------------------------------------------------------------
+// The Kotlin compiler runs as a separate process, so its jars go to <plugin>/compiler/, never lib/ (lib/ is on the plugin's
+// classpath). The Compose compiler plugin jar sits there too but is only ever passed as -Xplugin=. Not transitive: the exact
+// jar set is the spike's working set, listed below.
+val bundledKotlinCompiler: Configuration = configurations.create("bundledKotlinCompiler") {
+    isTransitive = false
+    isCanBeConsumed = false
+    isCanBeResolved = true
+}
+
+// The Claude plugin as shipped: only the runtime files, never the connector's tests or tooling.
+val claudePluginShipped = tasks.register<Sync>("claudePluginShipped") {
+    from("claude-plugin") {
+        include(".claude-plugin/plugin.json", "hooks/hooks.json", "hooks/register.tsx", "hooks/lib/**", "skills/**", "tools.json", "README.md")
+    }
+    into(layout.buildDirectory.dir("claude-plugin"))
+}
+
+// Configured on every PrepareSandboxTask, so the test sandboxes (including the root `test` one) get the same folders as the zip.
+tasks.withType<PrepareSandboxTask>().configureEach {
+    from(bundledKotlinCompiler) { into(pluginName.map { "$it/compiler" }) }
+    from(claudePluginShipped) { into(pluginName.map { "$it/claude-plugin" }) }
 }
 
 // ---- Tier b: UI tests, IDE Starter + Driver SDK. ROOT project only -------------------------------------------------
@@ -69,6 +95,16 @@ dependencies {
         // IDE Starter + Driver SDK for the `uiTest` source set (tier b).
         testFramework(TestFrameworkType.Starter, configurationName = "uiTestImplementation")
     }
+
+    bundledKotlinCompiler(libs.bundled.kotlin.compiler)
+    bundledKotlinCompiler(libs.bundled.kotlin.compose)
+    bundledKotlinCompiler(libs.bundled.kotlin.stdlib)
+    bundledKotlinCompiler(libs.bundled.kotlin.script.runtime)
+    bundledKotlinCompiler(libs.bundled.kotlin.reflect)
+    bundledKotlinCompiler(libs.bundled.kotlin.daemon)
+    bundledKotlinCompiler(libs.bundled.coroutines.core)
+    bundledKotlinCompiler(libs.bundled.trove4j)
+    bundledKotlinCompiler(libs.bundled.annotations)
 
     testImplementation(libs.junit4)
     testImplementation(kotlin("test-junit"))
@@ -255,4 +291,56 @@ val checkClaudePluginVersion = tasks.register("checkClaudePluginVersion") {
 
 tasks.named("check") {
     dependsOn(connectorTest, connectorTypecheck, checkClaudePluginVersion)
+}
+
+// ---- Zip layout check ----------------------------------------------------------------------------------------------------
+// The built zip must carry the compiler and the Claude plugin OUTSIDE lib/ (lib/ is on the plugin's classpath and would put a
+// second Kotlin compiler into the IDE), and none of the connector's development files.
+val checkZipLayout = tasks.register("checkZipLayout") {
+    description = "Fails when the built plugin zip does not have the expected layout (compiler/ and claude-plugin/ outside lib/)."
+    group = "verification"
+    val zip = tasks.buildPlugin.flatMap { it.archiveFile }
+    inputs.file(zip)
+    val expected = providers.gradleProperty("version")
+    inputs.property("v", expected)
+    doLast {
+        val problems = mutableListOf<String>()
+        val manifestText: String?
+        val names: List<String>
+        ZipFile(zip.get().asFile).use { z ->
+            names = z.entries().asSequence().map { it.name }.toList()
+            val manifestEntry = z.getEntry("Monet/claude-plugin/.claude-plugin/plugin.json")
+            manifestText = manifestEntry?.let { z.getInputStream(it).use { s -> s.readBytes().toString(Charsets.UTF_8) } }
+        }
+        for (required in listOf(
+            "Monet/compiler/kotlin-compiler-embeddable-2.4.21.jar",
+            "Monet/compiler/kotlin-compose-compiler-plugin-embeddable-2.4.21.jar",
+        )) {
+            if (required !in names) problems += "missing entry $required"
+        }
+        val forbiddenInLib = listOf(
+            "kotlin-compiler", "kotlin-compose-compiler", "kotlin-daemon", "trove4j", "kotlin-stdlib", "kotlin-reflect",
+            "kotlin-script-runtime", "kotlinx-coroutines", "annotations",
+        )
+        for (name in names) {
+            if (name.startsWith("Monet/lib/") && forbiddenInLib.any { name.removePrefix("Monet/lib/").startsWith(it) }) {
+                problems += "compiler dependency under lib/: $name"
+            }
+            if (listOf("node_modules", ".test.", ".spec.", "/types/", "connector/").any { it in name }) {
+                problems += "development file in the zip: $name"
+            }
+        }
+        if (manifestText == null) {
+            problems += "missing entry Monet/claude-plugin/.claude-plugin/plugin.json"
+        } else {
+            @Suppress("UNCHECKED_CAST")
+            val version = (groovy.json.JsonSlurper().parseText(manifestText) as Map<String, Any?>)["version"]
+            if (version != expected.get()) problems += "claude-plugin plugin.json version '$version' differs from '${expected.get()}'"
+        }
+        check(problems.isEmpty()) { "Plugin zip layout is wrong:\n" + problems.joinToString("\n") { "  - $it" } }
+    }
+}
+
+tasks.named("check") {
+    dependsOn(checkZipLayout)
 }
