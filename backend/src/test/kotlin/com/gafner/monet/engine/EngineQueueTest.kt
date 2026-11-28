@@ -9,13 +9,16 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.currentTime
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
+import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
+import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
@@ -49,14 +52,18 @@ class EngineQueueTest {
 
   private fun k(id: String, hash: String) = JobKey(CustomizationId.parse(id)!!, JobKind.APPLY, hash)
 
-  /** A queue whose runner records each call, waits [work] (60 s for [slow]) and then reports LOADED. */
-  private fun TestScope.queue(work: Duration = 1.seconds): EngineQueue = EngineQueue(queueScope()) { key ->
-    runnerCalls++
-    runnerHashes += key.hash
-    runnerKinds += key.kind
-    delay(if (key == slow) 60.seconds else work)
-    Report(Outcome.LOADED, key.id?.value ?: "", "done")
-  }
+  /**
+   * A queue on virtual time whose runner records each call, waits [work] (60 s for [slow]) and then reports [outcome] (by
+   * default LOADED).
+   */
+  private fun TestScope.queue(work: Duration = 1.seconds, outcome: (JobKey) -> Outcome = { Outcome.LOADED }): EngineQueue =
+    EngineQueue(queueScope(), { currentTime }) { key ->
+      runnerCalls++
+      runnerHashes += key.hash
+      runnerKinds += key.kind
+      delay(if (key == slow) 60.seconds else work)
+      Report(outcome(key), key.id?.value ?: "", "done")
+    }
 
   @Test
   fun oneJobAtATime() = queueTest {
@@ -183,5 +190,67 @@ class EngineQueueTest {
     assertEquals(Outcome.BLOCKED, (q.await(ja, 60.seconds) as JobState.Done).report.outcome)
     assertEquals(Outcome.LOADED, (q.await(jb, 60.seconds) as JobState.Done).report.outcome)
     assertTrue(times.getValue("b").first >= times.getValue("a").second, "b started at ${times["b"]}, a ran ${times["a"]}")
+  }
+
+  @Test
+  fun attachesWithinSixtySecondsOfLoaded() = queueTest {
+    val q = queue()
+    val first = q.submit(k("a", "h1"))
+    advanceUntilIdle()
+    advanceTimeBy(59.seconds)
+    assertEquals(first, q.submit(k("a", "h1")))
+    advanceUntilIdle()
+    assertEquals(1, runnerCalls)
+  }
+
+  @Test
+  fun runsAgainSixtyOneSecondsAfterLoaded() = queueTest {
+    val q = queue()
+    val first = q.submit(k("a", "h1"))
+    advanceUntilIdle()
+    advanceTimeBy(61.seconds)
+    val second = q.submit(k("a", "h1"))
+    assertNotEquals(first, second)
+    assertEquals(Outcome.LOADED, (q.await(second, 60.seconds) as JobState.Done).report.outcome)
+    assertEquals(2, runnerCalls)
+  }
+
+  @Test
+  fun interveningDisableEndsTheWindow() = queueTest {
+    val q = queue()
+    val first = q.submit(k("a", "h1"))
+    advanceUntilIdle()
+    q.submit(JobKey(a, JobKind.DISABLE, null))
+    advanceUntilIdle()
+    assertNotEquals(first, q.submit(k("a", "h1")))
+    advanceUntilIdle()
+    assertEquals(listOf(JobKind.APPLY, JobKind.DISABLE, JobKind.APPLY), runnerKinds)
+  }
+
+  @Test
+  fun blockedNeverAttaches() = queueTest {
+    val q = queue(outcome = { Outcome.BLOCKED })
+    val first = q.submit(k("a", "h1"))
+    advanceUntilIdle()
+    val second = q.submit(k("a", "h1"))
+    assertNotEquals(first, second)
+    advanceUntilIdle()
+    assertEquals(2, runnerCalls)
+  }
+
+  @Test
+  fun crashingDisableIsInternalErrorAndQueueGoesOn() = queueTest {
+    val q = EngineQueue(queueScope(), { currentTime }) { key ->
+      if (key.kind == JobKind.DISABLE) error("disk gone")
+      Report(Outcome.LOADED, key.id!!.value, "loaded")
+    }
+    val disable = q.submit(JobKey(a, JobKind.DISABLE, null))
+    val apply = q.submit(k("b", "h1"))
+    val crashed = (q.await(disable, 60.seconds) as JobState.Done).report
+    assertEquals(Outcome.INTERNAL_ERROR, crashed.outcome)
+    assertEquals("a", crashed.id)
+    assertContains(crashed.message, "disk gone")
+    assertContains(crashed.stack!!, "IllegalStateException")
+    assertEquals(Outcome.LOADED, (q.await(apply, 60.seconds) as JobState.Done).report.outcome)
   }
 }

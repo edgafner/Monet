@@ -4,9 +4,15 @@ import com.gafner.monet.compiler.CompileError
 import com.gafner.monet.gateway.AttributedError
 import kotlinx.serialization.Serializable
 
-/** How an engine job ended (spec 6.3 step 9, 6.4). Task 19 sends the names as they are. */
+/**
+ * How an engine job ended (spec 6.3 step 9, 6.4). Task 19 sends the names as they are. [INTERNAL_ERROR] is a job that failed
+ * inside the engine (the runner threw), for any job kind; its report carries the message and the stack.
+ */
 @Serializable
-enum class Outcome { LOADED, RESTART_NEEDED, BLOCKED, INVALID, COMPILE_FAILED, LOAD_FAILED, REPLACED, DISABLED, ENABLED, REMOVED, NOT_FOUND }
+enum class Outcome {
+  LOADED, RESTART_NEEDED, BLOCKED, INVALID, COMPILE_FAILED, LOAD_FAILED, REPLACED, DISABLED, ENABLED, REMOVED, NOT_FOUND,
+  INTERNAL_ERROR,
+}
 
 /**
  * One thing the descriptor registers: [kind] such as "tool window", "action", "settings page", "listener", [name] its shown

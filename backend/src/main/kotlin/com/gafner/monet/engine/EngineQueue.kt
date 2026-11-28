@@ -11,6 +11,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 
 enum class JobKind { APPLY, DISABLE, ENABLE, REMOVE, RECONCILE }
 
@@ -29,10 +30,11 @@ sealed interface JobState {
 /**
  * The one engine queue (spec 6.3): one job runs at a time, for all customizations and all sessions, in submit order.
  *
- * - An apply of the same id and hash as the newest job of that id attaches to it (returns its [JobId]) while it waits, runs
- *   or has finished ("just finished": the last job of that id is that apply). It does not attach to a finished job that
- *   ended [Outcome.BLOCKED] or [Outcome.RESTART_NEEDED], or that failed inside the engine: those depend on the IDE's state
- *   at that moment, not on the code, so applying again has to try again.
+ * - An apply of the same id and hash as the newest job of that id attaches to it (returns its [JobId]) while it waits or
+ *   runs, or when it "just finished": it ended at most [ATTACH_WINDOW] ago with an outcome that the same hash would give
+ *   again ([Outcome.LOADED], [Outcome.INVALID], [Outcome.COMPILE_FAILED]). [Outcome.BLOCKED], [Outcome.RESTART_NEEDED],
+ *   [Outcome.LOAD_FAILED] and [Outcome.INTERNAL_ERROR] depend on the IDE's state at that moment, so applying again runs
+ *   again. Any later job of the same id (disable, remove, another apply) ends the window, since it is then the newest.
  * - An apply of the same id with another hash waits behind the running job. At most one apply waits per id: a newer one
  *   replaces the older waiting one, which ends [Outcome.REPLACED] ("replaced by a newer apply") and never runs.
  * - Disable, enable, remove and reconcile are jobs in the same queue; they never attach or replace.
@@ -41,20 +43,26 @@ sealed interface JobState {
  * `AppliedStore.prune` never runs while an `AppliedStore.commit` of the same id runs, which the store relies on.
  *
  * A waiter that is cut off or cancelled ([await]) never cancels the job: the job goes on and its result is kept for
- * [state] and [lastResult]. When [runner] throws, the job ends [Outcome.LOAD_FAILED] with the stack, and the queue goes on
- * with the next job. Only cancelling [scope] stops the queue.
+ * [state] and [lastResult]. When [runner] throws, the job ends [Outcome.INTERNAL_ERROR] with the message and the stack, and
+ * the queue goes on with the next job. A CancellationException is never turned into a result: it is rethrown, and only
+ * cancelling [scope] stops the queue.
  *
  * @param scope owns the one consumer coroutine (normally the engine service's scope)
+ * @param nowMillis a monotonic clock in milliseconds, for the attach window
  * @param runner does the work of one job; called for one job at a time
  */
-class EngineQueue(scope: CoroutineScope, private val runner: suspend (JobKey) -> Report) {
+class EngineQueue(
+  scope: CoroutineScope,
+  private val nowMillis: () -> Long = { System.nanoTime() / 1_000_000 },
+  private val runner: suspend (JobKey) -> Report,
+) {
   private class Entry(val job: JobId, val key: JobKey) {
     val result = CompletableDeferred<Report>()
     // All fields below are guarded by the queue's lock.
     var running = false
     var report: Report? = null
-    /** True when [report] is a real result of the runner that a later apply may attach to. */
-    var attachable = false
+    /** When the runner ended, by [nowMillis]; null while the job has not run to its end. */
+    var finishedAt: Long? = null
   }
 
   private val lock = Any()
@@ -76,9 +84,7 @@ class EngineQueue(scope: CoroutineScope, private val runner: suspend (JobKey) ->
     val id = key.id
     if (id != null && key.kind == JobKind.APPLY) {
       val last = newest[id]
-      if (last != null && last.key.kind == JobKind.APPLY && last.key.hash == key.hash && (last.report == null || last.attachable)) {
-        return last.job
-      }
+      if (last != null && last.key.kind == JobKind.APPLY && last.key.hash == key.hash && canAttach(last)) return last.job
     }
     val entry = Entry(JobId("job-${UUID.randomUUID()}"), key)
     if (id != null && key.kind == JobKind.APPLY) {
@@ -115,6 +121,13 @@ class EngineQueue(scope: CoroutineScope, private val runner: suspend (JobKey) ->
     lastDone[id]?.let { it.job to it.report!! }
   }
 
+  /** Called under the lock. Queued and running jobs always; a finished one only within the window (class comment). */
+  private fun canAttach(entry: Entry): Boolean {
+    val report = entry.report ?: return true
+    val finishedAt = entry.finishedAt ?: return false // replaced
+    return report.outcome in REPEATABLE && nowMillis() - finishedAt <= ATTACH_WINDOW.inWholeMilliseconds
+  }
+
   private fun stateOf(entry: Entry): JobState = entry.report?.let(JobState::Done) ?: if (entry.running) JobState.Running else JobState.Queued
 
   private suspend fun runOne(job: JobId) {
@@ -122,9 +135,9 @@ class EngineQueue(scope: CoroutineScope, private val runner: suspend (JobKey) ->
       jobs[job]?.takeIf { it.report == null }?.also { it.running = true }
     } ?: return // replaced while it waited
     var report: Report? = null
-    var failed = false
-    // The runner runs in a child: if it lets a CancellationException of its own escape, only the child ends, and the queue
-    // goes on. When the queue itself is cancelled, coroutineScope rethrows that cancellation.
+    // The runner runs in a child: if it lets a CancellationException of its own escape (a leaked withTimeout), that
+    // exception is rethrown and ends only the child, and the queue goes on. When the queue itself is cancelled,
+    // coroutineScope rethrows that cancellation.
     coroutineScope {
       launch {
         report = try {
@@ -132,24 +145,24 @@ class EngineQueue(scope: CoroutineScope, private val runner: suspend (JobKey) ->
         } catch (e: CancellationException) {
           throw e
         } catch (e: Throwable) {
-          failed = true
-          failure(entry.key, e)
+          internalError(entry.key, e.message ?: e.javaClass.name, e.stackTraceToString())
         }
       }
     }
-    val final = report ?: failure(entry.key, CancellationException("the job was cancelled")).also { failed = true }
+    // Only reached when the queue is still active: the runner's own cancellation ended the child without a report.
+    val final = report ?: internalError(entry.key, "the job was cancelled before it finished", null)
     synchronized(lock) {
       entry.running = false
       entry.report = final
-      entry.attachable = !failed && final.outcome != Outcome.BLOCKED && final.outcome != Outcome.RESTART_NEEDED
+      entry.finishedAt = nowMillis()
       entry.key.id?.let { lastDone[it] = entry }
       entry.result.complete(final)
       forgetOldJobs()
     }
   }
 
-  private fun failure(key: JobKey, e: Throwable): Report =
-    Report(Outcome.LOAD_FAILED, key.id?.value ?: "", "internal error: ${e.message ?: e.javaClass.name}", stack = e.stackTraceToString())
+  private fun internalError(key: JobKey, message: String, stack: String?): Report =
+    Report(Outcome.INTERNAL_ERROR, key.id?.value ?: "", "internal error: $message", stack = stack)
 
   /** Keeps at most [KEPT_JOBS] jobs, dropping the oldest finished ones that no id still points at. Called under the lock. */
   private fun forgetOldJobs() {
@@ -164,7 +177,12 @@ class EngineQueue(scope: CoroutineScope, private val runner: suspend (JobKey) ->
     }
   }
 
-  private companion object {
-    const val KEPT_JOBS = 256
+  companion object {
+    /** How long after its end a finished apply still takes an apply of the same id and hash. */
+    val ATTACH_WINDOW: Duration = 60.seconds
+
+    /** Outcomes the same snapshot hash would give again. */
+    private val REPEATABLE = setOf(Outcome.LOADED, Outcome.INVALID, Outcome.COMPILE_FAILED)
+    private const val KEPT_JOBS = 256
   }
 }
