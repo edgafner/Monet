@@ -17,6 +17,7 @@ import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
@@ -139,6 +140,16 @@ class EngineQueueTest {
     val before = currentTime
     assertEquals(JobState.Running, q.await(job, 25.seconds))
     assertEquals(25_000, currentTime - before)
+  }
+
+  @Test
+  fun awaitOrNullIsNullForAnUnknownJobAndAwaitThrows() = queueTest {
+    val q = queue()
+    val unknown = JobId("job-00000000-0000-0000-0000-000000000000")
+    assertEquals(null, q.awaitOrNull(unknown, 1.seconds))
+    assertFailsWith<IllegalArgumentException> { q.await(unknown, 1.seconds) }
+    val job = q.submit(k("b", "h"))
+    assertIs<JobState.Done>(q.awaitOrNull(job, 10.seconds))
   }
 
   @Test

@@ -4,6 +4,7 @@ import com.gafner.monet.compiler.Compiler
 import com.gafner.monet.compiler.CompilerLocator
 import com.gafner.monet.compiler.KotlinCompilerRunner
 import com.gafner.monet.descriptor.COMPOSE_MODULES
+import com.gafner.monet.descriptor.DescriptorRules
 import com.gafner.monet.gateway.AttributedError
 import com.gafner.monet.gateway.Platform263Gateway
 import com.gafner.monet.snapshot.SnapshotCopier
@@ -31,9 +32,11 @@ import com.intellij.openapi.util.text.StringUtil
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import org.jetbrains.annotations.TestOnly
 import java.io.IOException
@@ -42,7 +45,10 @@ import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.time.Instant
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 
 private val LOG = logger<CustomizationEngine>()
 
@@ -52,7 +58,9 @@ private val LOG = logger<CustomizationEngine>()
  * @property id the customization id; for an "unknown customization" (a built plugin with our prefix and no record) its plugin id
  * @property state one of "loaded", "restart to apply", "compile failed", "load failed", "disabled",
  *   "switched off in Plugins settings", "needs Apply", "unknown customization", "not applied"
- * @property sourcePath the source folder, or "" when there is none
+ * @property name the shown name: the record's, else the last report's, else the `<name>` of the source folder's `plugin.xml`
+ *   (so a name given to `create` shows at once)
+ * @property sourcePath the source folder, or null when there is none (an "unknown customization")
  * @property onInOtherIdes the other IDEs (their config folder names) that have it on
  * @property lastJob the id of its last job that ran to its end in this IDE session, and [lastReport] that job's report
  * @property changedSinceApply the source folder differs from the applied snapshot
@@ -63,7 +71,7 @@ data class CustomizationView(
   val id: String,
   val name: String?,
   val state: String,
-  val sourcePath: String,
+  val sourcePath: String?,
   val contributions: List<Contribution>,
   val onInOtherIdes: List<String>,
   val lastJob: String?,
@@ -110,6 +118,9 @@ class CustomizationEngine(private val cs: CoroutineScope) : Disposable {
 
   private val queue = EngineQueue(cs) { key -> run(key) }
 
+  /** The gates of [holdQueueForTests], by the token in their job's key. */
+  private val holds = ConcurrentHashMap<String, Deferred<Unit>>()
+
   /** The customization whose job runs now, if any: its first build has no record yet when the IDE loads it. */
   @Volatile
   private var runningFor: CustomizationId? = null
@@ -141,6 +152,21 @@ class CustomizationEngine(private val cs: CoroutineScope) : Disposable {
   /** See [EngineQueue.await]. */
   suspend fun await(job: JobId, max: Duration): JobState = queue.await(job, max)
 
+  /** See [EngineQueue.awaitOrNull]: null for a job the queue does not know. */
+  suspend fun awaitOrNull(job: JobId, max: Duration): JobState? = queue.awaitOrNull(job, max)
+
+  /**
+   * Queues a job that holds the queue until [gate] completes (at most [HOLD_LIMIT]), so a light test knows that the jobs it
+   * submits next are still waiting when a tool answers. Unit-test mode only.
+   */
+  @TestOnly
+  fun holdQueueForTests(gate: Deferred<Unit>): JobId {
+    check(ApplicationManager.getApplication().isUnitTestMode) { "the queue can only be held in unit-test mode" }
+    val token = "hold-${UUID.randomUUID()}"
+    holds[token] = gate
+    return queue.submit(JobKey(null, JobKind.HOLD, token))
+  }
+
   /** Every source folder and every record of this IDE, then each built plugin with our prefix that has neither. */
   fun list(): List<CustomizationView> {
     val paths = paths()
@@ -153,7 +179,7 @@ class CustomizationEngine(private val cs: CoroutineScope) : Disposable {
     val known = ids.mapTo(HashSet()) { it.pluginId }
     val unknown = gw.installedCustomizations().filter { it.id !in known }.map {
       CustomizationView(
-        id = it.id, name = it.name.removePrefix(NAME_PREFIX), state = UNKNOWN, sourcePath = "", contributions = emptyList(),
+        id = it.id, name = it.name.removePrefix(NAME_PREFIX), state = UNKNOWN, sourcePath = null, contributions = emptyList(),
         onInOtherIdes = emptyList(), lastJob = null, lastReport = null, changedSinceApply = false, note = null,
       )
     }
@@ -226,6 +252,11 @@ class CustomizationEngine(private val cs: CoroutineScope) : Disposable {
   // ---- jobs ----
 
   private suspend fun run(key: JobKey): Report {
+    if (key.kind == JobKind.HOLD) {
+      val gate = key.hash?.let(holds::remove)
+      val released = gate == null || withTimeoutOrNull(HOLD_LIMIT) { gate.await() } != null
+      return Report(Outcome.LOADED, "", if (released) "the test released the queue" else "the test hold timed out")
+    }
     // Before any customization code runs: Compose's statics must not be first touched from a customization's stack.
     warmUp.await()
     val paths = paths()
@@ -243,6 +274,7 @@ class CustomizationEngine(private val cs: CoroutineScope) : Disposable {
         JobKind.REMOVE -> lifecycle.remove(requireNotNull(key.id), key.everywhere)
         // Task 22 replaces this branch.
         JobKind.RECONCILE -> Report(Outcome.LOADED, "*", "nothing to reconcile yet")
+        JobKind.HOLD -> error("handled above")
       }
     }
     finally {
@@ -280,9 +312,9 @@ class CustomizationEngine(private val cs: CoroutineScope) : Disposable {
     val contributions = record?.contributions?.map { Contribution(it.kind, it.name, it.runsOnItsOwn) } ?: report?.contributions.orEmpty()
     return CustomizationView(
       id = id.value,
-      name = record?.name ?: report?.name,
+      name = record?.name ?: report?.name ?: source?.let(::nameInSource),
       state = stateOf(id, record, report, id in pending),
-      sourcePath = source?.toString() ?: "",
+      sourcePath = source?.toString(),
       contributions = contributions,
       onInOtherIdes = ideState.othersHaving(id.value),
       lastJob = last?.first?.value,
@@ -345,6 +377,19 @@ class CustomizationEngine(private val cs: CoroutineScope) : Disposable {
     }
   }
 
+  /** The `<name>` of [dir]'s `plugin.xml` (a regular file of at most 1 MiB, not a link), or null. */
+  private fun nameInSource(dir: Path): String? {
+    val xml = dir.resolve("plugin.xml")
+    return try {
+      if (!Files.isRegularFile(xml, LinkOption.NOFOLLOW_LINKS) || Files.size(xml) > MAX_DESCRIPTOR_BYTES) return null
+      DescriptorRules.nameOf(Files.readString(xml))
+    }
+    catch (e: IOException) {
+      LOG.info("cannot read $xml", e)
+      null
+    }
+  }
+
   private fun appliedSnapshotOf(id: CustomizationId): Path? {
     val hash = records().get(id)?.appliedHash ?: return null
     return AppliedStore(paths()).snapshotDir(id, hash)
@@ -358,6 +403,8 @@ class CustomizationEngine(private val cs: CoroutineScope) : Disposable {
     private const val TEST_BRIDGE_PROPERTY = "monet.testBridge"
     private const val NAME_PREFIX = "Customization: "
     private const val UNKNOWN = "unknown customization"
+    private const val MAX_DESCRIPTOR_BYTES = 1L shl 20
+    private val HOLD_LIMIT = 120.seconds
 
     fun getInstance(): CustomizationEngine = service()
 

@@ -1,0 +1,49 @@
+{
+  "description": "How both replays (the IDE's ContractReplayTest and the connector's tests) turn a live answer into the recorded one. Apply every rule to the live answer body and to the recorded one, then compare. Rules: an entry with `keys` replaces the value of each of those keys (when not null) anywhere in an answer body, or only in the object that is the value of the key `under` when `under` is given; an entry with `inStrings` replaces every occurrence of that folder, as given and with links resolved (longest first), inside every string of an answer body; an entry with `inRequestPath` stands, in a recorded request path, for the last value the same file's answers had under its first key. Request bodies are sent as recorded. An exchange with `repeatWhileRunning: true` is sent again while its answer's `state` is \"running\", for at most 120 s in all, and only its last answer is compared.",
+  "placeholders": [
+    {
+      "placeholder": "<job>",
+      "keys": ["job", "lastJob"],
+      "inRequestPath": true,
+      "means": "an engine job id, job-<uuid>"
+    },
+    {
+      "placeholder": "<work>",
+      "inStrings": "workFolder",
+      "means": "the work folder, ~/.monet (a temporary folder in the tests)"
+    },
+    {
+      "placeholder": "<name>",
+      "keys": ["name"],
+      "under": "ide",
+      "means": "the IDE's full product name, for example IntelliJ IDEA"
+    },
+    {
+      "placeholder": "<version>",
+      "keys": ["version"],
+      "under": "ide",
+      "means": "the IDE's full version, for example 2026.3.1"
+    },
+    {
+      "placeholder": "<build>",
+      "keys": ["build"],
+      "under": "ide",
+      "means": "the IDE's build, for example IU-263.8311.100"
+    },
+    {
+      "placeholder": "<pluginVersion>",
+      "keys": ["pluginVersion"],
+      "means": "the IDE plugin's version (gradle.properties `version`)"
+    },
+    {
+      "placeholder": "<time>",
+      "keys": ["timeMillis"],
+      "means": "epoch milliseconds"
+    },
+    {
+      "placeholder": "<stack>",
+      "keys": ["stack"],
+      "means": "a stack trace text"
+    }
+  ]
+}

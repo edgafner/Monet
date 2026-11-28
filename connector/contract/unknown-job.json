@@ -1,0 +1,12 @@
+{
+  "given": "The IDE knows no job with this id (from an earlier IDE start, or ended long ago). The 404 is a signed answer like any other.",
+  "exchanges": [
+    {
+      "request": { "method": "POST", "path": "/v1/jobs/job-00000000-0000-0000-0000-000000000000/wait", "body": { "maxMs": 0 } },
+      "answer": {
+        "status": 404,
+        "body": { "error": "unknown job: it is from an earlier IDE start or finished long ago; call customization_list" }
+      }
+    }
+  ]
+}

@@ -197,6 +197,26 @@ object DescriptorRules {
 
   private fun Invalid(problems: List<String>) = DescriptorResult.Invalid(problems)
 
+  /**
+   * The trimmed text of the first `<name>` directly under `<idea-plugin>` in [rawXml], read with the same safe parser as
+   * [apply]; null when the XML cannot be read, has another root, or has no non-blank name. For showing, not for checking.
+   */
+  fun nameOf(rawXml: String): String? {
+    val root = try {
+      parse(rawXml).documentElement
+    } catch (_: SAXException) {
+      return null
+    } catch (_: IOException) {
+      return null
+    } catch (_: ParserConfigurationException) {
+      return null
+    } catch (_: IllegalArgumentException) {
+      return null
+    }
+    if (root.localName != "idea-plugin") return null
+    return root.childElements().firstOrNull { it.localName == "name" }?.textContent?.trim()?.takeIf { it.isNotEmpty() }
+  }
+
   // ---- parsing ----
 
   private fun parse(rawXml: String): Document {

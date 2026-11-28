@@ -21,7 +21,10 @@ value class CustomizationId private constructor(val value: String) {
 
   companion object {
     const val PLUGIN_ID_PREFIX: String = "com.gafner.monet.c."
-    private val PATTERN = Regex("^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$")
+
+    /** The id rule as a regular expression; `claude-plugin/tools.json` repeats it in every `id` schema (a test compares). */
+    const val PATTERN_SOURCE: String = "^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$"
+    private val PATTERN = Regex(PATTERN_SOURCE)
 
     /** The id for [raw], or null when it is not a valid customization id. */
     fun parse(raw: String): CustomizationId? = if (PATTERN.matches(raw)) CustomizationId(raw) else null

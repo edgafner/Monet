@@ -89,6 +89,11 @@ abstract class MonetLightTestCase : BasePlatformTestCase() {
     timeoutRunBlocking(60.seconds) { body() }
   }
 
+  /** Like [run], with the limit [limit]: for tests whose waits are bounded by longer budgets (a busy CI runner). Unit only. */
+  protected fun runWithin(limit: Duration, body: suspend CoroutineScope.() -> Unit) {
+    timeoutRunBlocking(limit) { body() }
+  }
+
   /** Polls [cond] every 50 ms; fails the test when it is still false after [max]. */
   protected suspend fun waitUntil(max: Duration, cond: () -> Boolean) {
     val deadline = TimeSource.Monotonic.markNow() + max

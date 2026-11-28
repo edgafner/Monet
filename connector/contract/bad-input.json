@@ -1,0 +1,20 @@
+{
+  "given": "No customizations. Input that does not fit a tool's schema is a 400 whose text names the rule, never the value sent.",
+  "exchanges": [
+    {
+      "request": { "method": "POST", "path": "/v1/tools/customization_apply", "body": { "id": "A/b" } },
+      "answer": {
+        "status": 400,
+        "body": { "error": "invalid id: 1 to 40 lowercase letters, digits and hyphens, starting and ending with a letter or digit" }
+      }
+    },
+    {
+      "request": { "method": "POST", "path": "/v1/tools/customization_set_enabled", "body": { "id": "contract-bad" } },
+      "answer": { "status": 400, "body": { "error": "enabled is required: true or false" } }
+    },
+    {
+      "request": { "method": "POST", "path": "/v1/tools/customization_remove", "body": { "id": "contract-bad", "everyWhere": true } },
+      "answer": { "status": 400, "body": { "error": "unknown field; the fields are: id, everywhere" } }
+    }
+  ]
+}

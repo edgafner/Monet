@@ -1,0 +1,16 @@
+{
+  "given": "A source folder contract-exists already exists.",
+  "exchanges": [
+    {
+      "request": {
+        "method": "POST",
+        "path": "/v1/tools/customization_create",
+        "body": { "id": "contract-exists", "name": "Contract exists" }
+      },
+      "answer": {
+        "status": 409,
+        "body": { "error": "a customization with this id exists already; call customization_list" }
+      }
+    }
+  ]
+}

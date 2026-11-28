@@ -1,5 +1,5 @@
 {
-  "given": "A source folder contract-cutoff with one action (id monet.contract.cutoff, class t.Say) that compiles and loads. The first wait (maxMs 0) is cut off and the job goes on; the next wait gets the report; the list then shows it as the last job. Placeholders: <job> is the job id of the apply (job-<uuid>), <work> the work folder (~/.monet).",
+  "given": "A source folder contract-cutoff with one action (id monet.contract.cutoff, class t.Say) that compiles and loads. Another job holds the IDE's one queue until after the second exchange, so the apply is still waiting at first. The first wait (maxMs 0) is cut off and the job goes on; the next wait, repeated while it answers running, gets the report; the list then shows it as the last job. Placeholders: <job> is the job id of the apply (job-<uuid>), <work> the work folder (~/.monet).",
   "exchanges": [
     {
       "request": { "method": "POST", "path": "/v1/tools/customization_apply", "body": { "id": "contract-cutoff" } },
@@ -11,6 +11,7 @@
     },
     {
       "request": { "method": "POST", "path": "/v1/jobs/<job>/wait", "body": { "maxMs": 25000 } },
+      "repeatWhileRunning": true,
       "answer": {
         "status": 200,
         "body": {

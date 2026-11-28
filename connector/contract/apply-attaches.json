@@ -1,0 +1,29 @@
+{
+  "given": "An apply of contract-attach ended INVALID a moment ago (its plugin.xml sets an attribute on <idea-plugin>), and the source has not changed since. Applying the same source within 60 s attaches to that job, so the tool's first answer is already done and carries the report. Placeholders: <job> is the job id of the earlier apply.",
+  "exchanges": [
+    {
+      "request": { "method": "POST", "path": "/v1/tools/customization_apply", "body": { "id": "contract-attach" } },
+      "answer": {
+        "status": 200,
+        "body": {
+          "job": "<job>",
+          "state": "done",
+          "report": {
+            "outcome": "INVALID",
+            "id": "contract-attach",
+            "message": "invalid: 1 problem(s); nothing in the IDE changed",
+            "name": null,
+            "contributions": [],
+            "errors": [],
+            "problems": ["refused: attribute require-restart on <idea-plugin> (the engine writes those itself)"],
+            "waitingPlugins": [],
+            "stack": null,
+            "oldVersionBack": null,
+            "note": null,
+            "loadErrors": []
+          }
+        }
+      }
+    }
+  ]
+}

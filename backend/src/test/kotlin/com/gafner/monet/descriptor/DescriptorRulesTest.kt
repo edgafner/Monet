@@ -224,4 +224,14 @@ class DescriptorRulesTest {
     assertEquals(listOf("Health"), ok.toolWindowIds)
     assertEquals(listOf("x.say"), ok.actionIds)
   }
+
+  @Test
+  fun nameOfReadsTheFirstNameOnly() {
+    assertEquals("Health Panel", DescriptorRules.nameOf(base))
+    assertEquals("A & B", DescriptorRules.nameOf("<idea-plugin><name>  A &amp; B </name><name>C</name></idea-plugin>"))
+    assertEquals(null, DescriptorRules.nameOf("<idea-plugin><name> </name></idea-plugin>"))
+    assertEquals(null, DescriptorRules.nameOf("<other><name>X</name></other>"))
+    assertEquals(null, DescriptorRules.nameOf("<idea-plugin><name>X</name>"))
+    assertEquals(null, DescriptorRules.nameOf("""<!DOCTYPE idea-plugin [<!ENTITY x "X">]><idea-plugin><name>&x;</name></idea-plugin>"""))
+  }
 }

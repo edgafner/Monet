@@ -1,5 +1,5 @@
 {
-  "given": "A source folder contract-apply whose compile takes seconds. The tool answers at once with the job; follow it with /v1/jobs/<job>/wait (see apply-cutoff-then-list.json). Placeholders: <job> is a job id (job-<uuid>).",
+  "given": "A source folder contract-apply; another job holds the IDE's one queue, so this one is still waiting when the tool answers. The tool answers at once with the job; follow it with /v1/jobs/<job>/wait (see apply-cutoff-then-list.json). Placeholders: <job> is a job id (job-<uuid>).",
   "exchanges": [
     {
       "request": { "method": "POST", "path": "/v1/tools/customization_apply", "body": { "id": "contract-apply" } },

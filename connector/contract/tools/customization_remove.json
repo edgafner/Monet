@@ -1,5 +1,5 @@
 {
-  "given": "Another job is running in the IDE (one job runs at a time), so this one is still waiting when the tool answers. Placeholders: <job> is a job id (job-<uuid>).",
+  "given": "Another job holds the IDE's one queue (one job runs at a time), so this one is still waiting when the tool answers. Placeholders: <job> is a job id (job-<uuid>).",
   "exchanges": [
     {
       "request": {

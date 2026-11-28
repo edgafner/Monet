@@ -49,38 +49,54 @@ import kotlin.time.Duration.Companion.seconds
  * field is sent, defaults and nulls included (`connector/contract/` records them).
  */
 class ToolHandlers(private val engine: CustomizationEngine, private val waitCap: Duration = 25.seconds) {
-  private val tools: Map<String, suspend (JsonObject) -> Answer> = linkedMapOf(
-    "customization_list" to ::list,
-    "customization_create" to ::create,
-    "customization_apply" to ::apply,
-    "customization_set_enabled" to ::setEnabled,
-    "customization_remove" to ::remove,
-    "customization_errors" to ::errors,
+  /** One tool: the input fields it takes (any other is refused) and what it does with a body that has only those. */
+  private class Tool(val fields: Set<String>, val handler: suspend (JsonObject) -> Answer)
+
+  private val tools: Map<String, Tool> = linkedMapOf(
+    "customization_list" to Tool(emptySet(), ::list),
+    "customization_create" to Tool(setOf("id", "name", "compose"), ::create),
+    "customization_apply" to Tool(setOf("id"), ::apply),
+    "customization_set_enabled" to Tool(setOf("id", "enabled"), ::setEnabled),
+    "customization_remove" to Tool(setOf("id", "everywhere"), ::remove),
+    "customization_errors" to Tool(setOf("id"), ::errors),
   )
 
-  /** The tools this serves; a test checks they are exactly those of `tools.json`. */
+  /** The tools this serves; [register] refuses to serve any other set than that of `tools.json`. */
   val names: List<String> get() = tools.keys.toList()
 
-  /** Registers the state route, one route per tool and the job prefix on [server] (replacing earlier routes of those paths). */
+  /** The input fields each tool takes; a test checks each against its `properties` in `tools.json`. */
+  val inputFields: Map<String, Set<String>> get() = tools.mapValues { it.value.fields }
+
+  /**
+   * Registers the state route, one route per tool and the job prefix on [server] (replacing earlier routes of those paths).
+   *
+   * @throws IllegalStateException when the tools served here are not exactly those of `tools.json`
+   */
   fun register(server: LinkServer) {
-    val state = StateRoute(ToolsDefinition.load().protocol, ::ownVersion, ::ideInfo)
+    val definition = ToolsDefinition.load()
+    check(definition.names.toSet() == tools.keys) { "tools.json names ${definition.names}, the IDE serves ${tools.keys}" }
+    val state = StateRoute(definition.protocol, ::ownVersion, ::ideInfo)
     server.route(LinkServer.STATE_PATH) { state.answer(it) }
-    for ((name, handler) in tools) {
-      server.route(TOOLS_PREFIX + name) { call -> refusingBadInput { handler(call.body) } }
+    for ((name, tool) in tools) {
+      server.route(TOOLS_PREFIX + name) { call ->
+        refusingBadInput {
+          call.body.only(tool.fields)
+          tool.handler(call.body)
+        }
+      }
     }
     server.route(JOBS_PREFIX) { call -> refusingBadInput { wait(call) } }
   }
 
   // ---- tools ----
 
+  @Suppress("UNUSED_PARAMETER")
   private suspend fun list(body: JsonObject): Answer {
-    body.only()
     val views = withContext(Dispatchers.IO) { engine.list() }
     return ok(buildJsonObject { put("customizations", JSON.encodeToJsonElement(ListSerializer(CustomizationView.serializer()), views)) })
   }
 
   private suspend fun create(body: JsonObject): Answer {
-    body.only("id", "name", "compose")
     val id = body.id()
     val name = body.string("name") ?: throw BadInput("name is required: the name shown in the IDE")
     if (name.isBlank()) throw BadInput("name must not be blank")
@@ -98,25 +114,21 @@ class ToolHandlers(private val engine: CustomizationEngine, private val waitCap:
   }
 
   private suspend fun apply(body: JsonObject): Answer {
-    body.only("id")
     return started(engine.submitApply(body.id()))
   }
 
   private suspend fun setEnabled(body: JsonObject): Answer {
-    body.only("id", "enabled")
     val id = body.id()
     val enabled = body.boolean("enabled") ?: throw BadInput("enabled is required: true or false")
     return started(if (enabled) engine.submitEnable(id) else engine.submitDisable(id))
   }
 
   private suspend fun remove(body: JsonObject): Answer {
-    body.only("id", "everywhere")
     val id = body.id()
     return started(engine.submitRemove(id, body.boolean("everywhere") ?: false))
   }
 
   private suspend fun errors(body: JsonObject): Answer {
-    body.only("id")
     val id = body.id()
     val errors = withContext(Dispatchers.IO) { engine.errors(id) }
     return ok(buildJsonObject {
@@ -133,7 +145,7 @@ class ToolHandlers(private val engine: CustomizationEngine, private val waitCap:
   private suspend fun wait(call: Call): Answer {
     val rest = call.path.removePrefix(JOBS_PREFIX)
     val job = WAIT_PATH.matchEntire(rest)?.groupValues?.get(1) ?: return Answer(404, error("no such path"))
-    call.body.only("maxMs")
+    call.body.only(setOf("maxMs"))
     val max = when (val raw = call.body["maxMs"]) {
       null -> waitCap
       else -> {
@@ -146,12 +158,7 @@ class ToolHandlers(private val engine: CustomizationEngine, private val waitCap:
   }
 
   private suspend fun jobAnswer(job: JobId, max: Duration): Answer {
-    val state = try {
-      engine.await(job, max)
-    }
-    catch (_: IllegalArgumentException) {
-      return Answer(404, error(UNKNOWN_JOB))
-    }
+    val state = engine.awaitOrNull(job, max) ?: return Answer(404, error(UNKNOWN_JOB))
     return ok(buildJsonObject {
       put("job", job.value)
       when (state) {
@@ -177,7 +184,7 @@ class ToolHandlers(private val engine: CustomizationEngine, private val waitCap:
     }
 
   /** Refuses a field other than [fields]; names the allowed ones, never the one sent. */
-  private fun JsonObject.only(vararg fields: String) {
+  private fun JsonObject.only(fields: Set<String>) {
     if (keys.all { it in fields }) return
     throw BadInput(if (fields.isEmpty()) "this takes no fields" else "unknown field; the fields are: ${fields.joinToString()}")
   }

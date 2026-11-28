@@ -24,7 +24,8 @@
           "name": {
             "type": "string",
             "description": "The name shown in the IDE, for example \"Word counter\".",
-            "minLength": 1
+            "minLength": 1,
+            "pattern": "\\S"
           },
           "compose": {
             "type": "boolean",

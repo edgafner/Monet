@@ -13,7 +13,8 @@ import java.util.UUID
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
-enum class JobKind { APPLY, DISABLE, ENABLE, REMOVE, RECONCILE }
+/** [HOLD] exists for the light tests only: it waits for a gate the test owns (see `CustomizationEngine.holdQueueForTests`). */
+enum class JobKind { APPLY, DISABLE, ENABLE, REMOVE, RECONCILE, HOLD }
 
 /**
  * What one job does. [id] is null only for [JobKind.RECONCILE]; [hash] is the snapshot tree hash of an [JobKind.APPLY]
@@ -107,8 +108,11 @@ class EngineQueue(
    *
    * @throws IllegalArgumentException when [job] is not known (never submitted, or from before the IDE started)
    */
-  suspend fun await(job: JobId, max: Duration): JobState {
-    val entry = synchronized(lock) { jobs[job] } ?: throw IllegalArgumentException("unknown job $job")
+  suspend fun await(job: JobId, max: Duration): JobState = awaitOrNull(job, max) ?: throw IllegalArgumentException("unknown job $job")
+
+  /** Like [await], but null when [job] is not known (never submitted, from before the IDE started, or forgotten long after its end). */
+  suspend fun awaitOrNull(job: JobId, max: Duration): JobState? {
+    val entry = synchronized(lock) { jobs[job] } ?: return null
     withTimeoutOrNull(max) { entry.result.await() }
     return synchronized(lock) { stateOf(entry) }
   }

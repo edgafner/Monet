@@ -16,6 +16,7 @@ import com.intellij.ide.plugins.PluginManagerCore
 import com.intellij.openapi.components.service
 import com.intellij.openapi.extensions.PluginId
 import com.intellij.testFramework.common.timeoutRunBlocking
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
@@ -37,7 +38,9 @@ import kotlin.io.path.deleteRecursively
 import kotlin.io.path.readText
 import kotlin.io.path.writeText
 import kotlin.io.path.ExperimentalPathApi
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeSource
 
 /**
  * Base of the tool tests: the real link (started with temp paths, link allowed), the real tool routes ([LinkServer.start]
@@ -55,6 +58,9 @@ abstract class ToolsTestCase : MonetLightTestCase() {
 
   /** Every job id a tool answer named; [tearDown] waits for each. */
   protected val startedJobs: MutableSet<String> = linkedSetOf()
+
+  /** The gates of [holdQueue]; [releaseQueue] and [tearDown] complete them. */
+  private val gates = ArrayList<CompletableDeferred<Unit>>()
 
   private lateinit var savedRecords: RecordStore.State
   private lateinit var token: ByteArray
@@ -77,15 +83,10 @@ abstract class ToolsTestCase : MonetLightTestCase() {
 
   override fun tearDown() {
     try {
-      timeoutRunBlocking(120.seconds) {
-        for (job in startedJobs) {
-          try {
-            engine.await(JobId(job), 50.seconds)
-          }
-          catch (_: IllegalArgumentException) {
-            // Forgotten by the queue: it ended long ago.
-          }
-        }
+      releaseQueue()
+      timeoutRunBlocking(300.seconds) {
+        // A job the queue forgot (null) ended long ago.
+        for (job in startedJobs) engine.awaitOrNull(JobId(job), WAIT_BUDGET)
       }
       server.stop()
       records.loadState(savedRecords)
@@ -133,6 +134,29 @@ abstract class ToolsTestCase : MonetLightTestCase() {
   /** A wait's 200 answer. */
   protected fun wait(job: String, maxMs: Long): JsonObject =
     post("${ToolHandlers.JOBS_PREFIX}$job/wait", """{"maxMs":$maxMs}""").also { assertEquals(it.text, 200, it.status) }.json
+
+  /**
+   * Waits for [job] the way the connector does: a wait of up to 25 s, repeated while it answers "running", for at most [budget]
+   * in all. Returns the last answer.
+   */
+  protected fun waitDone(job: String, budget: Duration = WAIT_BUDGET): JsonObject {
+    val deadline = TimeSource.Monotonic.markNow() + budget
+    while (true) {
+      val answer = wait(job, 25_000)
+      if (answer.str("state") != ToolHandlers.RUNNING || deadline.hasPassedNow()) return answer
+    }
+  }
+
+  /** Holds the engine's one queue until [releaseQueue]: every job submitted after this is still waiting when its tool answers. */
+  protected fun holdQueue() {
+    val gate = CompletableDeferred<Unit>()
+    gates += gate
+    startedJobs += engine.holdQueueForTests(gate).value
+  }
+
+  protected fun releaseQueue() {
+    gates.forEach { it.complete(Unit) }
+  }
 
   protected fun state(protocol: Int, pluginVersion: String = ownVersion()): JsonObject =
     post(LinkServer.STATE_PATH, buildJsonObject { put("protocol", protocol); put("pluginVersion", pluginVersion) }.toString())
@@ -182,6 +206,9 @@ abstract class ToolsTestCase : MonetLightTestCase() {
 
   protected companion object {
     val WIRE: Json = Json { ignoreUnknownKeys = false }
+
+    /** How long a test waits for one job in all (spec: no limit on a job; a loaded CI runner is slow). */
+    val WAIT_BUDGET: Duration = 120.seconds
 
     val SAY_KT: String = """
       package t

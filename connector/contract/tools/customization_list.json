@@ -1,5 +1,5 @@
 {
-  "given": "A source folder contract-list made by customization_create (name \"Contract list\"), never applied. Placeholders: <work> is the work folder (~/.monet).",
+  "given": "A source folder contract-list made by customization_create (name \"Contract list\"), never applied: its name comes from its plugin.xml. Placeholders: <work> is the work folder (~/.monet).",
   "exchanges": [
     {
       "request": { "method": "POST", "path": "/v1/tools/customization_list", "body": {} },
@@ -9,7 +9,7 @@
           "customizations": [
             {
               "id": "contract-list",
-              "name": null,
+              "name": "Contract list",
               "state": "not applied",
               "sourcePath": "<work>/customizations/contract-list",
               "contributions": [],
