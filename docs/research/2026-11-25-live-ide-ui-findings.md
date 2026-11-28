@@ -568,6 +568,10 @@ committed on purpose). It also wrote a mod-level `tsconfig.json` (`{"extends":
 "./.claude-plugin/types/tsconfig.json"}`). The same API is in the plugin-authoring skill's bundled
 `types/claude-code.d.ts`.
 
+Only `claude-code/index.d.ts` is stable for a Claude Code version. The generated `claude-code-tools/index.d.ts`
+varies with the account and the build (it lists the tools registered on this machine), and `claude-code-mcp`
+with the MCP servers connected. The `VERSION` file says the same.
+
 ### 18.3 `$.tool.register`
 
 `register: (tool: ToolSpec) => Promise<OpValueOf['tool.register']>` (l. 4055), result `{ tool: string }`, the full
@@ -657,7 +661,7 @@ Live: `HOME` → the user's home folder.
   `{"version":"2.1.332","base":"2.1.332","builtAt":"2026-11-24T19:09:44Z"}`.
 - `cwd: () => Promise<string>` (l. 3623), absolute; `root()` is the project root. Live: the repo folder.
 - **A session id exists:** `id: () => Promise<string>` (l. 3644), "the session's id (the transcript file's name)".
-  Live: a UUID (`fbab1471-d90b-469d-bca5-9272f287a45a`). `$.process.hookEnv()` also carries
+  Live: a UUID (`<uuid>`). `$.process.hookEnv()` also carries
   `CLAUDE_CODE_SESSION_ID`. So `X-Monet-Session` is `await $.session.id()`; no random id is needed. (Randomness, if
   wanted, is `crypto.getRandomValues` / `crypto.randomUUID`; there is no `io.random` in the API.)
 
@@ -672,9 +676,10 @@ once the session is idle", rejecting "inside a hook the turn or the session's st
 ### 18.12 The path field of each file tool (`claude-code-tools`)
 
 `Read.file_path`, `Write.file_path`, `Edit.file_path`, `NotebookEdit.notebook_path` — all "The absolute path …".
-**Grep and Glob are not in this build's table** (the native macOS build does not register them; the reference says
-to compare them through `String(e.tool)`). Their path field is `path` in builds that have them, which these types
-cannot confirm; a kit test with `{ tool: 'Grep', pattern, path }` reached the guard and was denied, so a guard
+**Grep and Glob are absent from this machine's tool table** (`claude-code-tools` lists the tools this build
+registers here; the reference says to compare them through `String(e.tool)`, and `claude-code/index.d.ts` l. 19153
+still names "Glob and Grep among" the tools scripts call). `path` is the field in the tool's public schema,
+unconfirmed here. A kit test with `{ tool: 'Grep', pattern, path }` reached the guard and was denied, so a guard
 reading `path` for Grep/Glob works where they exist and costs nothing where they do not.
 
 ### 18.13 The kit's stubs
@@ -751,10 +756,37 @@ equal to `openssl dgst -sha256 -mac HMAC -macopt hexkey:000102…1f`. `sha256("a
   that instead of only printing the text; it still prints "type `/add-dir ~/.monet`" where the command cannot run
   (it rejects, nothing is drawn, `claude -p`) or the person declined.
 
-### 18.x Closed-RustRover file install — pending (controller runs it)
+### 18.19 Closed-RustRover file install (2026-11-28, RustRover 2026.3.1.1, build 263.7307.349)
 
-Step 1 of Task 4 (unpack the Task 3 zip into a closed RustRover's plugins folder, start it, check Settings →
-Plugins, remove it) runs after the user confirms the folder. Results go here.
+Jonathan approved this proof at 10:02 and closed RustRover at 10:04. Expected: Monet loads, and nothing else changes.
+
+- **Before.** No RustRover process (`pgrep -f RustRover.app` found nothing). Target: the **user** plugins folder
+  `~/Library/Application Support/JetBrains/RustRover2026.3/plugins`, which had no Monet. The bundled
+  `RustRover.app/Contents/plugins` was not touched. There was no RustRover discovery file: the IDE removes its own
+  at exit, so the folder came from the product's `dataDirectoryName`. Its listing was saved.
+- **Install.** The Task 3 zip `build/distributions/Monet-1.0.0-SNAPSHOT.zip` (built 10:02) was unzipped into a
+  sibling `plugins.monet-staging/`. `Monet/` (with `claude-plugin/`, `compiler/`, `lib/` holding
+  `Monet-1.0.0-SNAPSHOT.jar` and `modules/`) was renamed into `plugins/`, and the empty staging folder was removed.
+- **Start.** `open -a RustRover.app`. Only the new part of `~/Library/Logs/JetBrains/RustRover2026.3/idea.log`
+  was read:
+
+  ```
+  2026-11-28 10:04:59,520 [ 343] INFO - #c.i.p.i.b.AppStarter - Loaded custom plugins: … Monet (com.gafner.monet, 1.0.0-SNAPSHOT), …
+  ```
+
+  No line of that startup names Monet or `com.gafner.monet` except this one, and there is no ERROR or SEVERE line.
+  The "Problems found while loading plugins" block lists only other plugins (Big Data Tools Core UI, JSP, Bean
+  Validation, AI Assistant Experimental, DevKit, Spring Debugger), plus 30 "excluded from candidate set" lines for
+  other plugins that need another build. Nothing mentions Compose modules or a missing dependency of ours. The UI
+  was not touched.
+- **Quit.** `osascript -e 'quit app "RustRover"'` printed `User canceled. (-128)`, but the IDE shut down cleanly
+  anyway: the log ends with `IDE SHUTDOWN` at 10:06:36, and no RustRover process remained.
+- **Remove.** `plugins/Monet` was renamed out to `plugins.monet-staging/`, deleted there, and the staging folder
+  was removed. The plugins folder listing is identical to the one taken before, apart from the folder's own mtime.
+  `disabled_plugins.txt` is unchanged, with no Monet line, and no file under `options/` mentions `monet`.
+- **Result: as expected.** Monet loads from a plain folder copy into a closed IDE's plugins folder, and removing the
+  folder restores the prior state. Settings → Plugins was not opened (no UI clicks); the "Loaded custom plugins"
+  line stands for it.
 
 ---
 
