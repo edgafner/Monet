@@ -151,6 +151,38 @@ class ApplyPipeline(
     return finish(id, swap(id, jar, hash, plan(ok, version)))
   }
 
+  /**
+   * Makes [jar] (a build of the applied store) current and writes the record of [id] from it, as a successful swap does, without
+   * touching the IDE: for a build the IDE already runs (spec 6.3 crash table, row 3: it loaded the copied jar at startup), or a
+   * record that lags behind `current` (the record store is saved lazily, the applied store's marks are forced to disk). `wanted`
+   * is [wanted]; `lastSeenInstalled` is true, as the swap that made it current wrote it (the startup check compares it with the
+   * IDE afterwards, to tell an uninstall on the Plugins page); the branch is the one the jar was built for. When the jar's
+   * descriptor no longer passes this IDE's rules, the name and contributions are kept from the record. Returns the record
+   * written, or null, changing nothing, when the jar has no readable descriptor.
+   */
+  fun recordBuild(id: CustomizationId, jar: Path, wanted: Boolean): CustomizationRecord? {
+    val hash = requireNotNull(jar.parent?.fileName?.toString()) { "not a jar of the applied store: $jar" }
+    val raw = readJarDescriptor(jar) ?: return null
+    val existing = records.get(id) ?: CustomizationRecord(id = id.value)
+    val ok = DescriptorRules.apply(raw, context(id, version = 0)) as? DescriptorResult.Ok
+    applied.setCurrent(id, hash)
+    val record = existing.copy(
+      name = ok?.name ?: DescriptorRules.nameOf(raw)?.removePrefix(NAME_PREFIX) ?: existing.name,
+      wanted = wanted,
+      appliedHash = hash,
+      builtForBranch = branchOf(raw) ?: gw.ideBranch(),
+      lastSeenInstalled = true,
+      version = gw.readDescriptor(jar)?.version?.toIntOrNull() ?: existing.version,
+      contributions = ok?.let { d -> contributions(d).map { ContributionState(it.kind, it.name, it.runsOnItsOwn) } } ?: existing.contributions,
+    )
+    records.put(record)
+    writeOnIds()
+    return record
+  }
+
+  /** The IDE branch [jar] (a build of the applied store) was built for: its descriptor's `since-build`; null when unreadable. */
+  fun builtForBranch(jar: Path): String? = readJarDescriptor(jar)?.let(::branchOf)
+
   /** The tree hash of the source folder of [id] as it is now, or null when there is none (or it cannot be read). */
   fun currentSourceHash(id: CustomizationId): String? {
     val dir = paths.sourceDirOf(id) ?: return null
@@ -371,7 +403,9 @@ class ApplyPipeline(
         val again = install(lastGood)
         back = again is Load.Answered && again.result == InstallResult.Loaded && gw.loaded(pluginId) != null
       }
-      val installedNow = gw.installedJar(pluginId) != null
+      // A refused uninstall deletes the failed build at the next start: it is not "seen installed" then, so the startup check
+      // puts `current` back instead of taking the missing jar for an uninstall on the Plugins page.
+      val installedNow = gw.installedJar(pluginId) != null && removed
       records.updateIf(id.value, { true }) { it.copy(lastSeenInstalled = installedNow) }
       applied.clearInFlight(id)
       records.get(id)?.let { r -> oldLoader?.let { watchFreed(id, it, r) } }
@@ -582,6 +616,7 @@ class ApplyPipeline(
     const val COMPOSE_MODULE = "intellij.platform.compose"
     const val TOOL_WINDOW = "tool window"
     const val SWITCHED_OFF = "switched off in Plugins settings"
+    const val NAME_PREFIX = "Customization: "
     const val NOT_FREED = "old version still in memory; a restart frees it"
     val FREED_CHECK = 20.seconds
 
@@ -594,6 +629,11 @@ class ApplyPipeline(
     fun refusedSnapshot(r: SnapshotResult.Refused) = "refused: ${r.path}: ${r.reason.removePrefix("refused: ")}"
 
     fun cannotLoadLive(reason: String) = "refused: the IDE cannot load it without a restart: $reason"
+
+    /** The `since-build` the engine wrote into a packed descriptor (DescriptorRules: the branch it was built for). */
+    val SINCE_BUILD = Regex("""<idea-version\b[^>]*\bsince-build="([^"]+)"""")
+
+    fun branchOf(packedXml: String): String? = SINCE_BUILD.find(packedXml)?.groupValues?.get(1)
 
     /** Everything the descriptor registers, by kind (spec 6.3 step 9); listeners and startup activities run on their own. */
     fun contributions(ok: DescriptorResult.Ok): List<Contribution> = buildList {

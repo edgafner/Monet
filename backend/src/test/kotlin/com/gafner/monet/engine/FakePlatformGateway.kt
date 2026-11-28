@@ -70,6 +70,8 @@ class FakePlatformGateway(private val pluginsDir: Path, private val log: Mutable
   var onInstall: () -> Unit = {}
   /** Backs [inPluginSetNotLoaded]. */
   val inPluginSetNotLoaded: MutableSet<String> = HashSet()
+  /** Added to [installedCustomizations] (a built plugin nobody here made: an "unknown customization"). */
+  val extraInstalled: MutableList<PluginInfo> = ArrayList()
 
   /** The jar passed to the last [installAndLoad]. */
   val lastInstalledJar: Path? get() = _lastInstalledJar
@@ -190,8 +192,35 @@ class FakePlatformGateway(private val pluginsDir: Path, private val log: Mutable
   }
 
   override fun installedCustomizations(): List<PluginInfo> {
-    if (!Files.isDirectory(pluginsDir)) return emptyList()
-    return Files.newDirectoryStream(pluginsDir, "monet-*.jar").use { s -> s.mapNotNull { parse(it) } }.sortedBy { it.id }
+    val jars = if (Files.isDirectory(pluginsDir)) Files.newDirectoryStream(pluginsDir, "monet-*.jar").use { s -> s.mapNotNull { parse(it) } } else emptyList()
+    return (jars + extraInstalled).sortedBy { it.id }
+  }
+
+  /**
+   * The same IDE after a restart: the same [pluginsDir] files, [disabledIds] and [extraInstalled]; nothing loaded, nothing staged,
+   * empty call lists, default answers. Every installed id in [disabledIds] is also in [inPluginSetNotLoaded] (263 keeps the
+   * descriptor of a plugin it found disabled at startup, findings §18.20). With [loadInstalled], every other installed jar the
+   * IDE can read is loaded, as the IDE does at startup; without it, none is (the IDE refused them).
+   */
+  fun restartedGateway(loadInstalled: Boolean = false): FakePlatformGateway {
+    val fresh = FakePlatformGateway(pluginsDir)
+    fresh.disabledIds += disabledIds
+    fresh.extraInstalled += extraInstalled
+    if (Files.isDirectory(pluginsDir)) {
+      val jars = Files.newDirectoryStream(pluginsDir, "monet-*.jar").use { it.toList() }.sorted()
+      for (jar in jars) {
+        val pluginId = CustomizationId.PLUGIN_ID_PREFIX + jar.fileName.toString().removePrefix("monet-").removeSuffix(".jar")
+        if (pluginId in disabledIds) {
+          fresh.inPluginSetNotLoaded += pluginId
+        }
+        else if (loadInstalled) {
+          val info = parse(jar)?.takeIf { it.id == pluginId } ?: continue
+          fresh.loadedPlugins[pluginId] = info
+          fresh.loaders[pluginId] = URLClassLoader(arrayOf(jar.toUri().toURL()), null)
+        }
+      }
+    }
+    return fresh
   }
 
   override fun pluginsDir(): Path = pluginsDir

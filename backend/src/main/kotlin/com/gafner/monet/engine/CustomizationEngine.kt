@@ -8,6 +8,8 @@ import com.gafner.monet.descriptor.DescriptorRules
 import com.gafner.monet.gateway.AttributedError
 import com.gafner.monet.gateway.Platform263Gateway
 import com.gafner.monet.snapshot.SnapshotCopier
+import com.gafner.monet.startup.StartupReconciler
+import com.gafner.monet.startup.reconcileReport
 import com.gafner.monet.snapshot.TreeHash
 import com.gafner.monet.store.AppliedStore
 import com.gafner.monet.store.CustomizationId
@@ -272,8 +274,7 @@ class CustomizationEngine(private val cs: CoroutineScope) : Disposable {
         JobKind.DISABLE -> lifecycle.disable(requireNotNull(key.id))
         JobKind.ENABLE -> lifecycle.enable(requireNotNull(key.id))
         JobKind.REMOVE -> lifecycle.remove(requireNotNull(key.id), key.everywhere)
-        // Task 22 replaces this branch.
-        JobKind.RECONCILE -> Report(Outcome.LOADED, "*", "nothing to reconcile yet")
+        JobKind.RECONCILE -> reconcileReport(StartupReconciler(gw, records, applied, pipeline, lifecycle).reconcile())
         JobKind.HOLD -> error("handled above")
       }
     }
