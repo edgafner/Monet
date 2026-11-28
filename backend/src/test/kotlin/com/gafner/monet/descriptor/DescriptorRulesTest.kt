@@ -112,6 +112,29 @@ class DescriptorRulesTest {
     assertIs<Ok>(apply(withChild("""<actions><group id="x.g"><action id="x.say" class="a.Say"><add-to-group group-id="x.g"/><keyboard-shortcut keymap="K" first-keystroke="ctrl A"/></action><separator/><reference ref="x.say"/></group></actions>"""")))
   }
 
+  /** Final review (ledger l.138): what a top-level `<reference>`, a `<separator>` and an action may hold. */
+  @Test
+  fun referenceSeparatorAndGestureRules() {
+    // A top-level <reference> may put an existing action into a group: the IDE takes it out again on unload.
+    assertIs<Ok>(apply(withChild("""<actions><reference ref="EditorCopy"><add-to-group group-id="ToolsMenu" anchor="last"/></reference></actions>""")))
+    // ... but nothing else.
+    val synonym = problemsOf(withChild("""<actions><reference ref="EditorCopy"><synonym text="dup"/></reference></actions>"""))
+    assertTrue(synonym.any { it.contains("<synonym> is not allowed in <actions>") }, "$synonym")
+    // A <reference> inside a group adds the action there already: it holds nothing.
+    val nested = problemsOf(withChild("""<actions><group id="x.g"><reference ref="EditorCopy"><add-to-group group-id="ToolsMenu"/></reference></group></actions>"""))
+    assertTrue(nested.any { it.contains("<add-to-group> is not allowed in <actions>") }, "$nested")
+    // A separator added to another group stays there for good after the unload: refused, at the top and inside a group.
+    for (xml in listOf(
+      """<actions><separator><add-to-group group-id="ToolsMenu"/></separator></actions>""",
+      """<actions><group id="x.g2"><separator><add-to-group group-id="ToolsMenu"/></separator></group></actions>""",
+    )) {
+      val sep = problemsOf(withChild(xml))
+      assertTrue(sep.any { it.contains("<add-to-group> inside <separator> is not allowed") }, "$sep")
+    }
+    // An action may have a keyboard gesture.
+    assertIs<Ok>(apply(withChild("""<actions><action id="x.g" class="a.G"><keyboard-gesture-shortcut key="ctrl" modifier="dblClick" keymap="${'$'}default"/></action></actions>""")))
+  }
+
   @Test
   fun refusesOverridesOfAnyValue() {
     listOf("1", "false", " true ", "true").forEach { v ->

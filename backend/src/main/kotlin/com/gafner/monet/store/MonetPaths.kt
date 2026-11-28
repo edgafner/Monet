@@ -142,6 +142,16 @@ class MonetPaths(home: Path, privateRoot: Path, ideConfig: Path) {
     }
   }
 
+  /**
+   * What the user should do about [e]: the folder must be a real folder of theirs with mode 700, and the `chmod` that sets the
+   * mode (the usual cause). The work folder itself is named `~/.monet`.
+   */
+  fun adviceFor(e: InsecureFolderException): String {
+    val shown = if (e.path.normalize() == work.normalize()) "~/.monet" else e.path.toString()
+    val arg = if (shown.any { it.isWhitespace() || it == '\'' }) "'" + shown.replace("'", "'\\''") + "'" else shown
+    return "$shown must be mode 700: run chmod 700 $arg (Monet refuses it: ${e.reason})"
+  }
+
   /** The source folder of [id]: a real folder directly under [customizations] (not a link, not a file), else null. */
   fun sourceDirOf(id: CustomizationId): Path? {
     val dir = customizations.resolve(id.value)

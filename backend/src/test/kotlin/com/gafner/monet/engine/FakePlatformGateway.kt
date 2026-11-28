@@ -75,6 +75,18 @@ class FakePlatformGateway(private val pluginsDir: Path, private val log: Mutable
   /** Added to [installedCustomizations] (a built plugin nobody here made: an "unknown customization"). */
   val extraInstalled: MutableList<PluginInfo> = ArrayList()
 
+  /** Thrown by every [unstage] while set (the action script cannot be written); nothing is taken back then. */
+  var unstageFailure: java.io.IOException? = null
+  /** Thrown by every [assignUpdateSource] while set. */
+  var assignUpdateSourceFailure: RuntimeException? = null
+
+  /**
+   * The IDE's startup action script as 263 keeps it for our installs: [stageForRestart] APPENDS a copy of its jar (the platform
+   * never replaces an earlier one), [unstage] removes every copy of that id's jar name.
+   */
+  val scriptCopies: List<Path> get() = _scriptCopies
+  private val _scriptCopies = ArrayList<Path>()
+
   /** The jar passed to the last [installAndLoad]. */
   val lastInstalledJar: Path? get() = _lastInstalledJar
   private var _lastInstalledJar: Path? = null
@@ -172,6 +184,7 @@ class FakePlatformGateway(private val pluginsDir: Path, private val log: Mutable
     val id = idOf(jar)
     record("stageForRestart", id)
     staged += id
+    _scriptCopies.add(jar)
   }
 
   override fun stagedByUs(): List<String> = staged.toList()
@@ -179,6 +192,9 @@ class FakePlatformGateway(private val pluginsDir: Path, private val log: Mutable
   /** Takes [pluginId] off the staged list; true when it was on it. */
   override fun unstage(pluginId: String): Boolean {
     record("unstage", pluginId)
+    unstageFailure?.let { throw it }
+    val name = jarPath(pluginId).fileName.toString()
+    _scriptCopies.removeAll { it.fileName.toString() == name }
     return staged.remove(pluginId)
   }
 
@@ -254,10 +270,21 @@ class FakePlatformGateway(private val pluginsDir: Path, private val log: Mutable
 
   override fun assignUpdateSource(pluginId: String): Boolean {
     record("assignUpdateSource", pluginId)
+    assignUpdateSourceFailure?.let { throw it }
     return true
   }
 
   override fun updateSourceOf(pluginId: String): String? = null
+
+  /** The errors of [errorsOf]: here they are attached synchronously, so nothing has to settle. */
+  override suspend fun settledErrorsOf(pluginId: String, since: Instant): List<AttributedError> {
+    record("settledErrorsOf", pluginId)
+    return errors[pluginId].orEmpty()
+  }
+
+  override fun ownPluginPath(): Path = pluginsDir.resolveSibling("monet-plugin")
+
+  override fun ownVersion(): String = "1.0.0-test"
 
   override fun availablePluginIds(): Set<String> = setOf("com.intellij", "com.intellij.modules.platform", "com.intellij.modules.compose")
 

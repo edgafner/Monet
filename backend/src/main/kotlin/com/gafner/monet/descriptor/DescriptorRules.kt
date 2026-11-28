@@ -331,12 +331,18 @@ object DescriptorRules {
   /** What may sit directly under `<actions>`, and inside an `<action>` or `<group>` (nothing else: `<prohibit>`, `<unregister>` and friends change other plugins' or the IDE's actions). */
   private val ACTIONS_TOP = setOf("action", "group", "reference", "separator")
   private val ACTION_CHILDREN = setOf(
-    "add-to-group", "keyboard-shortcut", "mouse-shortcut", "override-text", "synonym", "abbreviation",
+    "add-to-group", "keyboard-shortcut", "keyboard-gesture-shortcut", "mouse-shortcut", "override-text", "synonym", "abbreviation",
     "reference", "separator", "action", "group",
   )
 
+  /**
+   * What a TOP-LEVEL `<reference>` may hold: only `<add-to-group>` (it puts an existing action into a group, and the IDE takes
+   * it out again when the customization unloads). A `<reference>` inside a group adds the action there already and holds nothing.
+   */
+  private val TOP_REFERENCE_CHILDREN = setOf("add-to-group")
+
   private fun readActions(el: Element, actionIds: MutableList<String>, problems: MutableList<String>) {
-    fun walk(e: Element, allowed: Set<String>) {
+    fun walk(e: Element, allowed: Set<String>, topLevel: Boolean) {
       if (isXInclude(e)) return
       val n = e.localName
       if (n !in allowed) {
@@ -347,15 +353,21 @@ object DescriptorRules {
         }
         return
       }
-      if (n == "action" || n == "group") {
-        val aid = e.getAttribute("id").trim()
-        if (aid.isEmpty()) problems += "refused: $n without id (every <action> and <group> needs an id)" else actionIds += aid
-        e.childElements().forEach { walk(it, ACTION_CHILDREN) }
-      } else {
-        e.childElements().forEach { walk(it, emptySet()) }
+      when {
+        n == "action" || n == "group" -> {
+          val aid = e.getAttribute("id").trim()
+          if (aid.isEmpty()) problems += "refused: $n without id (every <action> and <group> needs an id)" else actionIds += aid
+          e.childElements().forEach { walk(it, ACTION_CHILDREN, topLevel = false) }
+        }
+        n == "reference" && topLevel -> e.childElements().forEach { walk(it, TOP_REFERENCE_CHILDREN, topLevel = false) }
+        // A separator added to another group by <add-to-group> is never taken out of that group when the customization
+        // unloads (263 registers it with no owner), so it would stay in the IDE's menu for good.
+        n == "separator" && e.childElements().any { it.localName == "add-to-group" } ->
+          problems += "refused: <add-to-group> inside <separator> is not allowed: the IDE never removes that separator when the customization is removed"
+        else -> e.childElements().forEach { walk(it, emptySet(), topLevel = false) }
       }
     }
-    el.childElements().forEach { walk(it, ACTIONS_TOP) }
+    el.childElements().forEach { walk(it, ACTIONS_TOP, topLevel = true) }
   }
 
   private fun readListeners(el: Element, listeners: MutableList<String>, problems: MutableList<String>) {

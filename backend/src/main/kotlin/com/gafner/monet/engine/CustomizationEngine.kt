@@ -20,14 +20,12 @@ import com.gafner.monet.store.MonetPathsService
 import com.gafner.monet.store.RecordStore
 import com.intellij.ide.plugins.DynamicPluginListener
 import com.intellij.ide.plugins.IdeaPluginDescriptor
-import com.intellij.ide.plugins.PluginManagerCore
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.PathManager
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
 import com.intellij.openapi.diagnostic.logger
-import com.intellij.openapi.extensions.PluginId
 import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.util.text.StringUtil
@@ -50,6 +48,7 @@ import java.nio.file.Path
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
@@ -106,7 +105,7 @@ class CustomizationEngine(private val cs: CoroutineScope) : Disposable {
   private val notifier = LoadNotifier(disable = { submitDisable(it) }, snapshotOf = ::appliedSnapshotOf)
 
   /** Located on first use: the compiler folder is under our plugin's folder, which the plugin set knows once we are loaded. */
-  private val compiler: Compiler by lazy { KotlinCompilerRunner(CompilerLocator(ourPluginPath())) }
+  private val compiler: Compiler by lazy { KotlinCompilerRunner(CompilerLocator(gw.ownPluginPath())) }
 
   /** Awaited by every job. Never fails: a failed warm-up only means a Compose build's loader may outlive its unload. */
   private val warmUp = cs.async(CoroutineName("monet-compose-warm-up")) {
@@ -131,8 +130,7 @@ class CustomizationEngine(private val cs: CoroutineScope) : Disposable {
   private val startupReports = ConcurrentHashMap<CustomizationId, Report>()
 
   /** The gate of [holdSwapsForTests]; null when applies are not held. */
-  @Volatile
-  private var swapGate: CompletableDeferred<Unit>? = null
+  private val swapGate = AtomicReference<CompletableDeferred<Unit>?>(null)
 
   /** The customization whose job runs now, if any: its first build has no record yet when the IDE loads it. */
   @Volatile
@@ -222,15 +220,18 @@ class CustomizationEngine(private val cs: CoroutineScope) : Disposable {
    * What the IDE attributes to [id] since its last load: the load errors of its last job's report (read by the pipeline right
    * after the load: 263 attributes errors only while a build is loaded, so a rolled-back build's errors are found nowhere else),
    * the IDE's error pool since the record's `lastLoadedAt`, and the log records of its classes since then; without duplicates
-   * (same time and message).
+   * (same time and message), cut to the answer size of [capErrors].
    */
   fun errors(id: CustomizationId): List<AttributedError> {
     val since = records().get(id)?.lastLoadedAt ?: 0L
     val fromReport = queue.lastResult(id)?.second?.loadErrors.orEmpty()
     val fromPool = gw.errorsOf(id.pluginId, Instant.ofEpochMilli(since))
     val tapped = tap.recordsOf(id).filter { it.timeMillis >= since }
-    return (fromReport + fromPool + tapped).distinctBy { it.timeMillis to it.message }
+    return capErrors((fromReport + fromPool + tapped).distinctBy { it.timeMillis to it.message })
   }
+
+  /** Our own plugin's version, as the IDE's plugin set has it ("unknown" when it does not). */
+  fun ownVersion(): String = gw.ownVersion()
 
   /**
    * Switches hide-before-unload off ([skip]) or on again, for Task 23's negative control.
@@ -250,14 +251,19 @@ class CustomizationEngine(private val cs: CoroutineScope) : Disposable {
    */
   fun holdSwapsForTests() {
     check(System.getProperty(TEST_BRIDGE_PROPERTY) == "true") { "swaps can only be held with -D$TEST_BRIDGE_PROPERTY=true" }
-    if (swapGate == null) swapGate = CompletableDeferred()
+    swapGate.compareAndSet(null, CompletableDeferred())
   }
 
   /** Lets the applies held by [holdSwapsForTests] go on. */
   fun releaseSwapsForTests() {
     check(System.getProperty(TEST_BRIDGE_PROPERTY) == "true") { "swaps can only be held with -D$TEST_BRIDGE_PROPERTY=true" }
-    swapGate?.complete(Unit)
-    swapGate = null
+    swapGate.getAndSet(null)?.complete(Unit)
+  }
+
+  /** The [holdSwapsForTests] gate, waited for at most [HOLD_LIMIT] (as [holdQueueForTests]): a forgotten release never wedges the queue. */
+  private suspend fun awaitSwapGate() {
+    val gate = swapGate.get() ?: return
+    if (withTimeoutOrNull(HOLD_LIMIT) { gate.await() } == null) LOG.warn("the test's swap hold timed out after $HOLD_LIMIT; the apply goes on")
   }
 
   /**
@@ -300,10 +306,12 @@ class CustomizationEngine(private val cs: CoroutineScope) : Disposable {
     val ideState = IdeStateFile(paths, ideKey())
     val pipeline = ApplyPipeline(
       gw, compiler, PluginPackager(gw), SnapshotCopier(), records, applied, uiQuiescer, paths, ideState, cs,
-      beforeCommit = { swapGate?.await() },
+      beforeCommit = ::awaitSwapGate,
     )
     val lifecycle = Lifecycle(gw, records, applied, uiQuiescer, paths, ideState, pipeline, Instant::now)
     runningFor = key.id
+    // The log tap keeps unowned records only while a job runs (a build's load-time records come before its loader is known).
+    tap.startJob()
     val report = try {
       when (key.kind) {
         JobKind.APPLY -> pipeline.apply(requireNotNull(key.id))
@@ -321,6 +329,7 @@ class CustomizationEngine(private val cs: CoroutineScope) : Disposable {
     }
     finally {
       runningFor = null
+      tap.endJob()
       refreshTap()
     }
     val id = key.id
@@ -430,11 +439,7 @@ class CustomizationEngine(private val cs: CoroutineScope) : Disposable {
     return AppliedStore(paths()).snapshotDir(id, hash)
   }
 
-  private fun ourPluginPath(): Path =
-    checkNotNull(PluginManagerCore.getPlugin(PluginId.getId(OWN_PLUGIN_ID))) { "our own plugin $OWN_PLUGIN_ID is not in the plugin set" }.pluginPath
-
   companion object {
-    private const val OWN_PLUGIN_ID = "com.gafner.monet"
     private const val TEST_BRIDGE_PROPERTY = "monet.testBridge"
     private const val NAME_PREFIX = "Customization: "
     private const val UNKNOWN = "unknown customization"
@@ -442,6 +447,7 @@ class CustomizationEngine(private val cs: CoroutineScope) : Disposable {
     private val HOLD_LIMIT = 120.seconds
 
     fun getInstance(): CustomizationEngine = service()
+
 
     /** The starter descriptor of [create]: the name, the platform (and the fixed Compose/Jewel block), an empty extensions block. */
     fun starterXml(name: String, compose: Boolean): String = buildString {

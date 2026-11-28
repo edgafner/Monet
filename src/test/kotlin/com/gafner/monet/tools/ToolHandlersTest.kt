@@ -2,6 +2,8 @@ package com.gafner.monet.tools
 
 import com.gafner.monet.link.LinkServer
 import com.gafner.monet.store.CustomizationId
+import com.gafner.monet.store.MonetPathsService
+import com.intellij.openapi.components.service
 import com.intellij.openapi.diagnostic.Logger
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -10,6 +12,8 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermissions
 import kotlin.io.path.Path
 import kotlin.io.path.readText
 import kotlin.test.assertContains
@@ -145,6 +149,24 @@ class ToolHandlersTest : ToolsTestCase() {
       assertEquals(400, toolRaw("customization_create", """{"id":"tools-other"}""").status)
       assertEquals(400, toolRaw("customization_create", """{"id":"tools-other","name":"  "}""").status)
       assertEquals(400, toolRaw("customization_create", """{"id":"tools-other","name":"Z","colour":true}""").status)
+    }
+  }
+
+  /** Final review I4: an unsafe ~/.monet is a 409 with the chmod advice, never a bare 500; nothing is created. */
+  fun testCreateInAnInsecureWorkFolderSaysHowToFixIt() {
+    run {
+      val work = service<MonetPathsService>().paths.work
+      Files.createDirectories(work)
+      Files.setPosixFilePermissions(work, PosixFilePermissions.fromString("rwxr-x---"))
+      try {
+        val r = toolRaw("customization_create", """{"id":"tools-insecure","name":"X"}""")
+        assertEquals(r.text, 409, r.status)
+        assertContains(r.text, "~/.monet must be mode 700: run chmod 700 ~/.monet")
+        assertFalse(Files.exists(work.resolve("customizations/tools-insecure")))
+      }
+      finally {
+        Files.setPosixFilePermissions(work, PosixFilePermissions.fromString("rwx------"))
+      }
     }
   }
 

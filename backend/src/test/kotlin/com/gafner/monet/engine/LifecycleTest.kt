@@ -186,6 +186,42 @@ class LifecycleTest {
     assertTrue("unstage:${id.pluginId}" in gw.calls); assertTrue(gw.stagedByUs().isEmpty())
   }
 
+  /**
+   * Final review I1b: when the IDE's staged install cannot be taken back, its copy command still names a build of the applied
+   * store: Remove keeps that build (and the record, off, with a note) instead of dropping it, and says so.
+   */
+  @Test fun removeKeepsTheAppliedBuildWhenUnstageFails() = t {
+    apply()
+    gw.preflight = Preflight.RestartNeeded(emptyList(), "x")
+    sourceDir.resolve("src/A.kt").appendText("//v2")
+    assertEquals(Outcome.RESTART_NEEDED, pipeline.apply(id).outcome)
+    val staged = gw.scriptCopies.single()
+    gw.preflight = Preflight.Clear
+    gw.unstageFailure = java.io.IOException("the action script cannot be written")
+    val r = lc.remove(id, everywhere = true)
+    assertEquals(Outcome.DISABLED, r.outcome, r.toString())
+    assertContains(r.message, "not removed")
+    assertContains(r.message, "the action script cannot be written")
+    assertTrue(Files.isRegularFile(staged), "the staged copy's source $staged must stay")
+    assertNotNull(records.get(id)); assertFalse(records.get(id)!!.wanted)
+    assertTrue(Files.isDirectory(sourceDir), "the source stays where it is")
+  }
+
+  /** Final review I4: an unsafe ~/.monet stops Disable before anything is taken out. */
+  @Test fun insecureWorkFolderBlocksDisable() = t {
+    apply()
+    Files.setPosixFilePermissions(paths.work, java.nio.file.attribute.PosixFilePermissions.fromString("rwx---r-x"))
+    try {
+      val r = lc.disable(id)
+      assertEquals(Outcome.BLOCKED, r.outcome, r.toString())
+      assertContains(r.message, "chmod 700 ~/.monet")
+      assertNotNull(gw.loaded(id.pluginId)); assertTrue(records.get(id)!!.wanted)
+    }
+    finally {
+      Files.setPosixFilePermissions(paths.work, java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"))
+    }
+  }
+
   @Test fun removeDeletesJarTheIdeFoundDisabledAtStartup() = t {
     apply()
     // As after a restart with the id switched off: its jar is in the plugins folder, nothing is loaded.

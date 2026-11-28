@@ -16,7 +16,10 @@ import com.intellij.openapi.application.PathManager
 import com.intellij.openapi.extensions.PluginId
 import com.intellij.openapi.updateSettings.impl.PluginUpdateSourceService
 import com.intellij.openapi.util.registry.Registry
+import java.io.IOException
+import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.attribute.PosixFilePermissions
 import java.time.Instant
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
@@ -109,6 +112,60 @@ class GatewayQueryTest : MonetLightTestCase() {
       assertTrue(after.toString(), after.any { other.fileName.toString() in it.toString() })
       assertTrue(gw.stagedByUs().isEmpty())
       assertFalse(gw.unstage(ID))
+    }
+  }
+
+  /**
+   * Final review I1b: the platform's `saveActionScript` deletes the file it fails to write. Writing the real script through it
+   * dropped every other plugin's pending install when the script could not be opened for writing (here: made read-only). The
+   * gateway writes a new file beside it and moves it over, so the unstage succeeds and the other install stays.
+   */
+  fun testUnstageOfAReadOnlyScriptKeepsTheOtherInstalls() {
+    run {
+      val script = PathManager.getStartupScriptDir().resolve(StartupActionScriptManager.ACTION_SCRIPT_FILE)
+      gw.stageForRestart(v2, ID)
+      val otherDescriptor = loadDescriptor(other, false, PluginXmlPathResolver.DEFAULT_PATH_RESOLVER)!!
+      PluginInstaller.installAfterRestart(otherDescriptor, other, null, false)
+      Files.setPosixFilePermissions(script, PosixFilePermissions.fromString("r--------"))
+      assertTrue(gw.unstage(ID))
+      val after = StartupActionScriptManager.loadActionScript(script)
+      assertTrue(after.toString(), after.any { other.fileName.toString() in it.toString() })
+      assertFalse(after.toString(), after.any { v2.fileName.toString() in it.toString() })
+    }
+  }
+
+  /** Final review I1b: a write that cannot happen at all (a read-only folder) throws and leaves the script as it was. */
+  fun testFailedUnstageLeavesTheScriptUnchanged() {
+    run {
+      val script = PathManager.getStartupScriptDir().resolve(StartupActionScriptManager.ACTION_SCRIPT_FILE)
+      gw.stageForRestart(v2, ID)
+      val otherDescriptor = loadDescriptor(other, false, PluginXmlPathResolver.DEFAULT_PATH_RESOLVER)!!
+      PluginInstaller.installAfterRestart(otherDescriptor, other, null, false)
+      val before = Files.readAllBytes(script)
+      val dir = script.parent
+      val dirPermissions = Files.getPosixFilePermissions(dir)
+      Files.setPosixFilePermissions(dir, PosixFilePermissions.fromString("r-x------"))
+      try {
+        assertFailsWith<IOException> { gw.unstage(ID) }
+      }
+      finally {
+        Files.setPosixFilePermissions(dir, dirPermissions)
+      }
+      assertTrue(before.contentEquals(Files.readAllBytes(script)))
+      Files.list(dir).use { files -> assertTrue(files.noneMatch { it.fileName.toString().endsWith(".tmp") }) }
+    }
+  }
+
+  /**
+   * Final review I2: the settling read waits for the IDE's log path through a marker of its own; when the marker arrives (the
+   * platform's logger) it answers at once instead of polling for its whole second.
+   */
+  fun testSettledErrorsOfAnswersQuicklyAndReadsThePool() {
+    run {
+      val started = System.nanoTime()
+      assertTrue(gw.settledErrorsOf(ID, Instant.now()).isEmpty())
+      val millis = (System.nanoTime() - started) / 1_000_000
+      assertTrue("took $millis ms: the log marker never arrived, so it polled", millis < 900)
     }
   }
 

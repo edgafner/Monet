@@ -16,11 +16,16 @@ import com.gafner.monet.testing.TestPluginJars
 import com.gafner.monet.testing.leakReport
 import com.intellij.diagnostic.LogMessage
 import com.intellij.diagnostic.MessagePool
+import com.intellij.ide.plugins.PluginInstaller
+import com.intellij.ide.plugins.PluginXmlPathResolver
+import com.intellij.ide.plugins.loadDescriptor
+import com.intellij.ide.startup.StartupActionScriptManager
 import com.intellij.notification.Notification
 import com.intellij.notification.Notifications
 import com.intellij.openapi.actionSystem.ActionManager
 import com.intellij.openapi.actionSystem.AnAction
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.PathManager
 import com.intellij.openapi.components.service
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.util.Disposer
@@ -31,7 +36,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import java.net.URLClassLoader
+import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.attribute.PosixFilePermissions
 import java.util.Collections
 import java.util.EnumSet
 import java.util.function.Consumer
@@ -167,6 +174,81 @@ class EngineEndToEndTest : MonetLightTestCase() {
       }
       finally {
         MessagePool.getInstance().clearErrors()
+      }
+    }
+  }
+
+  /**
+   * Final review I1, with the IDE's real startup script: two "restart needed" applies of different builds, then a prune that
+   * deletes the first build. The script must hold exactly one copy of the customization's jar, and its source must exist (a
+   * missing source makes the IDE drop the whole script at the next start, other plugins' installs with it).
+   */
+  fun testTwoRestartNeededAppliesStageOneCopy() {
+    run {
+      val id = id("e2e-restart-twice")
+      val src = engine.create(id, "E2E restart twice", compose = false)
+      // Someone else's staged install: every apply now waits for the restart.
+      val otherId = id("e2e-restart-other")
+      val other = TestPluginJars(tmpHome.resolve("jars")).customization(otherId, "1")
+      PluginInstaller.installAfterRestart(loadDescriptor(other, false, PluginXmlPathResolver.DEFAULT_PATH_RESOLVER)!!, other, null, false)
+
+      writeAction(src, "monet.e2e.restart", "One")
+      assertEquals(Outcome.RESTART_NEEDED, awaitDone(engine.submitApply(id)).outcome)
+      writeAction(src, "monet.e2e.restart", "Two")
+      assertEquals(Outcome.RESTART_NEEDED, awaitDone(engine.submitApply(id)).outcome)
+      val applied = AppliedStore(service<MonetPathsService>().paths)
+      applied.prune(id, keep = 1)
+
+      val script = PathManager.getStartupScriptDir().resolve(StartupActionScriptManager.ACTION_SCRIPT_FILE)
+      val ours = StartupActionScriptManager.loadActionScript(script).filterIsInstance<StartupActionScriptManager.CopyCommand>()
+        .filter { Path.of(it.source).fileName.toString() == id.jarName }
+      assertEquals(ours.toString(), 1, ours.size)
+      assertTrue(ours.single().source, Files.isRegularFile(Path.of(ours.single().source)))
+      assertEquals(applied.pending().single { it.first == id }.second, Path.of(ours.single().source))
+      // The other plugin's install is still there.
+      assertTrue(StartupActionScriptManager.loadActionScript(script).any { other.fileName.toString() in it.toString() })
+    }
+  }
+
+  /** Final review minor: a customization of resources only (no Kotlin source) compiles nothing and loads. */
+  fun testResourcesOnlyCustomizationApplies() {
+    run {
+      val id = id("e2e-resources-only")
+      val src = engine.create(id, "E2E resources only", compose = false)
+      src.resolve("plugin.xml").writeText(
+        """
+        <idea-plugin>
+          <name>E2E resources only</name>
+          <dependencies><plugin id="com.intellij.modules.platform"/></dependencies>
+          <extensions defaultExtensionNs="com.intellij">
+            <notificationGroup id="monet.e2e.resources" displayType="BALLOON"/>
+          </extensions>
+        </idea-plugin>
+        """.trimIndent(),
+      )
+      src.resolve("resources").createDirectories().resolve("note.txt").writeText("only a resource")
+      assertLoaded(awaitDone(engine.submitApply(id)))
+      assertEquals("only a resource", gw.classLoaderOf(id.pluginId)!!.getResourceAsStream("note.txt")!!.use { String(it.readBytes()) })
+    }
+  }
+
+  /** Final review I4: an unsafe ~/.monet ends the job with the chmod advice before anything changes. */
+  fun testInsecureWorkFolderBlocksTheApply() {
+    run {
+      val id = id("e2e-insecure")
+      val src = engine.create(id, "E2E insecure", compose = false)
+      writeAction(src, "monet.e2e.insecure", "Say")
+      val work = service<MonetPathsService>().paths.work
+      Files.setPosixFilePermissions(work, PosixFilePermissions.fromString("rwxrwxr-x"))
+      try {
+        val report = awaitDone(engine.submitApply(id))
+        assertEquals(report.toString(), Outcome.BLOCKED, report.outcome)
+        assertContains(report.message, "~/.monet must be mode 700: run chmod 700 ~/.monet")
+        assertNull(gw.loaded(id.pluginId))
+        assertNull(records.get(id))
+      }
+      finally {
+        Files.setPosixFilePermissions(work, PosixFilePermissions.fromString("rwx------"))
       }
     }
   }

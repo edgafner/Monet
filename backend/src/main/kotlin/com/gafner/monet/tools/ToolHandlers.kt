@@ -10,10 +10,11 @@ import com.gafner.monet.link.Answer
 import com.gafner.monet.link.Call
 import com.gafner.monet.link.LinkServer
 import com.gafner.monet.store.CustomizationId
-import com.intellij.ide.plugins.PluginManagerCore
+import com.gafner.monet.store.InsecureFolderException
+import com.gafner.monet.store.MonetPathsService
 import com.intellij.openapi.application.ApplicationInfo
 import com.intellij.openapi.application.ApplicationNamesInfo
-import com.intellij.openapi.extensions.PluginId
+import com.intellij.openapi.components.service
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.ListSerializer
@@ -36,7 +37,8 @@ import kotlin.time.Duration.Companion.seconds
  * - `POST /v1/state`: [StateRoute], with the protocol of [ToolsDefinition].
  * - `POST /v1/tools/<name>` for each of [names], with the tool's input as the body (`tools.json` holds each input schema):
  *   - `customization_list` `{}` → `{ customizations: [CustomizationView] }`
- *   - `customization_create` `{ id, name, compose? }` → `{ id, path }` (409 when the folder exists)
+ *   - `customization_create` `{ id, name, compose? }` → `{ id, path }` (409 when the folder exists, or when the work folder is
+ *     not safe to use: then the text names the folder and the `chmod` that fixes it)
  *   - `customization_apply` `{ id }`, `customization_set_enabled` `{ id, enabled }`, `customization_remove` `{ id, everywhere? }`
  *     start an engine job and answer at once with `{ job, state, report? }` (see the wait below)
  *   - `customization_errors` `{ id }` → `{ id, errors: [AttributedError] }`
@@ -106,6 +108,10 @@ class ToolHandlers(private val engine: CustomizationEngine, private val waitCap:
     }
     catch (_: FileAlreadyExistsException) {
       return Answer(409, error("a customization with this id exists already; call customization_list"))
+    }
+    catch (e: InsecureFolderException) {
+      // The work folder is not safe to use: nothing was created. The text says which folder and the chmod that fixes it.
+      return Answer(409, error(service<MonetPathsService>().paths.adviceFor(e)))
     }
     return ok(buildJsonObject {
       put("id", id.value)
@@ -212,7 +218,7 @@ class ToolHandlers(private val engine: CustomizationEngine, private val waitCap:
 
   private fun error(text: String) = buildJsonObject { put("error", text) }
 
-  private fun ownVersion(): String = PluginManagerCore.getPlugin(PluginId.getId(OWN_PLUGIN_ID))?.version ?: "unknown"
+  private fun ownVersion(): String = engine.ownVersion()
 
   private fun ideInfo(): StateIde {
     val app = ApplicationInfo.getInstance()
@@ -226,7 +232,6 @@ class ToolHandlers(private val engine: CustomizationEngine, private val waitCap:
     const val DONE: String = "done"
     const val ID_RULE: String = "1 to 40 lowercase letters, digits and hyphens, starting and ending with a letter or digit"
     const val UNKNOWN_JOB: String = "unknown job: it is from an earlier IDE start or finished long ago; call customization_list"
-    private const val OWN_PLUGIN_ID = "com.gafner.monet"
     private val WAIT_PATH = Regex("^([A-Za-z0-9._~-]+)/wait$")
 
     /** Every field is sent, defaults and nulls included, so the wire shape never depends on a value. */

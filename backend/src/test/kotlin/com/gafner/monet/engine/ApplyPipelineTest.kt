@@ -375,7 +375,96 @@ class ApplyPipelineTest {
     assertEquals(hashes["h2"], applied.pending().single().second.parent.fileName.toString()); assertTrue(applied.inFlight().isEmpty())
   }
 
+  /**
+   * Final review I1: the IDE only appends to its startup script, so a second "restart needed" apply used to leave the first
+   * build's copy command, whose source prune then deleted ("Source file missing" at the next start, the whole script lost). The
+   * fake keeps the script as 263 does (append on stage, remove on unstage).
+   */
+  @Test fun twoRestartNeededAppliesLeaveOneCopyWhoseSourceExists() {
+    gw.preflight = RestartNeeded(emptyList(), "a restart is pending")
+    assertEquals(Outcome.RESTART_NEEDED, apply("h1").outcome)
+    assertEquals(Outcome.RESTART_NEEDED, apply("h2").outcome)
+    // The second apply's finish already pruned; a third build and a prune with keep = 1 make sure the first build is gone.
+    assertEquals(Outcome.RESTART_NEEDED, apply("h3").outcome)
+    applied.prune(id, keep = 1)
+    val copies = gw.scriptCopies.filter { it.fileName.toString() == id.jarName }
+    assertEquals(1, copies.size, "$copies")
+    assertTrue(Files.isRegularFile(copies.single()), "the staged copy's source ${copies.single()} must exist")
+    assertEquals(hashes["h3"], copies.single().parent.fileName.toString())
+    assertTrue(gw.calls.indexOf("unstage:${id.pluginId}") < gw.calls.indexOf("stageForRestart:${id.pluginId}"))
+  }
+
+  /** Final review I1: a failed unstage stages nothing new, so the build an earlier copy names keeps its pending mark. */
+  @Test fun unstageFailureStagesNothingNew() {
+    gw.preflight = RestartNeeded(emptyList(), "a restart is pending")
+    assertEquals(Outcome.RESTART_NEEDED, apply("h1").outcome)
+    gw.unstageFailure = IOException("disk full")
+    assertFailsWithIo { apply("h2") }
+    assertEquals(hashes["h1"], applied.pending().single().second.parent.fileName.toString())
+    assertEquals(1, gw.scriptCopies.size)
+  }
+
+  private fun assertFailsWithIo(block: () -> Unit) {
+    kotlin.test.assertFailsWith<IOException> { block() }
+  }
+
+  /** Final review I4: an unsafe ~/.monet stops the job before the snapshot; nothing in the IDE or the stores changes. */
+  @Test fun insecureWorkFolderBlocksBeforeTheSnapshot() {
+    apply("h1")
+    val swapsBefore = gw.swapCalls.toList()
+    Files.setPosixFilePermissions(paths.work, java.nio.file.attribute.PosixFilePermissions.fromString("rwxr-xr-x"))
+    try {
+      sourceDir.resolve("plugin.xml").writeText(HEALTH.text.replace("Health Panel", "Health Panel 2"))
+      val r = runBlocking { pipeline.apply(id) }
+      assertEquals(Outcome.BLOCKED, r.outcome, r.toString())
+      assertContains(r.message, "~/.monet must be mode 700: run chmod 700 ~/.monet")
+      assertContains(r.message, "nothing was changed")
+      assertEquals(swapsBefore, gw.swapCalls)
+      assertEquals(1, compiler.calls)
+      assertEquals(hashes["h1"], records.get(id)!!.appliedHash)
+      val staging = paths.applied.resolve(id.hash12).resolve("staging")
+      assertTrue(!Files.isDirectory(staging) || Files.list(staging).use { it.count() } == 0L, "no snapshot was copied")
+    }
+    finally {
+      Files.setPosixFilePermissions(paths.work, java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"))
+    }
+  }
+
+  /** Final review minor: an update-source failure after a confirmed load is logged; the job still ends LOADED. */
+  @Test fun updateSourceFailureAfterLoadStillLoaded() {
+    gw.assignUpdateSourceFailure = IllegalStateException("update sources broken")
+    val r = apply()
+    assertEquals(Outcome.LOADED, r.outcome, r.toString())
+    assertEquals(hashes["h1"], applied.currentHash(id))
+  }
+
+  /** Final review minor: a customization with only resources (no Kotlin source) is not sent to the compiler. */
+  @Test fun resourcesOnlyCustomizationSkipsTheCompiler() {
+    sourceDir.resolve("plugin.xml").writeText(NOTIFICATION_GROUP_ONLY.text)
+    sourceDir.resolve("resources").createDirectories().resolve("note.txt").writeText("hello")
+    compiler.next = Failed(listOf(CompileError("", 0, 0, "error: no source files")))
+    val r = runBlocking { pipeline.apply(id) }
+    assertEquals(Outcome.LOADED, r.outcome, r.toString())
+    assertEquals(0, compiler.calls)
+  }
+
+  /** The pipeline reads the load errors through the settling read, never the plain one (final review I2). */
+  @Test fun loadErrorsAreReadSettled() {
+    apply()
+    assertTrue("settledErrorsOf:${id.pluginId}" in gw.calls)
+  }
+
   private companion object {
+    val NOTIFICATION_GROUP_ONLY = Xml(
+      """
+      <idea-plugin>
+        <name>Notes</name>
+        <extensions defaultExtensionNs="com.intellij">
+          <notificationGroup id="monet.test.notes" displayType="BALLOON"/>
+        </extensions>
+      </idea-plugin>
+      """.trimIndent(),
+    )
     val HEALTH = Xml(
       """
       <idea-plugin>

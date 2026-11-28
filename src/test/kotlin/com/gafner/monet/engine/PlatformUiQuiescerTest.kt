@@ -2,6 +2,9 @@ package com.gafner.monet.engine
 
 import com.gafner.monet.testing.MonetLightTestCase
 import com.gafner.monet.testing.TestPluginJars
+import com.intellij.openapi.actionSystem.AnAction
+import com.intellij.openapi.actionSystem.AnActionEvent
+import com.intellij.openapi.actionSystem.AnActionHolder
 import com.intellij.openapi.application.EDT
 import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.application.asContextElement
@@ -14,8 +17,11 @@ import com.intellij.testFramework.replaceService
 import com.intellij.toolWindow.ToolWindowHeadlessManagerImpl
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.lang.reflect.Proxy
 import java.net.URLClassLoader
 import javax.swing.JDialog
+import javax.swing.JList
+import javax.swing.ListModel
 import javax.swing.JPanel
 import javax.swing.JWindow
 import kotlin.test.assertFailsWith
@@ -112,6 +118,8 @@ class PlatformUiQuiescerTest : MonetLightTestCase() {
       mapOf(
         "w/OwnDialog.java" to "package w; public class OwnDialog extends java.awt.Dialog { public OwnDialog() { super((java.awt.Frame) null); } }",
         "w/OwnPanel.java" to "package w; public class OwnPanel extends javax.swing.JPanel {}",
+        "w/OwnModel.java" to "package w; public class OwnModel extends javax.swing.DefaultListModel<String> {}",
+        "w/OwnItem.java" to "package w; public class OwnItem {}",
       ),
     )
     URLClassLoader(arrayOf(jar.toUri().toURL()), ClassLoader.getPlatformClassLoader()).use { loader ->
@@ -124,8 +132,47 @@ class PlatformUiQuiescerTest : MonetLightTestCase() {
 
       // The IDE's dialog (here: its wrapper class is the platform's) showing the customization's panel somewhere inside.
       assertFalse(PlatformUiQuiescer.isOwnedBy(JDialog::class.java, DialogWrapper::class.java, null, loader))
-      // An IDE popup whose content is the IDE's panel, with the customization's panel inside it.
-      assertFalse(PlatformUiQuiescer.isOwnedBy(JWindow::class.java, null, ideHost, loader))
+      // Final review ruling (e): an IDE popup whose content is the IDE's panel, with the customization's panel inside it, IS the
+      // customization's (a popup has no edits to lose, and it would keep the old build's classes).
+      assertTrue(PlatformUiQuiescer.isOwnedBy(JWindow::class.java, null, ideHost, loader))
+      // An IDE popup with only the IDE's components and model is not.
+      assertFalse(PlatformUiQuiescer.isOwnedBy(JWindow::class.java, null, JPanel().apply { add(JPanel()) }, loader, listOf("a", 1)))
+      // A popup the platform built around the customization's list model or list items.
+      val ownModel = loader.loadClass("w.OwnModel").getConstructor().newInstance() as ListModel<*>
+      assertTrue(PlatformUiQuiescer.isOwnedBy(JWindow::class.java, null, JPanel().apply { add(JList(ownModel)) }, loader))
+      val ownItem = loader.loadClass("w.OwnItem").getConstructor().newInstance()
+      assertTrue(PlatformUiQuiescer.isOwnedBy(JWindow::class.java, null, JPanel().apply { add(JList(arrayOf(ownItem))) }, loader))
+      // A list popup whose step or values (an action item holds the customization's action) are the customization's.
+      assertTrue(PlatformUiQuiescer.isOwnedBy(JWindow::class.java, null, JPanel(), loader, listOf(ownItem)))
+      // An action popup's item (a platform class) holding the customization's action: the action's class is a copy defined by a
+      // loader of its own (the "customization"); the holder is a JDK proxy in the platform's loader, so only the action can match.
+      val actionLoader = OneClassLoader(javaClass.classLoader, OwnedAction::class.java.name)
+      val ownAction = actionLoader.loadClass(OwnedAction::class.java.name).getConstructor().newInstance() as AnAction
+      val holder = Proxy.newProxyInstance(AnActionHolder::class.java.classLoader, arrayOf(AnActionHolder::class.java)) { _, m, _ ->
+        if (m.name == "getAction") ownAction else null
+      }
+      assertFalse(holder.javaClass.classLoader === actionLoader)
+      assertTrue(PlatformUiQuiescer.isOwnedBy(JWindow::class.java, null, JPanel(), actionLoader, listOf("step", holder)))
+      assertFalse(PlatformUiQuiescer.isOwnedBy(JWindow::class.java, null, JPanel(), actionLoader, listOf("step")))
+      // Dialogs keep the strict rule: a list model of the customization's in the IDE's dialog does not make it the customization's.
+      assertFalse(PlatformUiQuiescer.isOwnedBy(JDialog::class.java, DialogWrapper::class.java, null, loader))
+    }
+  }
+
+  /** An action class for [OneClassLoader] to copy. */
+  class OwnedAction : AnAction() {
+    override fun actionPerformed(e: AnActionEvent) {}
+  }
+
+  /** Defines its own copy of the class [only] from [parent]'s bytes; every other class comes from [parent]. */
+  private class OneClassLoader(private val parent: ClassLoader, private val only: String) : ClassLoader(parent) {
+    override fun loadClass(name: String, resolve: Boolean): Class<*> {
+      if (name != only) return super.loadClass(name, resolve)
+      synchronized(getClassLoadingLock(name)) {
+        findLoadedClass(name)?.let { return it }
+        val bytes = parent.getResourceAsStream(name.replace('.', '/') + ".class")!!.use { it.readBytes() }
+        return defineClass(name, bytes, 0, bytes.size)
+      }
     }
   }
 

@@ -22,6 +22,7 @@ import com.gafner.monet.store.ContributionState
 import com.gafner.monet.store.CustomizationId
 import com.gafner.monet.store.CustomizationRecord
 import com.gafner.monet.store.IdeStateFile
+import com.gafner.monet.store.InsecureFolderException
 import com.gafner.monet.store.MonetPaths
 import com.gafner.monet.store.RecordStore
 import com.intellij.execution.ExecutionException
@@ -38,6 +39,7 @@ import java.io.IOException
 import java.lang.ref.WeakReference
 import java.nio.file.Files
 import java.nio.file.InvalidPathException
+import java.nio.file.LinkOption
 import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.time.Instant
@@ -108,6 +110,7 @@ class ApplyPipeline(
 
   /** Applies the source folder of [id] (spec 6.3 steps 1 to 9). */
   suspend fun apply(id: CustomizationId): Report {
+    insecureFolders(id)?.let { return it }
     val source = paths.sourceDirOf(id)
       ?: return Report(Outcome.NOT_FOUND, id.value, "not found: there is no folder ${paths.customizations.resolve(id.value)}")
     // Step 1: from here on everything works on the copy.
@@ -124,6 +127,7 @@ class ApplyPipeline(
    * snapshot it was given, so it is never handed the stored one).
    */
   suspend fun rebuild(id: CustomizationId, hash: String): Report {
+    insecureFolders(id)?.let { return it }
     val stored = applied.snapshotDir(id, hash)
       ?: return Report(Outcome.NOT_FOUND, id.value, "not found: the applied snapshot $hash is missing; needs Apply")
     val copy = when (val s = copier.copy(stored, applied.newStagingDir(id), id)) {
@@ -141,6 +145,7 @@ class ApplyPipeline(
    * compile. The descriptor in the jar is checked against this IDE again. A confirmed load makes it current.
    */
   suspend fun installApplied(id: CustomizationId, jar: Path = applied.currentJar(id)!!): Report {
+    insecureFolders(id)?.let { return it }
     val hash = requireNotNull(jar.parent?.fileName?.toString()) { "not a jar of the applied store: $jar" }
     val raw = readJarDescriptor(jar)
       ?: return finish(id, invalid(id, listOf("refused: the applied build $hash has no readable plugin descriptor; needs Apply")))
@@ -182,6 +187,24 @@ class ApplyPipeline(
     writeOnIds()
     return record
   }
+
+  /**
+   * The folders every job writes to (the work folder, its `state/` and the applied store), checked before the job touches
+   * anything: a folder found unsafe only after the swap (when the state file is written) would leave the IDE changed and the
+   * record half written. Null when they are fine; otherwise a [Outcome.BLOCKED] report that says which folder and the `chmod`
+   * that fixes it, and nothing was changed. Missing folders are created (0700), as every write does.
+   */
+  fun insecureFolders(id: CustomizationId): Report? =
+    try {
+      paths.ensureSecureDir(paths.work)
+      paths.ensureSecureDir(paths.state)
+      paths.ensureSecureDir(paths.applied)
+      null
+    }
+    catch (e: InsecureFolderException) {
+      LOG.warn("refusing to run a job of $id: ${e.message}")
+      Report(Outcome.BLOCKED, id.value, "blocked: ${paths.adviceFor(e)}; nothing was changed", records.get(id)?.name)
+    }
 
   /** The IDE branch [jar] (a build of the applied store) was built for: its descriptor's `since-build`; null when unreadable. */
   fun builtForBranch(jar: Path): String? = readJarDescriptor(jar)?.let(::branchOf)
@@ -229,9 +252,16 @@ class ApplyPipeline(
       out = work.resolve("classes"),
       compose = ok.declaredModules.contains(COMPOSE_MODULE),
     )
-    val classes = when (val c = compile(id, request, compileRoot, ok.name)) {
-      is Compiled.Classes -> c.dir
-      is Compiled.Stop -> return c.report
+    // A customization of resources only (a theme, a notification group, a bundle) has nothing to compile; the compiler would
+    // stop at "no source files".
+    val classes = if (!hasKotlinSources(request.sources)) {
+      paths.ensureSecureDir(request.out)
+    }
+    else {
+      when (val c = compile(id, request, compileRoot, ok.name)) {
+        is Compiled.Classes -> c.dir
+        is Compiled.Stop -> return c.report
+      }
     }
     val packed = withContext(Dispatchers.IO) { packager.pack(id, ok, classes, snapshot, work.resolve("jar")) }
     val packedJar = when (packed) {
@@ -353,11 +383,12 @@ class ApplyPipeline(
         }
       }
 
-      // Step 6: install and load. Step 7: verify. The errors are read at once: 263 attributes an error to a plugin only while it
-      // is loaded (at query time), so after a rollback they could no longer be found.
+      // Step 6: install and load. Step 7: verify. The errors are read before anything else changes: 263 attributes an error to a
+      // plugin only while it is loaded (at query time), so after a rollback they could no longer be found. They reach the IDE's
+      // error pool asynchronously (the log thread, then the error appender's coroutine), so the read waits for that path first.
       val loadStart = Instant.now()
       val load = install(jar)
-      val loadErrors = gw.errorsOf(pluginId, loadStart)
+      val loadErrors = gw.settledErrorsOf(pluginId, loadStart)
       val failure = when (load) {
         is Load.Threw -> "the install failed: ${load.message}"
         is Load.Answered -> when (val r = load.result) {
@@ -389,7 +420,7 @@ class ApplyPipeline(
         writeOnIds()
         applied.clearInFlight(id)
         oldLoader?.let { watchFreed(id, it, record) }
-        gw.assignUpdateSource(pluginId)
+        assignUpdateSource(pluginId)
         token?.let { ui.restore(it) }
         return Report(Outcome.LOADED, id.value, loadedMessage(plan), plan.name, plan.contributions, loadErrors = loadErrors)
       }
@@ -423,7 +454,7 @@ class ApplyPipeline(
       }
       applied.clearInFlight(id)
       records.get(id)?.let { r -> oldLoader?.let { watchFreed(id, it, r) } }
-      if (back) gw.assignUpdateSource(pluginId)
+      if (back) assignUpdateSource(pluginId)
       token?.let { ui.restore(it) }
       val after = when {
         back -> "the previous version is running again"
@@ -488,8 +519,14 @@ class ApplyPipeline(
     )
   }
 
-  /** Keeps [jar] for the next restart (spec 6.3 step 3): pending mark, the IDE's own staging, and the record says it is wanted. */
+  /**
+   * Keeps [jar] for the next restart (spec 6.3 step 3): pending mark, the IDE's own staging, and the record says it is wanted.
+   * An earlier staged install of the same id is taken back first: the IDE only appends to its startup script, so a second
+   * "restart needed" apply would leave the first build's copy command behind, and once [AppliedStore.prune] deletes that build
+   * the IDE's whole startup script fails at the next start ("Source file missing"), other plugins' installs with it.
+   */
   private fun stageForRestart(id: CustomizationId, jar: Path, hash: String, plan: Plan, message: String, others: List<String>): Report {
+    gw.unstage(id.pluginId)
     applied.markPending(id, jar)
     gw.stageForRestart(jar, replacing = id.pluginId)
     val existing = records.get(id) ?: CustomizationRecord(id = id.value)
@@ -513,6 +550,20 @@ class ApplyPipeline(
     val info = gw.loaded(pluginId) ?: return "the IDE said it loaded it, but it is not loaded"
     val missing = plan.extensionNames - info.extensionNames.toSet()
     return if (missing.isEmpty()) null else "its extensions are not registered: ${missing.joinToString()}"
+  }
+
+  /**
+   * Spec 6.5's update source, after a load the IDE confirmed: a failure is only logged, because the build is loaded and
+   * current, and the IDE's notice about a plugin without an update source is the worst that follows.
+   */
+  private fun assignUpdateSource(pluginId: String) {
+    try {
+      gw.assignUpdateSource(pluginId)
+    }
+    catch (e: Exception) {
+      if (e is ProcessCanceledException || e is CancellationException) throw e
+      LOG.warn("cannot give $pluginId its update source", e)
+    }
   }
 
   private suspend fun install(jar: Path): Load =
@@ -604,6 +655,12 @@ class ApplyPipeline(
       LOG.warn("pruning the applied store of $id failed", e)
     }
     return report
+  }
+
+  /** Whether [dir] (a snapshot's `src/`) holds any `.kt` file; false when it is missing. */
+  private fun hasKotlinSources(dir: Path): Boolean {
+    if (!Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) return false
+    return Files.walk(dir).use { files -> files.anyMatch { Files.isRegularFile(it, LinkOption.NOFOLLOW_LINKS) && it.fileName.toString().endsWith(".kt") } }
   }
 
   /** The `META-INF/plugin.xml` of [jar] as text, or null when it has none or cannot be read. */

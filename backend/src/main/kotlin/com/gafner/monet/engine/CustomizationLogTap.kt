@@ -20,9 +20,11 @@ import kotlin.coroutines.cancellation.CancellationException
  * which would hold the customization's class loader. The loaders themselves are held weakly. Which logger names belong to whom is
  * cached until the owners change. Logging done while a name is being looked up is ignored.
  *
- * Records written while a build loads come before the engine knows its loader: the last [RECENT] records that had no owner are
- * kept as well, and [addOwner] (the engine calls it when the IDE says the build is loaded) takes the new build's out of them. So
- * a build that is rolled back right after its load still has its load-time records.
+ * Records written while a build loads come before the engine knows its loader: while a job runs ([startJob] to [endJob]) the
+ * last [RECENT] records that had no owner are kept as well, and [addOwner] (the engine calls it when the IDE says the build is
+ * loaded) takes the new build's out of them. So a build that is rolled back right after its load still has its load-time
+ * records. Outside a job no unowned record is kept, and a record is dropped before any name check or formatting when there are
+ * no owners: the handler sees every record the IDE logs.
  *
  * In 263 the platform's `JulLogger` hands records to the root handlers on its own log thread (`AsyncLogKt.log`), in order: a
  * record shows up here shortly after the `warn` call returned, not during it.
@@ -42,6 +44,10 @@ class CustomizationLogTap : Handler() {
   /** Guarded by itself. */
   private val recent = ArrayDeque<Unowned>()
   private val looking = ThreadLocal.withInitial { false }
+
+  /** Whether a job runs, so unowned records are kept in [recent]. */
+  @Volatile
+  private var collectingRecent = false
 
   fun install() {
     Logger.getLogger("").addHandler(this)
@@ -84,6 +90,20 @@ class CustomizationLogTap : Handler() {
     for (record in moved) keep(id.value, record.error)
   }
 
+  /**
+   * A job starts: unowned records are kept from now on. What an earlier job left in [recent] is dropped (its [addOwner], which
+   * the engine launches when the IDE says a build loaded, has had the whole of that job to take its records).
+   */
+  fun startJob() {
+    synchronized(recent) { recent.clear() }
+    collectingRecent = true
+  }
+
+  /** The job ended: no more unowned records are kept (those kept stay until the next [startJob], for a late [addOwner]). */
+  fun endJob() {
+    collectingRecent = false
+  }
+
   /** The kept records of [id], oldest first. */
   fun recordsOf(id: CustomizationId): List<AttributedError> {
     val queue = kept[id.value] ?: return emptyList()
@@ -92,9 +112,13 @@ class CustomizationLogTap : Handler() {
 
   override fun publish(record: LogRecord?) {
     if (record == null || looking.get()) return
-    val name = record.loggerName?.removePrefix("#")?.takeIf { CLASS_NAME.matches(it) } ?: return
     val current = owners
+    val collecting = collectingRecent
+    // Nothing could keep it: no name check, no formatting (this runs for every record the IDE logs).
+    if (current.isEmpty() && !collecting) return
+    val name = record.loggerName?.removePrefix("#")?.takeIf { CLASS_NAME.matches(it) } ?: return
     val owner = if (current.isEmpty()) "" else ownerOfName[name] ?: lookUp(name, current)
+    if (owner.isEmpty() && !collecting) return
     val error = AttributedError(
       record.instant.toEpochMilli(),
       messageOf(record).take(MAX_TEXT),

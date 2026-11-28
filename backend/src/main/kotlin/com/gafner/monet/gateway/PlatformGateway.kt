@@ -76,7 +76,10 @@ interface PlatformGateway {
    * the copy (or unzip) commands whose source or target is its `monet-<hash12>.jar`. Every other command (another plugin's,
    * or a delete) is left as it is. [pluginId] also leaves [stagedByUs]. Returns whether a command was removed.
    *
-   * @throws java.io.IOException when the action script cannot be read or written
+   * The script is replaced atomically (a new file beside it, then a move over it): a failed write leaves it exactly as it was,
+   * never shortened or gone.
+   *
+   * @throws java.io.IOException when the action script cannot be read or written (it is then unchanged)
    */
   fun unstage(pluginId: String): Boolean
 
@@ -129,6 +132,19 @@ interface PlatformGateway {
 
   /** The errors in the IDE's error pool that the IDE attributes to [pluginId] and that were reported at or after [since]. */
   fun errorsOf(pluginId: String, since: Instant): List<AttributedError>
+
+  /**
+   * [errorsOf] once what was logged before this call has reached the error pool. In the IDE an error takes an asynchronous path
+   * there (the platform's log thread, then the error appender's own coroutine, then the pool), so [errorsOf] right after a load
+   * can miss what the load threw. This waits for that path to drain, at most about a second, then reads. Not on the EDT.
+   */
+  suspend fun settledErrorsOf(pluginId: String, since: Instant): List<AttributedError>
+
+  /** Our own plugin's folder (`com.gafner.monet`), from the IDE's plugin set. */
+  fun ownPluginPath(): Path
+
+  /** Our own plugin's version, or "unknown" when the plugin set does not have it. */
+  fun ownVersion(): String
 
   /**
    * Gives [pluginId] a custom-repository update source on a host nothing serves (spec §6.5), so the IDE does not warn about a

@@ -1,6 +1,7 @@
 package com.gafner.monet.gateway
 
 import com.gafner.monet.store.CustomizationId
+import com.intellij.diagnostic.DialogAppender
 import com.intellij.diagnostic.MessagePool
 import com.intellij.ide.plugins.ContentModuleDescriptor
 import com.intellij.ide.plugins.DynamicPlugins
@@ -25,6 +26,8 @@ import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.EDT
 import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.application.PathManager
+import com.intellij.openapi.application.asContextElement
+import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.diagnostic.logger
 import com.intellij.openapi.extensions.ExtensionPoint
 import com.intellij.openapi.extensions.PluginId
@@ -37,10 +40,13 @@ import com.intellij.openapi.wm.ToolWindowManager
 import com.intellij.platform.buildData.productInfo.ProductInfoLayoutItemKind
 import com.intellij.platform.ide.productInfo.IdeProductInfo
 import com.intellij.util.lang.ZipFilePool
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.jetbrains.annotations.TestOnly
 import java.io.IOException
 import java.lang.invoke.MethodHandle
@@ -48,16 +54,24 @@ import java.lang.invoke.MethodHandleProxies
 import java.lang.invoke.MethodHandles
 import java.lang.invoke.MethodType
 import java.lang.reflect.Field
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.InvalidPathException
 import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.time.Instant
+import java.util.UUID
 import java.util.concurrent.Callable
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.FutureTask
+import java.util.logging.Handler
+import java.util.logging.Level
+import java.util.logging.LogRecord
 import kotlin.coroutines.cancellation.CancellationException
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeSource
 
 private val LOG = logger<Platform263Gateway>()
 
@@ -246,11 +260,32 @@ class Platform263Gateway : PlatformGateway {
       val commands = StartupActionScriptManager.loadActionScript(script)
       val kept = commands.filterNot { installsJarNamed(it, name) }
       if (kept.size == commands.size) return@synchronized false
-      if (kept.isEmpty()) Files.deleteIfExists(script) else StartupActionScriptManager.saveActionScript(kept, script)
+      if (kept.isEmpty()) Files.deleteIfExists(script) else replaceActionScript(script, kept)
       true
     }
     synchronized(staged) { staged -= pluginId }
     return removed
+  }
+
+  /**
+   * Writes [commands] as the action script [script] through a new file beside it, moved over it: the platform's
+   * `saveActionScript` deletes the file it was writing when a write fails, which on the real script would drop every other
+   * plugin's pending install too. A failure here leaves [script] as it was (and no temp file).
+   */
+  private fun replaceActionScript(script: Path, commands: List<StartupActionScriptManager.ActionCommand>) {
+    val temp = script.resolveSibling("${script.fileName}.${UUID.randomUUID()}.tmp")
+    try {
+      StartupActionScriptManager.saveActionScript(commands, temp)
+      try {
+        Files.move(temp, script, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+      }
+      catch (_: AtomicMoveNotSupportedException) {
+        Files.move(temp, script, StandardCopyOption.REPLACE_EXISTING)
+      }
+    }
+    finally {
+      Files.deleteIfExists(temp)
+    }
   }
 
   override fun deleteUnloadedJar(pluginId: String): Boolean {
@@ -416,6 +451,66 @@ class Platform263Gateway : PlatformGateway {
         AttributedError(message.date.time, message.message ?: t.message ?: t.javaClass.name, message.throwableText)
       }
   }
+
+  /**
+   * The path an error takes to the pool in 263: the plugin's `LOG.error` (or the platform's, for what a listener threw) goes to
+   * the platform's log thread (`AsyncLogKt`), which hands it to the root handlers in order; the error appender (`DialogAppender`)
+   * then adds it to the pool from a coroutine of its own. So this first lets the EDT run what is queued on it (a listener's
+   * `invokeLater`), then logs a marker on a category of its own and waits until a handler on that category sees it (every record
+   * logged before it has reached the root handlers then), then waits for the appender's and the pool's pending jobs, all
+   * within [SETTLE_LIMIT]. When the marker never arrives (a logger that is not the platform's), it polls the pool every
+   * [SETTLE_POLL] until an error is found or the limit has passed.
+   */
+  override suspend fun settledErrorsOf(pluginId: String, since: Instant): List<AttributedError> {
+    val settled = withTimeoutOrNull(SETTLE_LIMIT) {
+      withContext(Dispatchers.EDT + ModalityState.any().asContextElement()) {}
+      if (!logQueueDrained()) return@withTimeoutOrNull false
+      for (handler in java.util.logging.Logger.getLogger("").handlers) (handler as? DialogAppender)?.awaitPendingJobs()
+      MessagePool.getInstance().awaitPendingJobs()
+      true
+    } == true
+    if (settled) return errorsOf(pluginId, since)
+    val deadline = TimeSource.Monotonic.markNow() + SETTLE_LIMIT
+    while (true) {
+      val errors = errorsOf(pluginId, since)
+      if (errors.isNotEmpty() || deadline.hasPassedNow()) return errors
+      delay(SETTLE_POLL)
+    }
+  }
+
+  /**
+   * Logs a marker on [SETTLE_CATEGORY] (its own JUL logger: level ALL, no parent handlers, so nothing reaches `idea.log`) and
+   * waits until the handler added for this call sees it. The handler is removed again, so nothing of ours stays on the logger.
+   */
+  private suspend fun logQueueDrained(): Boolean {
+    val jul = java.util.logging.Logger.getLogger(SETTLE_CATEGORY)
+    jul.useParentHandlers = false
+    jul.level = Level.ALL
+    val marker = "monet-settle-${UUID.randomUUID()}"
+    val seen = CompletableDeferred<Unit>()
+    val handler = object : Handler() {
+      override fun publish(record: LogRecord?) {
+        if (record?.message == marker) seen.complete(Unit)
+      }
+
+      override fun flush() {}
+
+      override fun close() {}
+    }
+    jul.addHandler(handler)
+    try {
+      Logger.getInstance(SETTLE_CATEGORY).info(marker)
+      return withTimeoutOrNull(SETTLE_LIMIT) { seen.await() } != null
+    }
+    finally {
+      jul.removeHandler(handler)
+    }
+  }
+
+  override fun ownPluginPath(): Path =
+    checkNotNull(PluginManagerCore.getPlugin(PluginId.getId(OWN_PLUGIN_ID))) { "our own plugin $OWN_PLUGIN_ID is not in the plugin set" }.pluginPath
+
+  override fun ownVersion(): String = PluginManagerCore.getPlugin(PluginId.getId(OWN_PLUGIN_ID))?.version ?: "unknown"
 
   override fun assignUpdateSource(pluginId: String): Boolean {
     requireOursOrCustomization(pluginId)
@@ -589,6 +684,13 @@ class Platform263Gateway : PlatformGateway {
 
     /** The Compose UI plugin of 2026.3 (`plugins/platform-compose-plugin`): Compose, Jewel and Skiko modules. */
     const val COMPOSE_PLUGIN_ID = "com.intellij.modules.compose"
+
+    /** The JUL category of [logQueueDrained]'s marker. */
+    const val SETTLE_CATEGORY = "monet.settle-errors"
+
+    /** How long [settledErrorsOf] waits for the error path to drain, and how often it polls when it cannot tell. */
+    val SETTLE_LIMIT = 1.seconds
+    val SETTLE_POLL = 100.milliseconds
 
     /** A made-up host nothing serves (spec §6.5, `.invalid` is reserved, RFC 2606): no update is ever found there. */
     const val UPDATE_HOST = "updates.monet.invalid"

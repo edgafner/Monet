@@ -70,20 +70,24 @@ class Lifecycle(
 ) {
   /** How taking the customization out of this IDE ended. */
   private sealed interface TakeOut {
+    /** Why the IDE's staged install of it could not be taken back ([clearMarks]), or null when it was (or there was none). */
+    val unstageFailure: String? get() = null
+
     /** Not in the IDE any more (or never was): [result] is the gateway's answer, null when nothing was there to uninstall. */
-    class Gone(val result: UninstallResult?) : TakeOut
+    class Gone(val result: UninstallResult?, override val unstageFailure: String? = null) : TakeOut
 
     /** The IDE found it disabled at startup and keeps its descriptor for the session: nothing is loaded, its jar stays. */
-    data object SwitchedOffAtStartup : TakeOut
+    class SwitchedOffAtStartup(override val unstageFailure: String? = null) : TakeOut
 
     /** The IDE cannot unload the running version; it deletes it at the next start. */
-    data object NeedsRestart : TakeOut
+    class NeedsRestart(override val unstageFailure: String? = null) : TakeOut
 
     /** Nothing was taken out: [report] says why (a dialog, or the IDE did not answer). */
     class Stopped(val report: Report) : TakeOut
   }
 
   suspend fun disable(id: CustomizationId): Report {
+    pipeline.insecureFolders(id)?.let { return it }
     val record = records.get(id)
     if (record == null && !isInIde(id)) return notFound(id)
     val name = record?.name
@@ -106,6 +110,7 @@ class Lifecycle(
   }
 
   suspend fun enable(id: CustomizationId): Report {
+    pipeline.insecureFolders(id)?.let { return it }
     val jar = applied.currentJar(id)
       ?: return Report(Outcome.NOT_FOUND, id.value, "not found: there is no applied build of it in this IDE; needs Apply", records.get(id)?.name)
     val hash = requireNotNull(jar.parent?.fileName?.toString())
@@ -126,6 +131,7 @@ class Lifecycle(
   }
 
   suspend fun remove(id: CustomizationId, everywhere: Boolean): Report {
+    pipeline.insecureFolders(id)?.let { return it }
     val record = records.get(id)
     val source = paths.sourceDirOf(id)
     if (record == null && source == null && applied.currentJar(id) == null && !isInIde(id)) return notFound(id)
@@ -135,6 +141,17 @@ class Lifecycle(
     // Nothing of it is loaded, but a jar may be there: one the IDE found disabled at startup, or one the uninstall did not know.
     val jarDeleted = (taken is TakeOut.SwitchedOffAtStartup || (taken is TakeOut.Gone && taken.result != UninstallResult.UNINSTALLED)) &&
                      gw.deleteUnloadedJar(id.pluginId)
+
+    // The IDE's staged install of it could not be taken back: its copy command still names a build of the applied store, so
+    // that build must stay (a copy whose source is missing makes the IDE drop its whole startup script, other plugins' installs
+    // with it). It stays off, with its record and source; Remove again after a restart.
+    taken.unstageFailure?.let { failure ->
+      markOff(id)
+      val note = "not removed: the IDE's staged install of it could not be taken back ($failure); it is off, and its applied build is " +
+                 "kept for that install; remove it again after a restart"
+      records.updateIf(id.value, { true }) { it.copy(note = note) }
+      return Report(Outcome.DISABLED, id.value, "disabled, $note", name)
+    }
 
     // Off first, then the store, then the record: an exit in between leaves a record that is off (shown as "needs Apply" once
     // its build is gone), never a build without a record that a later check could take for something to install.
@@ -175,13 +192,11 @@ class Lifecycle(
     val pluginId = id.pluginId
     if (gw.inPluginSetNotLoaded(pluginId)) {
       // Never uninstalled live (findings §18.20): the IDE's descriptor for it would collide. Nothing of it is loaded.
-      clearMarks(id)
-      return TakeOut.SwitchedOffAtStartup
+      return TakeOut.SwitchedOffAtStartup(clearMarks(id))
     }
     val before = observe(pluginId)
     if (before.loadedVersion == null && !before.jarInstalled) {
-      clearMarks(id)
-      return TakeOut.Gone(null)
+      return TakeOut.Gone(null, clearMarks(id))
     }
 
     bounded { ui.closeOwnedWindows(pluginId) } ?: return TakeOut.Stopped(busy(id, name, before, "closing its windows"))
@@ -194,7 +209,7 @@ class Lifecycle(
     // Not bounded (the quiet check has just passed): losing the token would leave its windows hidden for good.
     val token = if (gw.loaded(pluginId) != null) ui.hideAndClose(pluginId, recordedToolWindows(id)) else null
     // Before the uninstall: an exit from here on must not leave a build for the next start to install.
-    clearMarks(id)
+    val unstageFailure = clearMarks(id)
     // Not bounded either: the platform's uninstall runs to the end once it started, so a timeout would only hide what it did.
     val result = try {
       gw.uninstall(pluginId)
@@ -214,9 +229,9 @@ class Lifecycle(
     if (result == UninstallResult.NEEDS_RESTART) {
       // Still loaded until the next start: its windows come back meanwhile.
       token?.let { ui.restore(it) }
-      return TakeOut.NeedsRestart
+      return TakeOut.NeedsRestart(unstageFailure)
     }
-    return TakeOut.Gone(result)
+    return TakeOut.Gone(result, unstageFailure)
   }
 
   /** After an uninstall that may or may not have happened: `lastSeenInstalled` from the IDE; gone means off. */
@@ -260,16 +275,21 @@ class Lifecycle(
     return Report(Outcome.BLOCKED, id.value, "blocked: the IDE is busy ($what did not answer within $quietWait); $state", name)
   }
 
-  /** Our pending and in-flight marks, then the IDE's own staged install of it: nothing of it is installed at the next start. */
-  private fun clearMarks(id: CustomizationId) {
+  /**
+   * Our pending and in-flight marks, then the IDE's own staged install of it: nothing of it is installed at the next start.
+   * Returns why the staged install could not be taken back, or null. A disable goes on regardless (at worst the next start
+   * installs the staged build, and the startup check sees it); a remove then keeps the applied build that install needs.
+   */
+  private fun clearMarks(id: CustomizationId): String? {
     applied.clearPending(id)
     applied.clearInFlight(id)
-    try {
+    return try {
       gw.unstage(id.pluginId)
+      null
     }
     catch (e: IOException) {
-      // The disable or remove itself goes on; at worst the next start installs the staged build, and the startup check sees it.
       LOG.warn("cannot take back the staged install of $id", e)
+      e.message ?: e.javaClass.simpleName
     }
   }
 

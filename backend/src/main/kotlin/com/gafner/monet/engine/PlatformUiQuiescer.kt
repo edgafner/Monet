@@ -16,7 +16,9 @@ import com.intellij.openapi.options.newEditor.SettingsNonModalDialog
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.project.ProjectManager
 import com.intellij.openapi.ui.DialogWrapper
+import com.intellij.openapi.actionSystem.AnActionHolder
 import com.intellij.openapi.ui.popup.JBPopup
+import com.intellij.openapi.ui.popup.ListPopup
 import com.intellij.openapi.ui.popup.util.PopupUtil
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.openapi.vfs.VirtualFileManager
@@ -30,6 +32,7 @@ import java.awt.Container
 import java.awt.Dialog
 import java.awt.Frame
 import java.awt.Window
+import javax.swing.JList
 import java.lang.invoke.MethodHandle
 import java.lang.invoke.MethodHandleProxies
 import java.lang.invoke.MethodHandles
@@ -83,7 +86,7 @@ class PlatformUiQuiescer(private val gw: PlatformGateway) : UiQuiescer {
         if (!window.isDisplayable) continue
         val dialog = DialogWrapper.findInstance(window)
         val popup = PopupUtil.getPopupFor(window)
-        if (!isOwnedBy(window.javaClass, dialog?.javaClass, popup?.let(::popupContentOf), loader)) continue
+        if (!isOwnedBy(window.javaClass, dialog?.javaClass, popup?.let(::popupContentOf), loader, popup?.let(::popupModelOf).orEmpty())) continue
         LOG.info("closing a window of $pluginId: ${window.javaClass.name}")
         when {
           dialog != null -> dialog.close(DialogWrapper.CANCEL_EXIT_CODE)
@@ -245,6 +248,12 @@ class PlatformUiQuiescer(private val gw: PlatformGateway) : UiQuiescer {
   /** The component a popup was built with (not the platform's wrapper around it), else its content. */
   private fun popupContentOf(popup: JBPopup): Component = (popup as? AbstractPopup)?.component ?: popup.content
 
+  /** What a list popup shows: its step and the step's first values (an action popup's values hold its actions). */
+  private fun popupModelOf(popup: JBPopup): List<Any?> {
+    val step = (popup as? ListPopup)?.listStep ?: return emptyList()
+    return listOf<Any?>(step) + step.values.take(MODEL_LIMIT)
+  }
+
   /** Visits [root] and its components depth first, at most [WALK_LIMIT] of them, while [visit] returns true. */
   private fun walk(root: Component, visit: (Component) -> Boolean) {
     val stack = ArrayDeque<Component>()
@@ -307,20 +316,62 @@ class PlatformUiQuiescer(private val gw: PlatformGateway) : UiQuiescer {
     private const val PLUGINS_UI_PACKAGE = "com.intellij.ide.plugins.newui."
     private const val A_DIALOG = "a dialog"
     private const val WALK_LIMIT = 5_000
+    /** Values of a popup's list looked at, at most. */
+    private const val MODEL_LIMIT = 500
     private val POLL = 100.milliseconds
     private val TOOL_WINDOW_WAIT = 2.seconds
     private val WARM_UP_LIMIT = 10.seconds
 
     /**
-     * Whether a window belongs to the customization whose classes [loader] defined: the window's own class ([windowClass]), the
-     * class of its dialog wrapper ([dialogWrapperClass]) or the class of its popup's content component ([popupContent]) is the
-     * customization's. Nothing deeper counts: an IDE window that only hosts a customization's component (a Settings dialog
-     * showing its settings page, an IDE frame showing its tool window) is the IDE's.
+     * Whether a window belongs to the customization whose classes [loader] defined.
+     *
+     * - Any window, a dialog included: its own class ([windowClass]) or its dialog wrapper's ([dialogWrapperClass]) is the
+     *   customization's. Nothing deeper counts for a dialog: an IDE dialog that only hosts a customization's component (the
+     *   Settings dialog showing its settings page) is the IDE's, and Apply must never cancel it (the user's edits there).
+     * - A popup (a `JBPopup`, also one the platform's popup builders made): also when its content component ([popupContent]),
+     *   any component inside it, or what its list shows ([popupModel]: the step, its values, a `JList`'s model and items, the
+     *   action of an action item) is the customization's. A popup is short-lived and has no edits to lose, and one the platform
+     *   built around a customization's list or actions would otherwise keep the old build's classes after its unload.
      */
-    fun isOwnedBy(windowClass: Class<*>, dialogWrapperClass: Class<*>?, popupContent: Component?, loader: ClassLoader): Boolean =
-      windowClass.classLoader === loader ||
-      dialogWrapperClass?.classLoader === loader ||
-      popupContent?.javaClass?.classLoader === loader
+    fun isOwnedBy(
+      windowClass: Class<*>,
+      dialogWrapperClass: Class<*>?,
+      popupContent: Component?,
+      loader: ClassLoader,
+      popupModel: List<Any?> = emptyList(),
+    ): Boolean {
+      if (windowClass.classLoader === loader || dialogWrapperClass?.classLoader === loader) return true
+      if (popupModel.any { definedBy(it, loader) }) return true
+      val content = popupContent ?: return false
+      var owned = false
+      walkTree(content) { c ->
+        owned = c.javaClass.classLoader === loader || (c is JList<*> && listOwnedBy(c, loader))
+        !owned
+      }
+      return owned
+    }
+
+    /** [value]'s class, or the class of the action it holds, is the customization's. */
+    private fun definedBy(value: Any?, loader: ClassLoader): Boolean =
+      value != null && (value.javaClass.classLoader === loader || (value as? AnActionHolder)?.action?.javaClass?.classLoader === loader)
+
+    private fun listOwnedBy(list: JList<*>, loader: ClassLoader): Boolean {
+      val model = list.model
+      if (model.javaClass.classLoader === loader) return true
+      return (0 until minOf(model.size, MODEL_LIMIT)).any { definedBy(model.getElementAt(it), loader) }
+    }
+
+    /** Visits [root] and its components depth first, at most [WALK_LIMIT] of them, while [visit] returns true. */
+    private fun walkTree(root: Component, visit: (Component) -> Boolean) {
+      val stack = ArrayDeque<Component>()
+      stack.addLast(root)
+      var seen = 0
+      while (stack.isNotEmpty() && seen++ < WALK_LIMIT) {
+        val c = stack.removeLast()
+        if (!visit(c)) return
+        if (c is Container) c.components.forEach(stack::addLast)
+      }
+    }
 
     /**
      * Initializes [actuals] (`androidx.compose.ui.Actuals_skikoKt`, or a fresh copy of it in a test) by calling its no-op
