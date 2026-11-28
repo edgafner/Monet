@@ -257,6 +257,9 @@ val connectorTest = tasks.register<Exec>("connectorTest") {
     inputs.dir(connectorDir.dir("tests"))
     inputs.dir(layout.projectDirectory.dir("claude-plugin/hooks"))
     inputs.file(connectorDir.file("tsconfig.json"))
+    // The specs replay the contract files and check them against tools.json (Task 20).
+    inputs.dir(connectorDir.dir("contract"))
+    inputs.file(layout.projectDirectory.file("claude-plugin/tools.json"))
     outputs.dir(layout.buildDirectory.dir("test-results/connector"))
     // Locals, not the script-level vals: a doFirst that reaches for a script property cannot be stored by the configuration cache.
     val resultsDir = layout.buildDirectory.dir("test-results/connector")
