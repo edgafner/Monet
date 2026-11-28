@@ -341,7 +341,8 @@ tasks.named("check") {
 }
 
 // ---- Test-count gate ------------------------------------------------------------------------------------------------------
-// `-Ptier=a` (check: backend, root light tests, connector) or `-Ptier=b` (uiTest, uiTestRustRover). Reads ONLY the result folders
+// `-Ptier=a` (check: backend, root light tests, connector) or `-Ptier=b` (uiTest, uiTestRustRover); the task depends on that
+// tier's test tasks, so the XML it reads is always the one just written. Reads ONLY the result folders
 // that docs/testing/test-counts.properties lists for that tier, so a stale uiTest XML left from an earlier tier-b run is never
 // counted in tier a. Fails when a listed folder is missing or empty, when any test errored, failed or was skipped (except the
 // skips named `allowedSkip.<class>.<method>` in the properties file, each with its reason), and when the number of tests in a
@@ -399,7 +400,11 @@ val verifyTestCounts = tasks.register("verifyTestCounts") {
         summary.forEach { println("verifyTestCounts[$tierName] $it") }
         check(problems.isEmpty()) { "verifyTestCounts[$tierName] failed:\n  " + problems.joinToString("\n  ") }
     }
-    // After every test task that can produce a folder it reads, so the XML is the one just written.
+    // It runs its own tier's tests (a lone `verifyTestCounts -Ptier=a` must never pass on the XML of an earlier run): tier a is
+    // `check` (backend and root tests, connector tests, typecheck, version and zip checks), tier b the two UI tasks. The task names
+    // come from the property lazily, so this is configuration-cache safe. Without -Ptier nothing is added and the task fails.
+    dependsOn(tier.map { if (it == "a") listOf("check") else if (it == "b") listOf("uiTest", "uiTestRustRover") else emptyList() })
+    // After every test task, in case another tier's task is also requested.
     mustRunAfter(":test", ":backend:test", ":uiTest", ":uiTestRustRover", connectorTest)
 }
 
