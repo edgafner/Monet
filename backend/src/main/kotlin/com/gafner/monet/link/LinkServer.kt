@@ -4,7 +4,6 @@ import com.gafner.monet.engine.CustomizationEngine
 import com.gafner.monet.store.MonetPathsService
 import com.gafner.monet.tools.ToolHandlers
 import com.gafner.monet.store.RecordStore
-import com.intellij.ide.plugins.PluginManagerCore
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationInfo
 import com.intellij.openapi.application.ApplicationManager
@@ -13,7 +12,6 @@ import com.intellij.openapi.application.PathManager
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
 import com.intellij.openapi.diagnostic.logger
-import com.intellij.openapi.extensions.PluginId
 import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.project.ProjectManager
@@ -224,6 +222,8 @@ class LinkServer(private val cs: CoroutineScope) : Disposable {
     if (method != "POST") return error(405, "use POST")
     val approval = LinkApproval.getInstance()
     if (!approval.allowed) {
+      // Spec §7.3: an authenticated request while the user has not said yes (or said "Not now") asks at the moment of need.
+      approval.askWhenNeeded()
       if (path != STATE_PATH) return Answer(403, buildJsonObject { put("link", WAITING) })
     }
     else {
@@ -329,6 +329,7 @@ class LinkServer(private val cs: CoroutineScope) : Disposable {
       server.stop(0)
     }
     catch (e: Exception) {
+      if (e is CancellationException || e is ProcessCanceledException) throw e
       LOG.debug("closing the link socket after a failed start", e)
     }
     executor?.shutdownNow()
@@ -350,7 +351,7 @@ class LinkServer(private val cs: CoroutineScope) : Disposable {
         configDir = PathManager.getConfigDir().toString(),
         pluginsDir = PathManager.getPluginsDir().toString(),
       ),
-      pluginVersion = PluginManagerCore.getPlugin(PluginId.getId(OWN_PLUGIN_ID))?.version ?: "unknown",
+      pluginVersion = CustomizationEngine.getInstance().ownVersion(),
       projects = projects,
     )
   }
@@ -376,7 +377,6 @@ class LinkServer(private val cs: CoroutineScope) : Disposable {
     const val HOST: String = "127.0.0.1"
     const val STATE_PATH: String = "/v1/state"
     const val WAITING: String = "waiting for approval in the IDE"
-    private const val OWN_PLUGIN_ID = "com.gafner.monet"
     private const val TOKEN_BYTES = 32
     private const val POOL_SIZE = 4
     private const val MAX_BODY = 1 shl 20

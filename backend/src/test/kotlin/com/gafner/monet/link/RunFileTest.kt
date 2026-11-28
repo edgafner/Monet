@@ -51,6 +51,16 @@ class RunFileTest {
     tmp.deleteRecursively()
   }
 
+  /** Final review minor: printing a RunInfo (a log line, an assertion message) never shows the token. */
+  @Test
+  fun toStringHidesTheToken() {
+    val secret = "ab".repeat(32)
+    val text = info.copy(token = secret).toString()
+    assertFalse(secret in text, text)
+    assertTrue("token=<hidden>" in text, text)
+    assertTrue("port=41234" in text, text)
+  }
+
   @Test
   fun writeIsCreateNew0600() {
     rf.write(info)

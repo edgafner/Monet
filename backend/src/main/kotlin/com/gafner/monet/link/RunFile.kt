@@ -26,7 +26,8 @@ data class IdeInfo(
 
 /**
  * What the connector reads to reach this IDE (spec §7.2): the loopback address and port, the link's token (32 random bytes as
- * lowercase hex), the IDE, our plugin's version and the open project folders.
+ * lowercase hex), the IDE, our plugin's version and the open project folders. [toString] leaves the token out, so a log line
+ * or an assertion message that prints one never shows it.
  */
 @Serializable
 data class RunInfo(
@@ -37,7 +38,10 @@ data class RunInfo(
   val ide: IdeInfo,
   val pluginVersion: String,
   val projects: List<String>,
-)
+) {
+  override fun toString(): String =
+    "RunInfo(protocol=$protocol, host=$host, port=$port, token=<hidden>, ide=$ide, pluginVersion=$pluginVersion, projects=$projects)"
+}
 
 /**
  * The run file `ide-<pid>.json` in the private folder's `run/` (spec §7.2, §5). [write] creates it new with mode 0600 in one step

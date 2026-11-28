@@ -230,6 +230,47 @@ class LinkServerTest : MonetLightTestCase() {
     }
   }
 
+  /**
+   * Final review I3: after "Not now" an authenticated request asks again at the moment of need (spec §7.3), at most once per
+   * 10 minutes; an unauthenticated one never does.
+   */
+  fun testRequestAfterNotNowAsksAgainAtMostEveryTenMinutes() {
+    run {
+      val seen = captureNotifications()
+      fun questions() = seen.count { it.actions.map { a -> a.templateText }.containsAll(listOf("Allow", "Not now")) }
+      val realClock = approval.clock
+      var now = System.currentTimeMillis()
+      approval.clock = { now }
+      try {
+        approval.deny()
+        server.start()
+        // Right after "Not now": no new question.
+        assertEquals(403, call("/v1/tools/customization_list").status)
+        assertEquals(0, questions())
+        // Ten minutes later a request asks; a forged one would not have.
+        now += LinkApproval.ASK_AGAIN_AFTER_MS
+        assertEquals(401, call("/v1/state", key = ByteArray(32)).status)
+        assertEquals(0, questions())
+        assertEquals(403, call("/v1/tools/customization_list").status)
+        assertEquals(1, questions())
+        // Showing: further requests add nothing; after another "Not now", not again within ten minutes.
+        assertEquals(200, call("/v1/state").status)
+        assertEquals(1, questions())
+        approval.deny()
+        now += LinkApproval.ASK_AGAIN_AFTER_MS - 1
+        call("/v1/tools/customization_list")
+        assertEquals(1, questions())
+        now += 1
+        call("/v1/state")
+        assertEquals(2, questions())
+      }
+      finally {
+        approval.clock = realClock
+        approval.allow()
+      }
+    }
+  }
+
   fun testStartOnceOnWindowsStartsNothing() {
     run {
       // setUp started the link for the other tests; this one checks that StartOnce starts nothing.
