@@ -41,11 +41,13 @@ class OpenDialogsTest {
         println("OpenDialogsTest with the modal Settings open (${bridge.modalDialogTitles()}): $blocked after $settingsTook (baseline apply $baseline)")
         assertEquals("BLOCKED", outcomeOf(blocked), blocked)
         assertTrue("Settings" in messageOf(blocked), "the message does not name the dialog: ${messageOf(blocked)}")
+        // About 10 s: the wait itself, plus at most the work before it (as long as the baseline apply) and a margin.
         assertTrue(settingsTook >= 10.seconds, "blocked after $settingsTook, before the 10 s wait ended")
+        assertTrue(settingsTook <= 10.seconds + baseline + 3.seconds, "blocked after $settingsTook: much later than the 10 s wait (baseline apply $baseline)")
         assertEquals(1, bridge.closeModalDialogs())
 
         bridge.openSettingsLater(PLUGINS_PAGE)
-        waitUntil("the modal Settings dialog on the Plugins page shows", 30.seconds) { bridge.modalDialogTitles().isNotEmpty() }
+        waitUntil("the modal Settings dialog on the Plugins page shows", 30.seconds) { bridge.modalDialogTitles().isNotEmpty() && bridge.pluginsPageShowing() }
         val (atOnce, pluginsTook) = timed { bridge.applyAndWait(id, APPLY_WAIT_MS) }
         println("OpenDialogsTest with the Plugins page open (modal): $atOnce after $pluginsTook")
         assertBlockedAtOnce(atOnce, pluginsTook, baseline)
@@ -69,10 +71,11 @@ class OpenDialogsTest {
         val (notBlocked, took) = timed { bridge.applyAndWait(id, APPLY_WAIT_MS) }
         println("OpenDialogsTest with the non-modal Settings window open (${bridge.dialogTitles()}): $notBlocked after $took")
         assertEquals("LOADED", outcomeOf(notBlocked), "a non-modal Settings window on another page does not block: $notBlocked")
+        assertTrue(took < 10.seconds, "the apply waited for the non-modal Settings window ($took)")
 
         changeSource(ide, id, "v4")
         bridge.openSettingsLater(PLUGINS_PAGE)
-        Thread.sleep(3_000)
+        waitUntil("the Settings window shows the Plugins page", 30.seconds) { bridge.pluginsPageShowing() }
         val (atOnce, pluginsTook) = timed { bridge.applyAndWait(id, APPLY_WAIT_MS) }
         println("OpenDialogsTest with the Plugins page open (non-modal window, ${bridge.dialogTitles()}): $atOnce after $pluginsTook")
         assertBlockedAtOnce(atOnce, pluginsTook, baseline)
@@ -80,7 +83,7 @@ class OpenDialogsTest {
       }
     }
     finally {
-      ide.projectDir.toFile().deleteRecursively()
+      ide.cleanUp()
     }
   }
 

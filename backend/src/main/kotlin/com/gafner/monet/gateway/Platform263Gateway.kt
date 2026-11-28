@@ -38,6 +38,9 @@ import com.intellij.platform.buildData.productInfo.ProductInfoLayoutItemKind
 import com.intellij.platform.ide.productInfo.IdeProductInfo
 import com.intellij.util.lang.ZipFilePool
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
 import org.jetbrains.annotations.TestOnly
 import java.io.IOException
@@ -45,6 +48,7 @@ import java.lang.invoke.MethodHandle
 import java.lang.invoke.MethodHandleProxies
 import java.lang.invoke.MethodHandles
 import java.lang.invoke.MethodType
+import java.lang.reflect.Field
 import java.nio.file.Files
 import java.nio.file.InvalidPathException
 import java.nio.file.LinkOption
@@ -57,6 +61,46 @@ import java.util.concurrent.FutureTask
 import kotlin.coroutines.cancellation.CancellationException
 
 private val LOG = logger<Platform263Gateway>()
+
+/**
+ * The map field `pool` (jar path to cached jar) of the class-loader zip cache [poolClass] or one of its superclasses, or null when it
+ * has none: the one place the gateway knows the private shape of 263's `ZipFilePoolImpl` (findings §18.23). Public for the light
+ * test that pins that shape.
+ */
+fun poolMapField(poolClass: Class<*>): Field? =
+  generateSequence(poolClass) { it.superclass }
+    .firstNotNullOfOrNull { c -> c.declaredFields.firstOrNull { it.name == "pool" && Map::class.java.isAssignableFrom(it.type) } }
+
+/**
+ * Drops [jar] from the class-loader zip cache [pool] (see [poolMapField]), so the next class loader that reads that path reads the
+ * file as it is now. True when it was dropped (or was not cached); false, with a warning, when [pool] is not the shape this code
+ * knows. Public for the light test that pins it (light tests run without the IDE's cache, findings §18.23).
+ */
+fun dropFromClassLoaderPool(pool: ZipFilePool, jar: Path): Boolean {
+  val field = poolMapField(pool.javaClass)
+  if (field == null) {
+    LOG.warn("the IDE's class-loader zip cache (${pool.javaClass.name}) has no map field 'pool': a re-applied customization would run its previous classes")
+    return false
+  }
+  try {
+    field.isAccessible = true
+    val map = field.get(pool) as MutableMap<*, *>
+    val target = jar.toAbsolutePath().normalize()
+    val keys = map.keys.filter { it is Path && it.toAbsolutePath().normalize() == target }
+    for (key in keys) map.remove(key)
+    if (keys.isNotEmpty()) LOG.info("dropped $target from the IDE's class-loader zip cache")
+    return true
+  }
+  catch (e: ReflectiveOperationException) {
+    LOG.warn("cannot drop $jar from the IDE's class-loader zip cache: a re-applied customization would run its previous classes", e)
+    return false
+  }
+  catch (e: RuntimeException) {
+    if (e is ProcessCanceledException || e is CancellationException) throw e
+    LOG.warn("cannot drop $jar from the IDE's class-loader zip cache: a re-applied customization would run its previous classes", e)
+    return false
+  }
+}
 
 /**
  * [PlatformGateway] for IntelliJ Platform branch 263. A plain class: the engine holds one, each light test its own.
@@ -161,7 +205,9 @@ class Platform263Gateway : PlatformGateway {
     }
     // The installed copy keeps the file name of every earlier build of this id: the IDE's class-loader zip cache must not hand the
     // new class loader the old build's classes (findings §18.23).
-    evictFromClassLoaderPool(pluginsDir().resolve(jar.fileName.toString()))
+    if (!evictFromClassLoaderPool(pluginsDir().resolve(jar.fileName.toString()))) {
+      return InstallResult.NeedsRestart("the IDE's class-loader cache cannot be cleared for ${jar.fileName}: restart to load the new version")
+    }
     val ok = onEdtWithoutOurFrames(MethodHandles.insertArguments(INSTALL, 0, jar, descriptor)) as Boolean
     return when {
       !ok -> InstallResult.NeedsRestart("the IDE asked for a restart")
@@ -468,14 +514,26 @@ class Platform263Gateway : PlatformGateway {
    * cancellable once it runs on the EDT, as before.
    */
   private suspend fun onEdtWithoutOurFrames(call: MethodHandle): Any? = withContext(Dispatchers.IO) {
-    val task = FutureTask(MethodHandleProxies.asInterfaceInstance(Callable::class.java, call.asType(MethodType.methodType(Any::class.java))))
+    // The EDT may run it long after it was queued: when the job was cancelled meanwhile (also when our plugin unloads, which
+    // cancels the engine's scope), the platform is not called. The check is `Job.isActive` through a method handle too, so it adds
+    // no frame of ours either.
+    val skipped = Any()
+    val guarded = MethodHandles.guardWithTest(
+      IS_ACTIVE.bindTo(coroutineContext.job),
+      call.asType(MethodType.methodType(Any::class.java)),
+      MethodHandles.constant(Any::class.java, skipped),
+    )
+    val task = FutureTask(MethodHandleProxies.asInterfaceInstance(Callable::class.java, guarded))
     ApplicationManager.getApplication().invokeAndWait(task, ModalityState.nonModal())
-    try {
+    val result = try {
       task.get()
     }
     catch (e: ExecutionException) {
       throw e.cause ?: e
     }
+    ensureActive()
+    if (result === skipped) throw CancellationException("cancelled before the IDE ran it")
+    result
   }
 
   /**
@@ -483,32 +541,13 @@ class Platform263Gateway : PlatformGateway {
    * `ZipFilePoolImpl` that keeps each opened jar by its path for the whole session and has no call to forget one). A customization
    * is always installed as the same `monet-<hash12>.jar`, so without this the class loader of a new build is handed the old build's
    * cached jar and runs the old classes (findings §18.23, seen only in a real IDE: light tests run without that cache). The entry's
-   * old copy stays reachable from the old class loader as long as that lives, and only from it. Does nothing when the IDE has no
-   * such cache; when its shape is not the expected one it logs a warning and does nothing.
+   * old copy stays reachable from the old class loader as long as that lives, and only from it. True when there is nothing to drop
+   * (no such cache) or it was dropped; false, with a warning, when the cache is not the shape this code knows, so the caller can
+   * refuse a live load instead of loading stale classes.
    */
-  private fun evictFromClassLoaderPool(jar: Path) {
-    val pool = ZipFilePool.PATH_CLASSLOADER_POOL ?: return
-    val field = generateSequence<Class<*>>(pool.javaClass) { it.superclass }
-      .firstNotNullOfOrNull { c -> c.declaredFields.firstOrNull { it.name == "pool" && Map::class.java.isAssignableFrom(it.type) } }
-    if (field == null) {
-      LOG.warn("the IDE's class-loader zip cache (${pool.javaClass.name}) has no map field 'pool': a re-applied customization may run its previous classes")
-      return
-    }
-    try {
-      field.isAccessible = true
-      val map = field.get(pool) as MutableMap<*, *>
-      val target = jar.toAbsolutePath().normalize()
-      val keys = map.keys.filter { it is Path && it.toAbsolutePath().normalize() == target }
-      for (key in keys) map.remove(key)
-      if (keys.isNotEmpty()) LOG.info("dropped $target from the IDE's class-loader zip cache")
-    }
-    catch (e: ReflectiveOperationException) {
-      LOG.warn("cannot drop $jar from the IDE's class-loader zip cache: a re-applied customization may run its previous classes", e)
-    }
-    catch (e: RuntimeException) {
-      if (e is ProcessCanceledException || e is CancellationException) throw e
-      LOG.warn("cannot drop $jar from the IDE's class-loader zip cache: a re-applied customization may run its previous classes", e)
-    }
+  private fun evictFromClassLoaderPool(jar: Path): Boolean {
+    val pool = ZipFilePool.PATH_CLASSLOADER_POOL ?: return true
+    return dropFromClassLoaderPool(pool, jar)
   }
 
   private fun isLoadedAtAll(pluginId: String): Boolean =
@@ -556,16 +595,20 @@ class Platform263Gateway : PlatformGateway {
     const val UPDATE_HOST = "updates.monet.invalid"
 
     /** `PluginInstaller.installAndLoadDynamicPlugin(Path, IdeaPluginDescriptorImpl)`, for [onEdtWithoutOurFrames]. */
-    val INSTALL: MethodHandle = MethodHandles.publicLookup().findStatic(
+    private val INSTALL: MethodHandle = MethodHandles.publicLookup().findStatic(
       PluginInstaller::class.java, "installAndLoadDynamicPlugin",
       MethodType.methodType(Boolean::class.javaPrimitiveType, Path::class.java, IdeaPluginDescriptorImpl::class.java),
     )
 
     /** `PluginInstaller.uninstallDynamicPlugin(PluginMainDescriptor)`, for [onEdtWithoutOurFrames]. */
-    val UNINSTALL: MethodHandle = MethodHandles.publicLookup().findStatic(
+    private val UNINSTALL: MethodHandle = MethodHandles.publicLookup().findStatic(
       PluginInstaller::class.java, "uninstallDynamicPlugin",
       MethodType.methodType(Boolean::class.javaPrimitiveType, PluginMainDescriptor::class.java),
     )
+
+    /** `Job.isActive`, the guard of [onEdtWithoutOurFrames]. */
+    private val IS_ACTIVE: MethodHandle =
+      MethodHandles.publicLookup().findVirtual(Job::class.java, "isActive", MethodType.methodType(Boolean::class.javaPrimitiveType))
 
     /**
      * The plugin ids (main plugins, content modules and their sub-descriptors) whose loaded state differs between [current] and

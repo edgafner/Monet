@@ -19,8 +19,9 @@ import kotlin.time.Duration.Companion.seconds
  * Per fixture: apply, show its tool window, restart (the IDE restores it visible from the saved layout, the case of the spike),
  * apply a changed version, remove. Passes only when the IDE's own check logs no "expected to unload but are still referenced"
  * line for it, shows no "Restart advised" notification, and Monet's own check (a weak reference, 20 s) leaves no note. The
- * negative control runs the same steps with hide-before-unload switched off and must see the leak: otherwise this test proves
- * nothing.
+ * negative control runs the same steps with hide-before-unload switched off and was meant to see the leak. It is `@Disabled`:
+ * 263.8311.100 no longer leaks a visible tool window (findings §18.23; the detectors do fire for a build pinned on purpose). So the
+ * positive test proves "the replaced and the removed build are freed", but not that hiding is what frees them.
  */
 @Tag("ui")
 class ToolWindowLeakTest {
@@ -103,7 +104,7 @@ class ToolWindowLeakTest {
       return seen
     }
     finally {
-      ide.projectDir.toFile().deleteRecursively()
+      ide.cleanUp()
     }
   }
 

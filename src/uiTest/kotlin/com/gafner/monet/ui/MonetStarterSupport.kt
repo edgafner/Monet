@@ -55,6 +55,7 @@ interface MonetTestBridge {
   fun openSettingsLater(configurableId: String)
   fun modalDialogTitles(): String
   fun dialogTitles(): String
+  fun pluginsPageShowing(): Boolean
   fun closeModalDialogs(): Int
 }
 
@@ -101,6 +102,12 @@ class MonetIde(val context: IDETestContext, val projectDir: Path, val home: Path
       waitUntil("Monet's test bridge answers", 2.minutes) { runCatching { bridge().processId() > 0 }.getOrDefault(false) }
       block()
     }
+  }
+
+  /** Deletes the test's project folder and its temporary `user.home` (with its `~/.monet` and private folder). */
+  fun cleanUp() {
+    projectDir.toFile().deleteRecursively()
+    home.toFile().deleteRecursively()
   }
 
   /** Marks now as the moment of the last unload (an apply that replaced a build, a disable or a remove). */

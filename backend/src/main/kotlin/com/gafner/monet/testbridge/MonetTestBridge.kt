@@ -8,7 +8,7 @@ import com.gafner.monet.link.LinkServer
 import com.gafner.monet.store.CustomizationId
 import com.gafner.monet.store.MonetPathsService
 import com.gafner.monet.store.RecordStore
-import com.intellij.ide.plugins.PluginManagerCore
+import com.intellij.ide.plugins.PluginManager
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.application.PathManager
@@ -24,6 +24,8 @@ import com.intellij.openapi.ui.DialogWrapper
 import com.intellij.openapi.wm.ToolWindowManager
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
+import java.awt.Component
+import java.awt.Container
 import java.awt.Dialog
 import java.awt.Window
 import java.nio.file.Files
@@ -133,7 +135,7 @@ class MonetTestBridge {
   fun callStatic(id: String, className: String, method: String): String {
     guard()
     val pluginId = idOf(id).pluginId
-    val descriptor = PluginManagerCore.getPlugin(PluginId.getId(pluginId))
+    val descriptor = PluginManager.getInstance().findEnabledPlugin(PluginId.getId(pluginId))
     val loader = checkNotNull(descriptor?.pluginClassLoader) { "$pluginId is not loaded" }
     return Class.forName(className, true, loader).getMethod(method).invoke(null).toString()
   }
@@ -209,6 +211,17 @@ class MonetTestBridge {
   fun dialogTitles(): String {
     guard()
     return onEdt { Window.getWindows().filterIsInstance<Dialog>().filter { it.isShowing }.joinToString("\n") { it.title.orEmpty() } }
+  }
+
+  /** Whether a showing window shows the Plugins settings page (a showing component of the platform's `newui` plugins UI). */
+  fun pluginsPageShowing(): Boolean {
+    guard()
+    return onEdt {
+      Window.getWindows().any { w ->
+        w.isShowing && generateSequence(listOf<Component>(w)) { level -> level.flatMap { (it as? Container)?.components?.toList().orEmpty() }.takeIf { it.isNotEmpty() } }
+          .take(64).flatten().any { it.isShowing && it.javaClass.name.startsWith("com.intellij.ide.plugins.newui.") }
+      }
+    }
   }
 
   /** Closes every showing modal dialog that is a `DialogWrapper`, with the cancel code; returns how many. */

@@ -159,7 +159,7 @@ class RestartTest {
       block(ide)
     }
     finally {
-      ide.projectDir.toFile().deleteRecursively()
+      ide.cleanUp()
     }
   }
 

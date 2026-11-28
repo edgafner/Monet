@@ -30,7 +30,7 @@ class RustRoverCompileTest {
       }
     }
     finally {
-      ide.projectDir.toFile().deleteRecursively()
+      ide.cleanUp()
     }
   }
 }

@@ -61,7 +61,7 @@ class UpdateSourceTest {
       }
     }
     finally {
-      ide.projectDir.toFile().deleteRecursively()
+      ide.cleanUp()
     }
   }
 

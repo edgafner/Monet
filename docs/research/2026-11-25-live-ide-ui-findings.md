@@ -960,8 +960,13 @@ KillOutdatedProcesses killed one of these Gradle runs (exit 143) when a cleanup 
   same `monet-<hash12>.jar`, so the new build's loader was handed the old build's cached (mapped) jar: the descriptor said version
   2, the classes answered "v1" (tool window and Compose fixtures alike, with and without hide-before-unload). Light tests never
   saw it: they run without that cache (§18.20). `Platform263Gateway` now drops the jar's entry from the pool's map (reflection on
-  its private `pool` field; a warning and no change if the shape differs) before every install and after every uninstall. With
-  it, every changed apply in these tests runs the new code (`callStatic` → "v2").
+  its private `pool` field) before every install and after every uninstall. If a cache is set but its shape is unknown,
+  `installAndLoad` refuses the live load ("restart to load the new version") instead of loading stale classes. With it, every
+  changed apply in these tests runs the new code (`callStatic` → "v2"). The light tests' plugin class loaders do not read through
+  the cache even when `PATH_CLASSLOADER_POOL` is set (checked: a gateway replace runs the new classes there with or without the
+  drop), so `GatewayZipCacheTest` pins the dependency on the cache class itself: a jar read through `ZipFilePoolImpl` is served
+  stale after the file is replaced, and served fresh after `dropFromClassLoaderPool` (that test fails with the drop disabled);
+  `ZipFilePoolImpl` still has its `pool` map; a cache without it makes `installAndLoad` answer `NeedsRestart`.
 - **(c) Visible tool window, the negative control: no leak without hide-before-unload.** Apply, show the tool window, restart
   (it comes back visible from the saved layout, checked), apply a changed version with `setSkipHideBeforeUnload(true)`, remove:
   no "still referenced" line, no "Restart advised", no note — for the Swing fixture and for the Compose/Jewel one. The detectors
@@ -978,9 +983,13 @@ KillOutdatedProcesses killed one of these Gradle runs (exit 143) when a cleanup 
   off and on; a storage closed then keeps the stack of its `close()` for the life of the IDE, and our coroutine's frame was on
   the EDT's stack under `PluginInstaller`. The gateway now runs `installAndLoadDynamicPlugin` and `uninstallDynamicPlugin` as a
   `FutureTask` of a JDK-made proxy of a method handle through `invokeAndWait` (no Monet frame on the EDT's stack, as the Compose
-  warm-up in §18.21); the rare "loaded but disabled on disk" uninstall keeps the old one-block path. After it: "Successfully
+  warm-up in §18.21); the method handle is guarded by `Job.isActive` (also a method handle), so work the EDT reaches after the job
+  was cancelled (our unload cancels the engine's scope) never calls the platform. The rare "loaded but disabled on disk" uninstall
+  keeps the old one-block path. After it: "Successfully
   unloaded plugin com.gafner.monet (no strong references to classloader in .hprof file)", and `ownPluginUnloadsCleanlyWithLinkRunning`
-  passes (port refused, run file gone, no `K2JVMCompiler` descendant of the IDE, no line naming Monet).
+  passes. Its final form: apply, a changed apply and a remove (install and uninstall both from the engine), then a Compose apply
+  whose `K2JVMCompiler` process is running when Monet is unloaded; after the unload the port is refused, the run file is gone, the
+  compiler process is gone and that build never loads, and the IDE names no class loader of Monet.
 - **(b) An old-branch build after an IDE upgrade: 263 keeps the incompatible descriptor in the plugin set.** With the installed
   jar rewritten to `since-build="253"` / `until-build="253.*"` and the record's `builtForBranch` to 253, the IDE refuses the jar
   at startup but `PluginManagerCore.getPlugin(id)` still returns it, not loaded, so `inPluginSetNotLoaded` was true and the
