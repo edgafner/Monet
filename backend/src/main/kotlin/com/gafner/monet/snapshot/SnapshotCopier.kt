@@ -104,6 +104,7 @@ class SnapshotCopier(
       val name = entry.fileName.toString()
       val rel = prefix + name
       if (run.started.elapsedNow() > timeout) refuse(rel, "the copy took longer than the time limit of $timeout")
+      checkName(name, rel)
       val attrs = attributes(entry, rel)
       when {
         attrs.isSymbolicLink -> refuse(rel, "a symbolic link is not allowed")
@@ -142,6 +143,15 @@ class SnapshotCopier(
         }
       }
     }
+  }
+
+  /**
+   * Every file and folder name is ASCII letters, digits, `.`, `_`, `-` and space. File systems (APFS, NTFS) fold case with full
+   * Unicode and normalize, so `re\u017Fources` (long s) or an NFD name would alias `resources` after the rules below ran on the
+   * copied name. Refusing everything else leaves only ASCII case to fold, which the resource rules compare case-insensitively.
+   */
+  private fun checkName(name: String, rel: String) {
+    if (!NAME.matches(name)) refuse(rel, "refused: file names may use only ASCII letters, digits, '.', '_', '-' and space")
   }
 
   /**
@@ -191,6 +201,7 @@ class SnapshotCopier(
   private fun refuse(path: String, reason: String): Nothing = throw RefusedException(path, reason)
 
   private companion object {
+    val NAME = Regex("[A-Za-z0-9._ -]+")
     val PRIVATE_DIR = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"))
   }
 }

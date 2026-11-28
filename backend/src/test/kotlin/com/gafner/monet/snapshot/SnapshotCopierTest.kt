@@ -151,6 +151,18 @@ class SnapshotCopierTest {
   }
 
   @Test
+  fun refusesNamesThatFileSystemFoldingCouldAlias() {
+    // U+017F (long s) folds to "s" on APFS, so this is resources/META-INF/plugin.xml to the file system.
+    val aliased = "re\u017Fources/META-INF/plugin.xml"
+    val r = copyOf(aliased) as Refused
+    assertEquals("re\u017Fources", r.path)
+    assertContains(r.reason, "names")
+    // Ä written as one NFC character
+    assertEquals("src/\u00C4.kt", (copyOf("src/\u00C4.kt") as Refused).path)
+    assertIs<Ok>(copyOf("src/My File-1_a.kt"))
+  }
+
+  @Test
   fun xmlOutsideResourcesIsNotRestricted() {
     assertIs<Ok>(copyOf("src/config.xml"))
   }
