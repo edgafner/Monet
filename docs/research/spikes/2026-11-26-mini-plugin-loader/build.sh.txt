@@ -1,0 +1,27 @@
+#!/bin/zsh
+set -e
+SP=$1; IDE="$HOME/Applications/IntelliJ IDEA.app/Contents"; JBR="$IDE/jbr/Contents/Home"
+G=~/.gradle/caches/modules-2/files-2.1
+j() { find "$G/$1/$2" -name "$(basename $1 | sed 's/.*\///')*$2.jar" -o -name "*-$2.jar" 2>/dev/null | command grep -v sources | head -1; }
+jar_of() { find "$G/$1/$2" -name "*.jar" ! -name '*sources*' ! -name '*javadoc*' | head -1; }
+CC=$(print -l \
+  $(jar_of org.jetbrains.kotlin/kotlin-compiler-embeddable 2.4.21) \
+  $(jar_of org.jetbrains.kotlin/kotlin-stdlib 2.4.21) \
+  $(jar_of org.jetbrains.kotlin/kotlin-script-runtime 2.4.21) \
+  $(jar_of org.jetbrains.kotlin/kotlin-reflect 2.4.21) \
+  $(jar_of org.jetbrains.kotlin/kotlin-daemon-embeddable 2.4.21) \
+  $(jar_of org.jetbrains.kotlinx/kotlinx-coroutines-core-jvm 1.10.2) \
+  $(jar_of org.jetbrains.intellij.deps/trove4j 1.0.20200330) \
+  $(jar_of org.jetbrains/annotations 26.0.2) | paste -sd: -)
+CP=$( (find "$IDE/lib" -maxdepth 1 -name '*.jar'; find "$IDE/plugins/platform-compose-plugin/lib" -name '*.jar') | paste -sd: -)
+rm -rf "$SP/out"; mkdir -p "$SP/out/classes"
+start=$(date +%s)
+"$JBR/bin/java" -Xmx2g -cp "$CC" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler \
+  -no-stdlib -no-reflect -jdk-home "$JBR" -jvm-target 21 \
+  -Xplugin="$SP/deps-download/compose.jar" \
+  -classpath "$CP" -d "$SP/out/classes" "$SP/src/spike"
+echo "compile seconds: $(( $(date +%s) - start ))"
+cp -R "$SP/src/META-INF" "$SP/out/classes/"
+mkdir -p "$SP/out/spike-mini/lib"
+(cd "$SP/out/classes" && "$JBR/bin/jar" cf "$SP/out/spike-mini/lib/spike-mini.jar" . 2>/dev/null || zip -qr "$SP/out/spike-mini/lib/spike-mini.jar" .)
+unzip -l "$SP/out/spike-mini/lib/spike-mini.jar"

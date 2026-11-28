@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""Throwaway stand-in for the IDE plugin's local endpoint (mod spike).
+
+Listens on 127.0.0.1 (random port) and on a Unix socket. Every request needs the
+token from run/ide.json. Requests that carry an Origin header are refused, the way
+the real endpoint would refuse a web page. Exits by itself after two hours.
+"""
+import json
+import os
+import secrets
+import socketserver
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+RUN = sys.argv[1]
+SOCK = sys.argv[2]
+TOKEN = secrets.token_hex(16)
+STATE = {"installed": False, "calls": 0}
+JOBS = {}
+LOCK = threading.Lock()
+LOG = os.path.join(RUN, "requests.log")
+INFO = os.path.join(RUN, "ide.json")
+
+
+def log(line):
+    with LOCK:
+        with open(LOG, "a") as f:
+            f.write(time.strftime("%H:%M:%S ") + line + "\n")
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    transport = "tcp"
+
+    def log_message(self, *args):
+        pass
+
+    def address_string(self):
+        return self.transport
+
+    def _send(self, code, obj):
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        return json.loads(self.rfile.read(n) or b"{}") if n else {}
+
+    def _guard(self):
+        origin = self.headers.get("Origin")
+        ok = self.headers.get("X-Spike-Token") == TOKEN
+        log(f"{self.transport} {self.command} {self.path} token={'ok' if ok else 'BAD'} origin={origin}")
+        if origin is not None:
+            self._send(403, {"error": "requests with an Origin header are refused"})
+            return False
+        if not ok:
+            self._send(401, {"error": "missing or wrong token"})
+            return False
+        with LOCK:
+            STATE["calls"] += 1
+        return True
+
+    def do_GET(self):
+        if not self._guard():
+            return
+        u = urlparse(self.path)
+        q = parse_qs(u.query)
+        if u.path == "/status":
+            self._send(200, {"installed": STATE["installed"], "ide": "Stand-in IDE", "calls": STATE["calls"]})
+        elif u.path == "/job/wait":
+            job = JOBS.get(q.get("id", [""])[0])
+            if not job:
+                self._send(404, {"error": "no such job"})
+                return
+            wait = min(float(q.get("wait", ["25"])[0]), 28.0)
+            done = job["event"].wait(wait)
+            self._send(200, {"done": done, "result": job.get("result") if done else None})
+        else:
+            self._send(404, {"error": "unknown path"})
+
+    def do_POST(self):
+        if not self._guard():
+            return
+        u = urlparse(self.path)
+        body = self._body()
+        if u.path == "/install":
+            STATE["installed"] = True
+            self._send(200, {"installed": True})
+        elif u.path == "/uninstall":
+            STATE["installed"] = False
+            self._send(200, {"installed": False})
+        elif u.path == "/tool/echo":
+            self._send(200, {"echo": body.get("text"), "transport": self.transport, "at": time.strftime("%H:%M:%S")})
+        elif u.path == "/job/start":
+            secs = float(body.get("seconds", 5))
+            jid = secrets.token_hex(4)
+            job = {"event": threading.Event()}
+            JOBS[jid] = job
+
+            def finish():
+                time.sleep(secs)
+                job["result"] = f"job {jid} finished after {secs:g}s"
+                job["event"].set()
+
+            threading.Thread(target=finish, daemon=True).start()
+            self._send(200, {"id": jid})
+        else:
+            self._send(404, {"error": "unknown path"})
+
+
+class UnixHandler(Handler):
+    transport = "unix"
+
+
+class ThreadingUnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+
+def cleanup():
+    for p in (INFO, SOCK):
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+
+
+def expire():
+    log("two hours passed, exiting")
+    cleanup()
+    os._exit(0)
+
+
+def main():
+    os.makedirs(RUN, exist_ok=True)
+    os.makedirs(os.path.dirname(SOCK), exist_ok=True)
+    try:
+        os.unlink(SOCK)
+    except FileNotFoundError:
+        pass
+    tcp = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    tcp.daemon_threads = True
+    ux = ThreadingUnixHTTPServer(SOCK, UnixHandler)
+    os.chmod(SOCK, 0o600)
+    info = {"pid": os.getpid(), "port": tcp.server_address[1], "token": TOKEN, "socket": SOCK, "ide": "Stand-in IDE"}
+    fd = os.open(INFO, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(info, f)
+    threading.Thread(target=ux.serve_forever, daemon=True).start()
+    timer = threading.Timer(2 * 3600, expire)
+    timer.daemon = True
+    timer.start()
+    log(f"started pid={os.getpid()} port={info['port']}")
+    try:
+        tcp.serve_forever()
+    finally:
+        cleanup()
+
+
+if __name__ == "__main__":
+    main()

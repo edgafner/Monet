@@ -1,0 +1,3 @@
+{"phase":"connected","ide":"IntelliJ IDEA 2026.3.1 RC","detail":""}
+job 7d825f58 finished after 70s. The mod waited 70s in 3 request(s).
+exit=0

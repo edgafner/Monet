@@ -1,0 +1,22 @@
+<idea-plugin>
+  <id>spike.mini</id>
+  <name>Spike Mini (throwaway)</name>
+  <version>0.0.3</version>
+  <vendor>spike</vendor>
+  <description>Throwaway spike: a mini plugin compiled by a bundled compiler and loaded live.</description>
+  <idea-version since-build="263"/>
+  <dependencies>
+    <plugin id="com.intellij.modules.platform"/>
+    <module name="intellij.libraries.compose.runtime.desktop"/>
+    <module name="intellij.libraries.compose.foundation.desktop"/>
+    <module name="intellij.platform.jewel.foundation"/>
+    <module name="intellij.platform.jewel.ui"/>
+    <module name="intellij.platform.jewel.ideLafBridge"/>
+    <module name="intellij.platform.compose"/>
+  </dependencies>
+  <extensions defaultExtensionNs="com.intellij">
+    <applicationConfigurable id="spike.mini.settings" parentId="tools" displayName="Spike Mini" instance="spike.mini.SpikeConfigurable"/>
+    <codeInsight.lineMarkerProvider language="kotlin" implementationClass="spike.mini.SpikeLineMarkerProvider"/>
+    <toolWindow id="Spike Mini" anchor="right" factoryClass="spike.mini.SpikeToolWindowFactory"/>
+  </extensions>
+</idea-plugin>

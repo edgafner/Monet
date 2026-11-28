@@ -1,0 +1,557 @@
+# Live IDE UI from Claude Code: research findings
+
+Date: 2026-11-25
+Goal: a **Claude Code plugin** (not a JetBrains plugin) that lets Claude Code users say
+"create a button…", "create a tool window…" and see that UI appear live in their running JetBrains IDE.
+
+Machine checked: IntelliJ IDEA **2026.3.1 (263.8311.30)**, with RustRover 2026.3 also installed.
+
+> **Note (2026-11-27):** the goal line above and TL;DR items 2 and 4 describe the starting point. The direction
+> changed during the research: we build **our own IDE plugin plus a Claude Code plugin it installs**, with no
+> dependency on LivePlugin (sections 7–13). The design is in
+> `docs/superpowers/specs/2026-11-27-live-ide-customizations-design.md`.
+
+---
+
+## TL;DR
+
+1. **Kotlin Notebook can't be the runtime.** JetBrains sunset it in 2026.2. It was unbundled from IDEA, and JetBrains
+   publishes **no compatible plugin for 2026.3+**. The user's IDE is 2026.3.1, so the notebook path is dead there.
+   Its *ideas* are still worth reusing: a disposable tied to each run, `runInEdt`, `registerExtension`, `loadPlugins`.
+2. **LivePlugin is the only maintained in-IDE runtime, and it now has MCP.** v0.12.x (Oct–Nov 2026) adds an
+   MCP toolset to the IDE's built-in MCP server: `run_live_plugin`, `unload_live_plugin`, `list_ide_errors`,
+   `read_ide_log`, `find_ide_actions`, `run_ide_action`, `get_intellij_source_code_path`, and more.
+   It's **off by default** (opt-in setting + IDE restart).
+3. **The built-in JetBrains MCP server can't run code.** It has file, search, refactor, run-config, terminal and VCS tools.
+   `execute_tool` only dispatches to other MCP tools by name. A Claude plugin can't put UI on screen with it alone.
+4. **A Claude Code plugin can't ship the IDE-side runtime.** It can ship skills, commands, agents, hooks and MCP config.
+   So it **depends on LivePlugin being installed** (or a future companion IDE plugin, which is out of scope).
+5. **`resolve_intellij_platform_sources` works, but it answers a different question.** It returns the sources of the
+   *project's target* platform (here 262), only for an IJPGP 2.x plugin project. Live UI runs against the
+   *running IDE* (263.8311.30). `javap` on the running IDE's own jars gives exact signatures for any user, any project.
+
+---
+
+## 1. Kotlin Notebook × IntelliJ Platform
+
+Source: the forum thread (Jakub Chrzanowski, 2025-08-06), the Platform blog post and the SDK docs page.
+
+**What it was:** a Kotlin Notebook in **Run in IDE Process** mode with `%use intellij-platform` executes
+Platform code inside the running IDE (available since 2025.2).
+
+**API surface (worth copying as a vocabulary):**
+
+| Helper / variable | Purpose |
+|---|---|
+| `runInEdt { }` | run on EDT, exceptions shown under the cell |
+| return a Swing / Kotlin UI DSL component from a cell | renders it, fully interactive |
+| `notebookDisposable` | lifetime of everything the notebook registered (`Disposer.register(notebookDisposable, …)`) |
+| `loadPlugins("Git4Idea", "com.intellij.java")` | only the core platform is on the classpath by default |
+| `registerExtension(EP_NAME, impl)` | register extensions without `plugin.xml` |
+| `currentProject()`, `currentEditor()` | context access |
+| `productInfo`, `idePath`, `ide`, `pluginManager`, `pluginRepository` | IDE introspection |
+
+Examples in the post: a custom AI Assistant `ChatAgent`, `UIThemeProvider`, a `CopyPastePreProcessor`, a disposable tool window.
+Ideas JetBrains listed for the future: AI-assisted conversion of a notebook to a real plugin ("use Junie to convert it"),
+and Compose/Jewel rendering.
+
+**Status: sunset** ([Kotlin Notebook Sunset](https://blog.jetbrains.com/idea/2026/06/kotlin-notebook-sunset/), Marco Behler, June 2026):
+- 2026.1 and earlier: bundled.
+- 2026.2: unbundled. The Marketplace plugin works with 2026.2 but isn't maintained.
+- **2026.3+: "JetBrains won't publish a compatible plugin."** Future development happens only in the open-source repo
+  ([Kotlin/kotlin-notebook-intellij-platform](https://github.com/Kotlin/kotlin-notebook-intellij-platform)).
+- The stated reason: *"AI tools have changed how developers explore code, prototype, and iterate."*
+  That leaves a gap that an AI-driven live-UI plugin fills directly.
+
+Forum thread note: in the replies, the user (jgafner) already compared it to LivePlugin. Jakub said the notebook's goal is
+"prototyping and experimenting, not replacing plugins", and that notebooks can be "input for AI tools when implementing a
+feature in a real plugin project".
+
+---
+
+## 2. LivePlugin (dkandalov/live-plugin)
+
+- **Version** 0.12.1 (2026-11-10). Last push 2026-11-15 (JDK 25 support). `since-build="2026.1"`. Apache-2.0. ~950★.
+- Ships its own Kotlin compiler (2.4.21). Scripts are `plugin.kts` (Kotlin) or `plugin.groovy`.
+- **Storage:** `<IDE config dir>/live-plugins/<plugin-id>/plugin.kts`
+  (macOS: `~/Library/Application Support/JetBrains/<Product><Version>/live-plugins/`).
+  Project-local plugins go in `<project>/.live-plugins/<plugin-id>/`.
+- **Implicit script variables:** `project` (nullable), `pluginDisposable`, `pluginPath`, `isIdeStartup`.
+- **Reload semantics:** on each run, it disposes the previous `pluginDisposable` on EDT, creates a new classloader,
+  compiles, and runs the script on EDT. So re-running a script cleanly replaces its UI.
+  Known limits: `final` fields, and IDE APIs not designed to be re-initialised.
+- **Persistence:** created UI disappears on IDE restart unless "Run Plugins on IDE Start" is on.
+
+### UI-relevant Kotlin API (`liveplugin` package)
+
+| Function | Creates |
+|---|---|
+| `registerAction(id, keyStroke?, actionGroupId?, positionInGroup) { event -> }` | an action / menu item / shortcut (e.g. `actionGroupId = "ToolsMenu"`; see `ActionGroupIds`) |
+| `registerEditorAction(...)` | an editor write action |
+| `registerIdeToolWindow(id, anchor) { project -> JComponent }` | a tool window in **every** open project frame |
+| `registerProjectToolWindow(id, component, anchor)` | a tool window in the current project; **fails if `project == null`** |
+| `Project.registerToolWindow(id, component, disposable, anchor)` | lower-level tool window registration |
+| `registerWidget(...)` | a status bar widget |
+| `PopupActionGroup(name, actions…)`, `ActionGroup.createPopup(...)` | popup menus |
+| `show(message)` | a balloon notification |
+| `newDisposable {}`, `Disposable.whenDisposed {}`, `registerParent(...)` | lifetime helpers |
+
+Other built-in actions: **Package Plugin as Zip** and **Share Plugin as Gist**. These are a ready "promote / share" path.
+
+### LivePlugin MCP toolset (new in 0.12.0, Oct 2026)
+
+Registered through `<mcpServer.mcpToolset implementation="liveplugin…LivePluginToolset"/>` as an optional dependency on
+`com.intellij.mcpServer`, so the tools appear **inside the JetBrains IDE's own MCP server**.
+That's the same server Claude Code already talks to as `idea` / `rustrover`.
+
+Enable: LivePlugin settings → **Expose LivePlugin Tools via MCP** (off by default) → restart → check
+*Settings | Tools | MCP Server | Exposed Tools*.
+
+| Tool | Use for live UI |
+|---|---|
+| `list_live_plugins` | ids (= folder names) |
+| `run_live_plugin(plugin_id)` | compile + (re)load. **Returns compile/run errors as text**, which closes the agent loop |
+| `unload_live_plugin(plugin_id)` | remove the UI (disposes `pluginDisposable`) |
+| `list_ide_errors` / `clear_ide_errors` | exceptions thrown later, e.g. when the button is clicked |
+| `read_ide_log(filter, tail_lines)` | `idea.log` tail / grep |
+| `list_notifications` | verify a `show()` balloon appeared |
+| `find_ide_actions(text_regex)` / `run_ide_action(action_id)` | find and **click** the new action to smoke-test it |
+| `get_intellij_source_code_path` | points the agent at a local intellij-community clone (configured in LivePlugin) |
+
+**Gaps that matter for us:**
+- There's **no "create/write plugin" tool**. The agent writes `plugin.kts` to disk itself, so it must know the IDE's
+  `live-plugins` path (or use a project-local `.live-plugins/`).
+- `run_live_plugin` takes the project from the MCP call context. With several projects open, `project` can be null,
+  so prefer `registerIdeToolWindow` or handle null.
+- Split mode / remote development: not mentioned anywhere (no issues either). Untested risk.
+- Tool name prefix depends on what the user named the MCP server (`mcp__idea__…`, `mcp__rustrover__…`).
+  A Claude plugin must find tools by suffix, not hard-code a prefix.
+
+### State on this machine
+- LivePlugin is installed **only in RustRover 2026.3**. It has 4 Groovy examples (`hello-world`, `ide-actions`,
+  `popup-menu`, `text-editor`). Its MCP tools aren't exposed, and the `rustrover` MCP server was down at the time of checking.
+- **IntelliJ IDEA 2026.3.1: LivePlugin isn't installed**, so `run_live_plugin` isn't among the `mcp__idea__*` tools.
+- Kotlin Notebook: not installed in any IDE.
+
+---
+
+## 3. JetBrains built-in MCP server
+
+Bundled `mcpserver-plugin`. Toolsets in the platform sources (`com/intellij/mcpserver/toolsets/**`):
+File, Read, Search, CodeInsight, Analysis, Execution (run configurations), Formatting, Refactoring, Patch, VCS,
+Terminal, Universal.
+
+- `UniversalToolset` → `execute_tool`: "invoke specific IDE MCP tool dynamically". It's a **dispatcher, not a code evaluator**.
+- No script-engine / Kotlin-eval tool exists. → **Live UI needs a third-party toolset (LivePlugin) or a companion IDE plugin.**
+- Each IDE runs its own server on its own port (here IDEA `:64342`, RustRover `:64522`). The user wires it into
+  Claude Code (`~/.claude.json` → `mcpServers.idea`). A Claude plugin shouldn't hard-code ports in a bundled `.mcp.json`.
+- Other plugins can add tools via the `com.intellij.mcpServer.mcpToolset` EP (that's how LivePlugin, Plugin DevKit,
+  AZD and JirAI tools show up as `mcp__idea__*`).
+
+---
+
+## 4. `resolve_intellij_platform_sources` (Plugin DevKit 263.7307.363+)
+
+**Tested on this repo** (`projectPath=~/IdeaProjects/edgafner/AIntelliJ`):
+
+- Returned **1 PLATFORM** archive, `idea-262.11879.100-sources.jar` (the project's target platform), and
+  **34 LIBRARY** archives (ide-starter + products, driver, test-framework, codeowners, …). No `API` archive.
+- `mcp__idea__read_file("<archive>!/com/intellij/openapi/wm/RegisterToolWindowTask.kt")` **works** and returns numbered source.
+- `unzip -l <archive> | grep mcpserver/toolsets` was how the built-in MCP toolsets were found (search tools don't index archives).
+
+**Fit for the live-UI use case:**
+
+| Concern | Finding |
+|---|---|
+| Needs an IJPGP 2.x plugin project open | Most Claude Code users asking for "a button" have a normal project open, so the tool returns nothing useful |
+| Version | Gives the **project's target** (262.11879.100). Live code runs in the **running IDE** (263.8311.30). Mismatch |
+| Reading the IDE install directly | `read_file` **refuses** paths outside project/library/SDK roots: `…/IntelliJ IDEA.app/Contents/lib/intellij.platform.ide.jar!/…ToolWindowManager.class` fails |
+
+**What does give running-IDE truth:**
+
+| Method | Exact build? | Works without a plugin project? | Notes |
+|---|---|---|---|
+| `javap -cp "<IDE>/Contents/lib/<jar>" <FQN>` | ✅ 263.8311.30 | ✅ | Tested: full `ToolWindowManager` signatures. Needs a JDK `javap` (the IDE's bundled JBR has none). Find the jar with `unzip -l` |
+| Gradle-cache sources jar, nearest build | ≈ (263.7307.200 here) | ✅ if cached | Bodies + KDoc; the loop from the user's note works |
+| `resolve_intellij_platform_sources` + `read_file` | project target | ❌ | Best for plugin developers whose target = running build |
+| LivePlugin `get_intellij_source_code_path` | ❌ (master clone) | ✅ | Needs a manual clone + setting |
+| Download `idea-<build>-sources.jar` for the running build | ✅ | ✅ | Not tested |
+
+Suggested lookup ladder for a skill: (1) the sources tool, if its PLATFORM build == running build →
+(2) `javap` on the running IDE's jars for signatures → (3) the nearest cached sources jar for bodies/KDoc →
+(4) the LivePlugin source path.
+
+---
+
+## 5. Runtime options compared (what actually executes the UI code inside the IDE)
+
+| Option | Works on 2026.3? | Agent-drivable? | Verdict |
+|---|---|---|---|
+| **LivePlugin + its MCP toolset** | ✅ (since 2026.1) | ✅ run / unload / errors / log / click | **Only viable off-the-shelf runtime** |
+| LivePlugin without MCP | ✅ | ½: agent writes `plugin.kts`, the user presses Run (Ctrl/Cmd+Shift+L) | Degraded fallback |
+| Kotlin Notebook "Run in IDE Process" | ❌ no 2026.3 build | ½: cells, no MCP | Dead for current IDEs |
+| IDE Scripting Console | ✅ | ❌ no remote entry point | Manual only |
+| Companion JetBrains plugin with an eval MCP tool | ✅ | ✅ | Excluded: the goal is a *Claude* plugin |
+| IDE Starter driver / Remote Robot | test IDEs only | ✅ | Not for the user's live IDE |
+
+---
+
+## 6. What a Claude Code plugin can contain
+
+- `.claude-plugin/plugin.json` (+ `marketplace.json` for distribution).
+- `skills/<name>/SKILL.md` + reference files: the LivePlugin UI cookbook, the API-lookup ladder, gotchas
+  (EDT, disposables, null project, `ActionGroupIds`).
+- `commands/*.md`: slash commands (e.g. `/live-ui …`, a setup/doctor check).
+- `agents/*.md`: e.g. an agent that verifies the UI (runs it, reads errors, clicks the action).
+- `hooks/hooks.json`: e.g. after a `Write` to `live-plugins/**/plugin.kts`, remind or trigger a run.
+- `.mcp.json`: possible, but IDE MCP ports are per-IDE and dynamic, so it's better to rely on the user's existing IDE MCP wiring.
+
+It **can't** install or configure LivePlugin, or toggle "Expose LivePlugin Tools via MCP". A setup/doctor step has to
+detect that and guide the user.
+
+---
+
+## 7. Follow-up checks (own IDE plugin instead of depending on LivePlugin)
+
+- **The IDE already has a script engine host:** `com.intellij.ide.script.IdeScriptEngineManager` (present in 263 sources;
+  it backs *Tools | IDE Scripting Console*). `getEngineByFileExtension("kts", classLoader)` returns an `IdeScriptEngine`
+  supplied by a language plugin (Kotlin / Groovy). No `@ApiStatus.Internal` on the class.
+  → An own runtime could **reuse the IDE's Kotlin script engine instead of bundling a Kotlin compiler** like LivePlugin does.
+  *Not yet verified:* that the Kotlin engine is registered in 2026.3, how fast it compiles, and the classpath it sees. Needs a spike.
+- **The Claude Code CLI can install plugins non-interactively** (`claude` 2.1.332):
+  `claude plugin marketplace add <URL | path | GitHub repo>` and `claude plugin install <plugin>@<marketplace>`.
+  → An IDE plugin could set up its Claude plugin on the user's click, including from a **local marketplace directory
+  bundled inside the IDE plugin**, which keeps skills and runtime in version lockstep.
+
+---
+
+## 8. LivePlugin capability inventory (from a shallow clone of `master`, v0.12.1)
+
+A script has the **whole IDE classpath**, so in principle it can call any IntelliJ API by hand.
+The list below is what LivePlugin **ships helpers or examples for**. The Groovy API (`PluginUtil.groovy`) is much richer than the Kotlin one.
+
+| Area | Kotlin helper (`liveplugin` pkg) | Groovy helper (`PluginUtil`) | Example |
+|---|---|---|---|
+| Actions / menu items / shortcuts | `registerAction`, `registerEditorAction`, `AnAction {}` | `registerAction`, `assignKeyStroke`, `unregisterAction`, `wrapAction` / `unwrapAction` (intercept existing actions), `registerActionListener`, `allActions`, `findAllActions` | `ide-actions` (both) |
+| Popup menus | `PopupActionGroup`, `createPopup` | `showPopupMenu(map)`, `createNestedActionGroup`, `showPopupSearch` | `popup-menu` (both), `popup-search` (Groovy) |
+| **Tool windows** | `registerIdeToolWindow`, `registerProjectToolWindow`, `Project.registerToolWindow` (content = any `JComponent`) | `registerToolWindow`, `unregisterToolWindow` | `tool-window` (**Groovy only**) |
+| Status bar widgets | `registerWidget` (text-only presentation) | `registerWidget`, `updateWidget`, `unregisterWidget`, `findWidget` | `toolbar-widget` (Groovy) |
+| Notifications / output | `show`, `Project.showInConsole` | `show`, `log`, `showInConsole`, console filters/listeners | `hello-world` |
+| Intentions / inspections | `registerIntention`, `registerInspection` | same, plus unregister | `java-/kotlin-inspection`, `java-/kotlin-intention` |
+| Editor / text | `Document.executeCommand`, `AnActionEvent.editor/psiFile/…`, `Project.currentEditor/currentFile/…` | `runDocumentWriteAction`, `replace(regex)`, `transformSelectedText`, editor listeners | `text-editor` (both) |
+| Project / files | `registerProjectOpenListener`, `registerProjectListener` | `allFilesIn`, `findFileByName`, `sourceRootsIn`, `vcsRootsIn`, `openInEditor` | `project-files-stats` (Groovy) |
+| Build / test / VCS events | — | `compile`, compilation, unit-test and VCS listeners, `executeRunConfiguration` | — |
+| Threads / lifecycle | `runOnEdt`, `runWithReadLock`, `runOnEdtWithWriteLock`, `runBackgroundTask`, `newDisposable` | `invokeOnEDT`, `doInBackground`, `doInModalMode`, `newGlobalVar` | — |
+| Misc | `openInBrowser`, `openInIdeBrowser`, `runShellCommand`, reflection helpers | `execute` (shell), `inspect(obj)` (object inspector UI), `openInBrowser` | `misc-util`, `additional-classpath`, `multiple-src-files` |
+
+**No helper, and no example** (possible only with raw IntelliJ API written by hand): dialogs and forms (Kotlin UI DSL),
+Settings pages (`Configurable`), custom editor tabs (`FileEditorProvider`), gutter icons / line markers, inlays /
+code vision, editor floating toolbars, Search Everywhere contributors, project view decorations, run configurations,
+completion contributors, Compose/Jewel UI, themes, persistent state across restarts (beyond "Run on IDE start"),
+and anything that needs a `plugin.xml`-only extension point registered dynamically.
+
+**For an agent:** the 10 MCP tools (section 2) can run, unload, read errors and logs, and find and click actions.
+They **can't**: accept code directly (it must be written to disk first), list or describe the UI a script created,
+screenshot or inspect the created component, or persist and enable UI across restarts.
+
+---
+
+## 9. Feasibility of the "wider" capabilities (checked against 263 sources and the 2026.3.1 install)
+
+Target capabilities (user, 2026-11-25): dialogs and forms, Settings pages, custom editor tabs, gutter icons and inlays,
+floating editor toolbars, Search Everywhere entries, project view decorations, Compose/Jewel UI, themes,
+and UI that survives a restart.
+
+- Most of these are **`plugin.xml` extension points**: `applicationConfigurable`, `fileEditorProvider`,
+  `codeInsight.lineMarkerProvider` and inlay providers, `editorFloatingToolbarProvider`, `searchEverywhereContributor`,
+  `projectViewNodeDecorator`, `themeProvider` (7 of the 10). Dialogs/forms and Compose panels are plain code.
+  Persistence is a separate concern.
+- Public install-and-load path? **None.** `PluginInstaller.installFromDisk` / `installAndLoadDynamicPlugin` are also
+  `@ApiStatus.Internal` in 263.
+- Runtime registration: `ExtensionPoint.registerExtension(ext, disposable)` exists but is **`@TestOnly`** in 263.
+  (Kotlin Notebook's `registerExtension()` helper relied on this kind of call.)
+- Alternative: generate a tiny real plugin and load it without restart via `DynamicPlugins.loadPlugin/unloadPlugin`.
+  That object is **`@ApiStatus.Internal`**. It survives restart for free (it's an installed plugin), and unloading
+  can fail if classes leak, which then needs a restart.
+- → **Both runtime paths touch non-public API.** The Marketplace verifier will report it. Choosing between them is an approach decision.
+- Compose: the IDE ships `intellij.libraries.compose.runtime.desktop.jar` and `compose.swing`. The Kotlin plugin ships
+  **`kotlinc/lib/compose-compiler-plugin.jar`**. Compiling `@Composable` code at runtime is feasible, but needs our
+  own compile step with that plugin. The JSR-223 script engine (`intellij.kotlin.jsr223.jar`) won't apply it by default.
+  Jewel jars not located by file name yet (may be packaged inside other module jars). To verify.
+- Kotlin scripting jars are bundled in the IDE's Kotlin plugin (`kotlin-scripting-*`, `scripting-compiler`).
+  A runtime may be able to reuse them instead of shipping its own compiler. To verify in a spike.
+
+---
+
+## 10. How LivePlugin works under the hood (source read, v0.12.1)
+
+| Step | What LivePlugin does | Where |
+|---|---|---|
+| Compile | **Bundles its own standalone Kotlin compiler** (`kotlin-compiler-embeddable` 2.4.21 + scripting jars), behind a wrapper in a **separate classloader**. The Kotlin compiler has classes with the same names as IntelliJ's ("expected kotlin.String but was kotlin.String"). It deliberately does **not** use Kotlin script engines ("Kotlin script seems to have few problems"). Output is cached, recompiled only when the source hash changes. **No Compose compiler plugin.** | `kotlin-compiler-wrapper/`, `KotlinPluginRunner.kt` |
+| Load | A new `UrlClassLoader` per run. Parents: IDE + plugins named in `// depends-on-plugin <id>`, extra jars via `// add-to-classpath`. The old one is dropped when `pluginDisposable` is disposed. | `PluginDependencies`, `KotlinPluginRunner.kt` |
+| Register: public API | actions (`ActionManager`), tool windows (`ToolWindowManager.registerToolWindow`), intentions (`IntentionManager.addAction`/`unregisterIntention`), inspections (added straight into the **current inspection profile**, a workaround rather than the EP) | `actions.kt`, `toolwindows.kt`, `plugin-util.kt`, `implementation/inspections.kt` |
+| Register: **Door A** (`@TestOnly` `registerExtension(ext, order, disposable)`) | **status bar widgets** (`StatusBarWidgetFactory.EP_NAME`) and **console filters** | `widgets.kt`, `implementation/console.kt` |
+| Register: Door B (`DynamicPlugins`/`PluginInstaller`) | **Not used.** | — |
+| Publish | "Package Plugin as Zip": compiled classes + a hand-written `plugin.xml` → a real plugin zip for Marketplace upload. A packaged plugin starts itself via `AppLifecycleListener` / `DynamicPluginListener`. | `CreateKotlinPluginZipAction`, `PackagedPlugin.kt` |
+| Remote dev / split mode | No frontend/backend handling found. | — |
+
+**Why it bundles a compiler:** the IDE's Kotlin compiler lives in the **Kotlin plugin, which only IntelliJ IDEA
+(and Android Studio) ship.** Checked locally: IntelliJ IDEA 2026.3.1 has `plugins/Kotlin` with
+`compose-compiler-plugin.jar`, and **RustRover has no Kotlin plugin at all.** Reusing the IDE's compiler would make a
+runtime **IDEA-only**. Bundling one (LivePlugin's choice) works in every JetBrains IDE, at the cost of a compiler/JDK
+bump in every release (LivePlugin's last commits are exactly that).
+
+**Precedent:** LivePlugin is on the Marketplace while using Door A (`@TestOnly`). That's evidence the Marketplace
+tolerates it, not a guarantee.
+
+---
+
+## 11. Are the needed extension points "dynamic"? (checked in the 2026.3.1 install, 263.8311.30)
+
+A plugin can be loaded or unloaded **without a restart** only if every extension point it uses is declared
+`dynamic="true"`. Scanned every jar under `IntelliJ IDEA.app/Contents/{lib,plugins}` for the declarations:
+
+| Capability | Extension point | `dynamic="true"`? | Declared in |
+|---|---|---|---|
+| Settings pages | `applicationConfigurable`, `projectConfigurable` | ✅ both | `intellij.idea.ultimate.customization.jar`, `frontend-split.jar` |
+| Custom editor tabs | `fileEditorProvider` | ✅ | same |
+| Gutter icons | `codeInsight.lineMarkerProvider` | ✅ | `intellij.platform.lang.jar` |
+| Inlays | `codeInsight.declarativeInlayProvider`, `codeInsight.inlayProvider` | ✅ both | `intellij.platform.lang.jar` |
+| Floating editor toolbars | `editorFloatingToolbarProvider` | ✅ | customization / `frontend-split.jar` |
+| Search Everywhere entries | `searchEverywhereContributor` | ✅ | `intellij.platform.lang.jar` |
+| Project view decorations | `projectViewNodeDecorator` | ✅ | `intellij.platform.lang.impl.jar` |
+| Themes | `themeProvider` | ✅ | `intellij.platform.ide.impl.jar` |
+| Tool windows / status bar widgets | `toolWindow`, `statusBarWidgetFactory` | ✅ both | `intellij.platform.ide.jar` |
+
+**Consequence:** a generated mini-plugin that uses only these extension points is restart-free as far as the
+declarations go. Whether the (internal) loader actually succeeds depends on unload hygiene (leaked references block
+unloading), which only a spike can confirm. The same declarations appear in `frontend-split.jar`, so the frontend
+(client) process of remote development knows these extension points too.
+
+---
+
+## 12. What every IDE already has vs. what we must ship (IntelliJ IDEA 2026.3.1 vs RustRover, local installs)
+
+| Piece | IntelliJ IDEA | RustRover | Consequence |
+|---|---|---|---|
+| Kotlin **compiler** (`plugins/Kotlin`) | ✅ | ❌ no Kotlin plugin | Must be **bundled in our plugin zip** to work outside IDEA |
+| Kotlin **stdlib** (runtime) | ✅ `lib/util-8.jar` | ✅ `lib/util-8.jar` | Compiled code runs everywhere; don't ship a stdlib |
+| Compose **runtime** | ✅ `lib/intellij.libraries.compose.runtime.desktop.jar` | ✅ same | Compose UI runs everywhere |
+| **Jewel** | ✅ `plugins/platform-compose-plugin/lib/modules/intellij.platform.jewel.foundation.jar` | ✅ same | Generated plugins declare a module dependency on it |
+| Compose **compiler plugin** | ✅ inside `plugins/Kotlin` only | ❌ | Bundle it next to our compiler, same Kotlin version |
+
+**Rule:** the *compiler* is ours (bundled); everything the compiled code *runs against* comes from the IDE. A
+`plugin.xml` dependency on `org.jetbrains.kotlin` would make our plugin IDEA/Android Studio-only.
+
+---
+
+## 13. Spike: compile a mini-plugin with our own compiler and load it live (2026-11-26, IU-263.8311.30)
+
+Throwaway plugin `spike.mini`: a settings page (`applicationConfigurable`), a gutter icon on `// SPIKE` comments
+(`codeInsight.lineMarkerProvider`, language `kotlin`), and a Compose/Jewel tool window (`toolWindow` +
+`addComposeTab`, with a `remember { mutableStateOf }` click counter). Driven from inside the IDE through the
+`run_inspection_kts` MCP tool (an inspection script runs in the IDE process). That harness is spike-only and
+IDEA-only, not part of the design. The sources, the build script and the logs are kept for reference in
+`docs/research/spikes/2026-11-26-mini-plugin-loader/`.
+
+| Step | Result |
+|---|---|
+| Compile with standalone `kotlin-compiler-embeddable` 2.4.21 + `kotlin-compose-compiler-plugin-embeddable` 2.4.21 (sha1 verified), classpath = IDE `lib/*.jar` + `plugins/platform-compose-plugin/lib/**`, `-no-stdlib -jdk-home <IDE>/jbr` | ✅ **2 s**, `ComposableSingletons…` generated (Compose transform ran). Runs on the IDE's bundled JBR, so **no separate JDK** |
+| Descriptor: `<dependencies>` with `<plugin id="com.intellij.modules.platform"/>` + modules `intellij.libraries.compose.{runtime,foundation}.desktop`, `intellij.platform.jewel.{foundation,ui,ideLafBridge}`, `intellij.platform.compose` | ✅ resolved |
+| Load via `loadDescriptor(dir, false, PluginXmlPathResolver.DEFAULT_PATH_RESOLVER)` + `DynamicPlugins.loadPlugin(d)` (both `@Internal`), from a scratch dir, nothing installed | ✅ **~0.5–0.7 s**, no restart |
+| Settings page / gutter provider / tool window present after load | ✅ all three; tool window content = `JewelComposePanelWrapper` |
+| Unload (`DynamicPlugins.unloadPlugin`) | ✅ **~0.5–0.8 s**, no restart |
+| Reload new code in the same session (v2 → v3) | ✅ `version=3` running, **even while the old classloader was still leaked** |
+
+**Finding 1: a live load applies *every* pending plugin change.** `computeNewPluginsState()` uses
+`createActualContext()`, i.e., the saved `disabled_plugins.txt`. With DevKit, `com.gafner.azd` and
+`com.intellij.platform.daemon` disabled-but-running, the plan also unloaded Node.js, Tailwind, Develocity, DevKit
+modules…; Develocity "explicitly requires restart", so the whole load was refused. **Design rule:** before any
+live load or unload, check for pending changes (loaded && disabled on disk, pending installs/updates). If there
+are any, do not live-load; offer "restart to apply".
+
+**Finding 2: a *visible* tool window leaks the plugin on unload (platform-side).** The IDE's own analyzer
+(`AnalyzeClassloaderReferencesGraph` on a heap dump) gave: `SwingDropTarget → EditorsSplitters →
+ThreeComponentsSplitter.lastComponent → InternalDecoratorImpl → ToolWindowImpl → stripeTitleProvider →
+RegisterToolWindowTaskData.contentFactory = spike.mini.SpikeToolWindowFactory → PluginClassLoader`. The IDE then
+shows a "restart advised" notification. The tool window was visible because the IDE **restores it from the saved
+layout** on load. **Hiding every contributed tool window before unloading → classloader collected within 10 s.**
+**Design rule:** hide our customization's tool windows before unload; then verify collection with a
+`WeakReference` + GC; if still referenced, tell the user that a restart frees memory (reload keeps working).
+
+**Finding 3: the update checker nags about live-loaded plugins.** It posted "Cannot update plugin: Unable to
+identify where Spike Mini (throwaway) was installed from". Generated plugins need an update-source answer.
+*Follow-up (2026-11-27, 263 sources):* the notice is `notification.missing.plugin.update.source.message`, raised by
+`PluginsMissingUpdateSourceNotifier` for every loaded non-bundled plugin whose
+`PluginUpdateSourceService.getPluginUpdateSourceId(id)` is null. The feature is `@Internal`, behind registry flags
+(`platform.enable.plugin.update.source.feature` and two more) and **monolith-only** (`AppMode.isMonolith()`).
+There is no "local/none" source type, only Marketplace or `createCustomRepositoryPluginUpdateSourceId(host)`.
+Candidate fix: `setPluginUpdateSourceId(pluginId, createCustomRepositoryPluginUpdateSourceId(<our own host>))`
+after each load. Not verified yet.
+
+**Noise seen, not ours:** UI freezes of 45 s and 33 s attributed by the IDE to Writerside
+(`VfsUtilCore.visitChildrenRecursively`) right after restart; `ClassNotFoundException` for Docker's
+`ComposeFilesSynchronizedWithServiceView` during state save.
+
+---
+
+## 14. Can the Claude Code plugin install the IDE plugin? (2026-11-27, read-only research)
+
+Five research threads read the 263 sources, the installed 263.8311.100 jars, the Claude Code 2.1.332 binary and
+the official docs. **Nothing was run against an IDE.** One thread (Claude Code plugin capabilities) was re-checked
+by a second agent: 17 claims confirmed, 6 confirmed with a caveat, none refuted. The other four re-checks did not
+run (usage limit), so the facts marked ✔ below were re-checked by hand against the same primary sources. Full
+per-thread results: `docs/research/2026-11-27-install-research/*.md`.
+
+**The Claude Code side**
+
+| Fact | Status |
+|---|---|
+| A Claude Code plugin has **no install, update or uninstall hook**. `claude plugin install` cannot bring anything along | ✔ re-checked by the second agent |
+| A plugin can ship a skill or command that has Claude run a script from the plugin. The user gets the normal Bash permission prompt (it shows the command line, not what the script does) | ✔ |
+| A `SessionStart` hook, a mod or a bundled MCP server runs unprompted with full user rights. Usable for a one-line hint, wrong for installing | ✔ |
+| `claude plugin install <name>@<marketplace>` run by an outside program shows **no Claude-side prompt** for an ordinary plugin | ✔ |
+| A plugin from a local-directory marketplace is loaded **in place** (no copy), so the directory must stay at a stable path. Rewriting it is the update. A running session needs `/reload-plugins` | ✔ |
+| Do not put the 60–70 MB zip inside the Claude plugin: marketplace clones time out at 120 s, Git LFS content never arrives, each version is cached again | ✔ |
+
+**Prior art: every tool that does this copies files and asks for a restart**
+
+| Tool | What it does |
+|---|---|
+| Claude Code CLI up to 2.0.58 (Dec 2025) | Copied its vendored JetBrains plugin into `<config>/plugins` on every start in a JetBrains terminal, **without asking**, then "Restart <IDE>". Guessed the directory by product-name prefix and got it wrong for many users (issue 3562) |
+| Claude Code CLI today (2.1.332) | Installs nothing for JetBrains: detects the folder and says "install it from the JetBrains Marketplace, then restart". Since 2.1.318 it no longer installs even the VS Code extension at startup |
+| JetBrains Junie CLI | Finds running IDEs from the process list, asks "Should we install it?", downloads the build-matched zip from Marketplace, unzips into the plugins directory, asks for a restart |
+| Amazon Q CLI | Writes an embedded jar into `<config>/plugins/<name>/lib/` |
+| Gemini CLI | No JetBrains installer; tells the user to install by hand |
+
+**Ways to get a plugin into the IDE from outside**
+
+| Way | Works while the IDE runs? | Restart? | Needs | Verdict |
+|---|---|---|---|---|
+| **Unzip into the user plugins directory** | Files can be placed; nothing loads | Yes, always | The exact directory | Works for any plugin today. First install only |
+| **`jetbrains://<tool>/plugin/install?id=<id>`** given to the launcher (new in 263, `InstallPluginJbProtocolCommand`, internal) ✔ | Yes | No, if the plugin can load live | The IDE must find the id: Marketplace, or a custom repository **it already knows** | Best experience, but only once the plugin is published or the repository is registered |
+| **`GET /api/installPlugin?action=install&pluginId=<id>`** on the IDE's built-in web server ✔ | Yes | Same | Same, plus a localhost `Origin` header (without it the IDE asks "Do you trust unknown host?") | Same flow as the URL; the "Install to IDE" button on Marketplace uses it |
+| `<launcher> installPlugins <id> <repo-url>` ✔ | **No**: a running IDE answers "Only one instance … can be run at a time", exit 1 | Not applicable | IDE closed; ids and repository URLs only (no zip path; a `file://` index should work, untested) | No advantage over placing files while the IDE is closed |
+| Settings → Plugins → Install Plugin from Disk (opened from outside with `jetbrains://<tool>/settings?name=Plugins`) | Yes | No on first install if the plugin can load live; **always** when replacing an installed version ✔ | 3–4 user clicks | The manual fallback |
+| `<launcher> ideScript <file>`, MCP `run_inspection_kts` | Yes | No | Runs arbitrary code in the IDE with no prompt | **Rejected.** Silent code execution; JetBrains gates the equivalent `run_ide_script` behind a registry key, Brave Mode and per-script approval |
+| `<launcher> exit --restart` | Yes | It is the restart | — | **Rejected** as automation: restarts without asking and kills sessions the IDE hosts |
+
+Both by-id routes show the IDE's own "Choose Plugins to Install or Enable" dialog; that dialog is the consent step.
+Where the IDE learns a custom repository: Settings → Plugins → Manage Plugin Repositories; the `idea.plugin.hosts`
+property (restart); an installed plugin's `com.intellij.updateSettingsProvider` extension (dynamic ✔); an
+experimental `plugins: repositories:` entry in a trusted project's `intellij.yaml`. Editing `updates.xml` from
+outside while the IDE runs is not picked up.
+
+**Facts the file route rests on**
+
+| Fact | Status |
+|---|---|
+| Every running 263 IDE writes `<JetBrains data dir>/discovery/<pid>-ide-instance.json` with `paths.plugins`, `paths.installDir`, `paths.config`, `ideInfo.buildNumber`, `properties.mcpServerUrl`, `pid` | ✔ file present on this machine |
+| Default plugins directory: macOS `~/Library/Application Support/JetBrains/<name>/plugins`, Windows `%APPDATA%\JetBrains\<name>\plugins`, Linux `~/.local/share/JetBrains/<name>` (**no** `plugins` subfolder). `<name>` is `dataDirectoryName` in `product-info.json`. `idea.plugins.path` overrides it | from sources; Linux and Windows not tested |
+| The directory is read only at startup. Nothing watches it | ✔ (`DynamicPluginVfsListener` needs `-Didea.auto.reload.plugins`) |
+| Only archives directly in `<plugin>/lib` (plus declared modules in `lib/modules`) are loaded. A sibling folder such as `compiler/` is ignored; the bundled Kotlin plugin does the same with `kotlinc/lib` (57 jars) | ✔ |
+| A `.zip` left in the plugins directory is ignored; it must be unpacked | loader probe by the research agent |
+| A plugin that simply appears on disk gets **no third-party consent dialog and no signature check**. Consent is replayed only for ids in `<config>/alien_plugins.txt` | ✔ so the Claude side is the only place to ask |
+| Replacing the files of a **loaded** plugin from outside is unsafe: jars are memory-mapped and opened lazily; unpacking over the old folder leaves stale jars on the classpath | from sources and a loader probe |
+| `<config>/.lock` holds the pid of a running IDE | ✔ per research agent |
+
+**Can our own plugin load without restart when the IDE installs it?** Yes by the declarations: `mcpServer.mcpToolset`,
+`toolWindow`, `errorHandler` and `platform.rpc.backend.remoteApiProvider` are all `dynamic="true"` ✔, content
+modules do not block it, and the MCP server announces a changed tool list. What forces a restart: `require-restart="true"`
+(the AZD and JirAI plugins on this machine set it ✔), components, a non-dynamic extension point, a pending
+restart in the IDE, or installing over an existing version. Not tested with a real build.
+
+**Also learned:** the IDE's MCP server is **off by default** (`enableMcpServer=false`); the MCP Server plugin shows
+its own banner offering to connect Claude. Remote development has `remote-dev-server installPlugins` (backend) and
+`installFrontendPlugins` (client, installs into `<plugins>/frontend`); how a non-Marketplace split plugin reaches the
+client is open.
+
+---
+
+## 15. How skills reach Claude Code from the IDE (2026-11-27)
+
+| Channel | Reaches | Usable by our plugin today? |
+|---|---|---|
+| A Claude Code plugin, installed at user scope | Every Claude Code session, including ones the IDE starts | **Yes.** This is the design |
+| `com.intellij.mcpServer.bundledSkillsProvider` (experimental API in a public module of the MCP Server plugin ✔) | Only sessions started by the bundled Air plugin, which passes a generated folder with `--add-dir` (this session was started that way) | **No.** Air is the only reader, and it checks each skill id against a built-in table (`BundledSkillStates` ✔, about 20 ids); unknown ids are treated as "unbundled" and blocked. A `claude` typed in a terminal gets nothing. Not tested with a stub provider |
+| A personal skill written to `~/.claude/skills/<name>/` | Every session | Possible, but it writes into the user's Claude configuration, has no namespace, and brings no commands or versioning |
+| Skills served by an MCP server (Claude Code 2.1.331+, public beta) | Every session connected to that server | Not through the IDE's built-in MCP server; it does not implement the extension |
+
+Re-check the second and fourth rows on each new IDE and Claude Code release; either could become the better channel.
+
+---
+
+## 16. What the "connect" prompt of other Claude Code plugins is, and what our plugin could show (2026-11-27)
+
+Read from the official docs pages saved during the §14 research (`mcp.md`, `plugins/mods/*.md`) and from the
+plugin files installed on this machine. **Nothing here was run.**
+
+**What the prompt is.** The installed Atlassian plugin's `.mcp.json` lists one remote server,
+`https://mcp.atlassian.com/v2/mcp`; the GitHub plugin lists `https://api.githubcopilot.com/mcp/` with an
+`Authorization` header. Claude Code starts a plugin's servers itself when the plugin is enabled. When a remote
+server answers `401` or `403`, Claude Code flags it in `/mcp`, shows a startup notice, and runs the OAuth sign-in.
+So the prompt belongs to Claude Code, its only action is sign-in, and the plugin runs no code there. It cannot
+run an installer, and before the IDE plugin exists nothing on the IDE side could answer.
+
+**What a plugin can do that gives the same experience**
+
+| Mechanism | What the user sees | Notes |
+|---|---|---|
+| **Mod** (code in the plugin that runs inside Claude Code; on by default since 2.1.287, this machine has 2.1.332) | A band above the prompt or a pane, with buttons; a status line; a toast; a question (`$.ui.ask`); a `/command` that runs with no Claude turn | It can also read files (`$.fs`), run programs (`$.process.run`, 30 s default, 10 min at most), make HTTP requests (`$.http.fetch`, 30 s and 4 MiB per call), register tools for Claude (`mcp__<plugin>__<name>`), and connect an MCP server the plugin's manifest lists (`$.mcp.connect`). Runs in terminal sessions, including a JetBrains terminal, the Desktop app's Code tab and the VS Code extension. In `claude -p` and the Agent SDK its hooks run but nothing is drawn. Not sandboxed; an organization can switch mods off |
+| **Dialog from the plugin's own MCP server** ("elicitation") | An interactive dialog in the terminal, form fields or "open this link?" | Only mid-task, so Claude has to call one of the server's tools first. Needs a server process in the plugin, and something on the machine to run it. Stdio plugin servers get both modes from 2.1.287 |
+| Plugin options (`userConfig`) | A value prompt when the plugin is enabled in `/plugin` | Asks for a value; starts nothing |
+| Skill plus script (§14) | The normal Bash permission prompt | Works everywhere; the plainest |
+
+**What this opens up for "connect".** The discovery file of a running IDE (§14) lists its MCP server address and
+its open projects. A mod can read it, pick the IDE that has the session's project open, and either connect an MCP
+server entry of the plugin or register our tools itself and forward the calls over local HTTP. Either way the
+user would not have to wire the IDE's MCP server into Claude Code by hand, which the current design assumes, and
+that server is off by default.
+
+---
+
+## 17. Spike: a mod as the connector (2026-11-27, Claude Code 2.1.332)
+
+Throwaway mod `aintellij-spike` (a manifest, a hooks file of about 200 lines and a small type file), loaded into a
+live session that the IDE itself had started. It talked to a stand-in "IDE" server (a Python script in the scratch
+folder) that behaves like the planned endpoint: a token header on every request, requests with an `Origin` header
+refused, and a slow job that is waited for in short requests. Nothing was installed anywhere. Both were removed
+after the test. The sources are kept for reference in `docs/research/spikes/2026-11-27-mod-connector/`.
+
+| Step | Result |
+|---|---|
+| `claude plugin validate` | ✅ Passes. It prints every event the mod handles and every call it makes (`fs.read`, `http.fetch`, `process.run`, …) and the hosts it declares. That list is what a user can read before trusting the mod |
+| A row above the prompt with a button | ✅ Appeared. The user first saw nothing, then saw it; the cause was not pinned down |
+| Button → question (`$.ui.ask`) → run a program (`$.process.run`) → state change → notice | ✅ Three times (server log: 14:27:20, 14:27:42, 14:29:19). The notice read "Connected to IntelliJ IDEA 2026.3.1 RC" |
+| Time limit of a button press | ⚠ Once: "ui.press hook skipped: ran past its 10s budget". **A press has 10 seconds.** Waiting for the user's answer or doing long work inside it is wrong; a press should only start work |
+| Reading the running IDE's own discovery file, outside the project (`$.fs.list`, `$.fs.read`) | ✅ "IntelliJ IDEA 2026.3.1 RC" |
+| Tools the mod registers, called by Claude as `mcp__<plugin>__<name>` | ✅ Three tools. One marked to be offered upfront arrived by itself; the other two loaded through tool search |
+| Forwarding a call to the local server with a token header, over a port | ✅ |
+| The same over a private socket file (`socketPath`) | ✅ The path has to be short (about 104 characters on macOS) |
+| A call that takes 40 s, then 70 s | ✅ As two and three requests of at most 25 s. The 30-second limit is per request, and time spent inside requests does not count against the mod's own 10 seconds |
+| The user interrupts during a call | ⚠ The request in flight is cut ("failed: interrupt") while the job on the server goes on. **Long work must be something a later call can pick up** |
+| A background check every 20 s (`$.clock.every`) | ✅ |
+| In a session the IDE started (JetBrains Air) | ✅ The whole test ran in one |
+| Headless (`claude -p --plugin-dir …`, a small model) | ✅ Both tools answered; nothing is drawn there |
+
+Not tested: the Desktop app and the VS Code extension; Windows and Linux; an organization that switches mods off;
+the real installer; several sessions with the mod open at the same time.
+
+Side note: the nested `claude -p` run printed a warning that this machine's Claude Code sign-in ends between
+2026-12-03 and 2026-12-06.
+
+---
+
+## Sources
+
+- Forum: [Kotlin Notebook Meets IntelliJ Platform (thread 2462)](https://platform.jetbrains.com/t/kotlin-notebook-meets-intellij-platform-advancing-ide-plugin-development/2462)
+- Blog: [Kotlin Notebook Meets IntelliJ Platform: Advancing IDE Plugin Development](https://blog.jetbrains.com/platform/2025/08/kotlin-notebook-meets-intellij-platform-advancing-ide-plugin-development/)
+- Blog: [Kotlin Notebook Sunset](https://blog.jetbrains.com/idea/2026/06/kotlin-notebook-sunset/)
+- SDK docs: [Kotlin Notebook Integration](https://plugins.jetbrains.com/docs/intellij/tools-kotlin-notebook.html)
+- SDK docs: [Alternatives to Implementing a Plugin](https://plugins.jetbrains.com/docs/intellij/plugin-alternatives.html) (not read in depth)
+- Repo: [dkandalov/live-plugin](https://github.com/dkandalov/live-plugin): `README.md`, `resources/META-INF/plugin.xml`,
+  `resources/META-INF/mcp-server-integration.xml`, `src/main/liveplugin/implementation/actions/mcp/LivePluginToolset.kt`,
+  `src/plugin-api-kotlin/liveplugin/{actions,toolwindows,widgets,disposable}.kt`
+- Repo: [Kotlin/kotlin-notebook-intellij-platform](https://github.com/Kotlin/kotlin-notebook-intellij-platform)
+- Local: platform sources `idea-262.11879.100-sources.jar` (`com/intellij/mcpserver/toolsets/**`, `RegisterToolWindowTask.kt`);
+  `javap` on `IntelliJ IDEA.app/Contents/lib/intellij.platform.ide.jar` (263.8311.30)

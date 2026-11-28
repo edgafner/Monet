@@ -1,0 +1,11 @@
+export type Link = {
+  phase: 'unknown' | 'no-ide' | 'missing' | 'installing' | 'connected' | 'error'
+  ide: string
+  detail: string
+}
+
+declare module 'claude-code' {
+  interface PluginState {
+    'aintellij-spike': { link: Link }
+  }
+}

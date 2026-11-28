@@ -1,0 +1,5 @@
+package spike.mini
+
+object SpikeVersion {
+    @JvmStatic fun value(): String = "3"
+}

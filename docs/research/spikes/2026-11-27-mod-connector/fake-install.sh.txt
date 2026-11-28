@@ -1,0 +1,6 @@
+#!/bin/sh
+# Stand-in for the real installer. It only proves that the mod can run a program
+# when the user presses the button. It installs nothing.
+d="$(dirname "$0")/run"
+echo "$(date '+%H:%M:%S') stand-in installer ran" >> "$d/installer.log"
+echo "installed"

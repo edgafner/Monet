@@ -1,0 +1,34 @@
+import org.jetbrains.intellij.platform.gradle.extensions.intellijPlatform
+
+pluginManagement {
+    repositories {
+        mavenCentral()
+        gradlePluginPortal()
+        maven("https://packages.jetbrains.team/maven/p/ij/intellij-dependencies/")
+    }
+    plugins {
+        id("rpc") version "2.4.0-RC-0.1"
+        id("org.jetbrains.kotlin.jvm") version "2.4.0"
+        id("org.jetbrains.kotlin.plugin.serialization") version "2.4.0"
+        id("org.jetbrains.qodana") version "2026.2.2"
+    }
+}
+
+plugins {
+    id("org.jetbrains.intellij.platform.settings") version "2.20.0"
+}
+
+rootProject.name = "Monet"
+
+dependencyResolutionManagement {
+    repositories {
+        mavenCentral()
+        intellijPlatform {
+            defaultRepositories()
+        }
+    }
+}
+
+include("shared")
+include("frontend")
+include("backend")

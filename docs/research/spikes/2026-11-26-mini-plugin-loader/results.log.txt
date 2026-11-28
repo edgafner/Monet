@@ -1,0 +1,21 @@
+12:58:24.043473 LOAD v1 ok=false ms=45
+--- notes ---
+compile: standalone kotlin-compiler-embeddable 2.4.21 + compose plugin 2.4.21, on IDE JBR (no separate JDK), 2 s, ComposableSingletons generated
+descriptor: parsed by loadDescriptor(); resolved with Compose/Jewel module deps (reconfig sequence listed "load plugin 'Spike Mini'")
+load v1: REFUSED. 263 computeNewPluginsState() uses createActualContext() = on-disk disabled_plugins.txt, so a live load also applies
+  pending disables (DevKit, com.gafner.azd, com.intellij.platform.daemon -> cascade: NodeJS, Tailwind, devkit modules, Develocity...).
+  Develocity "explicitly requires restart" -> whole reconfiguration rejected. Had it not been, the load would have unloaded those plugins.
+19:21:00.185431 LOAD v1 (after restart) ok=true ms=702
+19:21:45.998412 VERIFY v1 loaded=true version=1 | settingsPage=true | gutterProvider=true (lang=kotlin) marker=Spike gutter icon | toolWindow=true available=true
+19:21:46.435901 TOOLWINDOW v1 visible=true contents=1 tab=Spike component=org.jetbrains.jewel.bridge.JewelComposePanelWrapper
+19:22:22.768522 UNLOAD v1 ok=true ms=653
+19:22:26.736839 UNLOAD v1 classLoaderCollected=false
+19:24:30.077113 EXP-A LOAD v2 ok=true ms=548 version=2
+19:24:30.855003 EXP-A UNLOAD v2 ok=true ms=777
+19:24:42.462882 EXP-A classLoaderCollected=false (after 10 s)
+19:25:44.944358 LEAK dump written ms=454 bytes=922699683
+19:25:50.043505 LEAK analysis chars=622 (0 = no strong references left)
+--- leak root (exp A, v2): ThreeComponentsSplitter.lastComponent -> InternalDecoratorImpl -> ToolWindowImpl -> RegisterToolWindowTaskData.contentFactory = spike.mini.SpikeToolWindowFactory
+19:26:28.513678 EXP-B LOAD v3 while v2 leaked: ok=true ms=483 version=3 toolWindowVisible=[AIntelliJ:true, azuredevops:false]
+19:26:50.951331 EXP-B2 UNLOAD v3 (tool window hidden first) ok=true ms=541
+19:27:02.639287 EXP-B2 v3 classLoaderCollected=true (after 10 s)

@@ -1,0 +1,13 @@
+Root 1:
+  ROOT: Global JNI
+  (root): javax.swing.TransferHandler$SwingDropTarget
+  component: com.intellij.openapi.fileEditor.impl.EditorsSplitters
+  parent: com.intellij.openapi.ui.ThreeComponentsSplitter
+  lastComponent: com.intellij.toolWindow.InternalDecoratorImpl
+  toolWindow: com.intellij.openapi.wm.impl.ToolWindowImpl
+  stripeTitleProvider: com.intellij.openapi.wm.impl.ToolWindowManagerImpl$$Lambda+0x00001ff806782c00
+  arg$1: com.intellij.openapi.wm.RegisterToolWindowTaskData
+  contentFactory: spike.mini.SpikeToolWindowFactory
+  <class>: java.lang.Class
+* name: com.intellij.ide.plugins.cl.PluginClassLoader
+

@@ -1,0 +1,7 @@
+{
+  "name": "aintellij-spike",
+  "version": "0.1.0",
+  "description": "Throwaway test: an install-and-connect row above the prompt and tools forwarded to a stand-in IDE server",
+  "types": "./types/index.d.ts",
+  "network": { "hosts": ["127.0.0.1"] }
+}

@@ -1,0 +1,225 @@
+// THROWAWAY TEST MOD. It talks only to a stand-in server on this machine and
+// installs nothing. Delete the folder to remove it.
+import { atom, read, update } from 'claude-code'
+import type { EngineInterface, Register } from 'claude-code'
+
+import type { Link } from '../types'
+
+type Engine = EngineInterface
+
+const SPIKE =
+  '/private/tmp/claude-501/-Users-<user>-IdeaProjects-edgafner-AIntelliJ/1e29cac2-4c04-417e-83b6-d977c02ca45c/scratchpad/mod-spike'
+const INFO = `${SPIKE}/run/ide.json`
+const INSTALLER = `${SPIKE}/fake-install.sh`
+// Each running JetBrains IDE (2026.3) writes a small file here about itself.
+const DISCOVERY = '~/Library/Application Support/JetBrains/discovery'
+
+type Info = { port: number; token: string; socket: string; ide: string }
+
+const START: Link = { phase: 'unknown', ide: '', detail: '' }
+const link = atom({ plugin: 'aintellij-spike', key: 'link' } as const, START)
+
+// What the real IDE plugin would publish about itself: where it listens, and the token.
+async function readInfo($: Engine): Promise<Info | null> {
+  try {
+    if (!(await $.fs.exists(INFO))) return null
+
+    return JSON.parse(await $.fs.read(INFO)) as Info
+  } catch {
+    return null
+  }
+}
+
+// The name of a JetBrains IDE that is running now, read from its own discovery file.
+async function runningIde($: Engine): Promise<string> {
+  try {
+    const entries = await $.fs.list(DISCOVERY)
+    const file = entries.find(entry => entry.name.endsWith('-ide-instance.json'))
+    if (!file) return ''
+    const found = JSON.parse(await $.fs.read(`${DISCOVERY}/${file.name}`))
+    const name = found?.ideInfo?.productName ?? 'JetBrains IDE'
+    const version = found?.ideInfo?.fullVersion ?? ''
+
+    return `${name} ${version}`.trim()
+  } catch {
+    return ''
+  }
+}
+
+function ide($: Engine, info: Info, method: 'GET' | 'POST', path: string, body?: unknown, viaSocket = false) {
+  const init = {
+    method,
+    headers: { 'X-Spike-Token': info.token, 'content-type': 'application/json' },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  }
+
+  return viaSocket
+    ? $.http.fetch(`http://ide${path}`, { ...init, socketPath: info.socket })
+    : $.http.fetch(`http://127.0.0.1:${info.port}${path}`, init)
+}
+
+async function refresh($: Engine): Promise<Link> {
+  const name = (await runningIde($)) || 'no JetBrains IDE found'
+  const info = await readInfo($)
+  let state: Link
+
+  if (!info) {
+    state = { phase: 'no-ide', ide: name, detail: 'the stand-in server is not running' }
+  } else {
+    try {
+      const res = await ide($, info, 'GET', '/status')
+      state = res.ok
+        ? { phase: JSON.parse(res.text).installed ? 'connected' : 'missing', ide: name, detail: '' }
+        : { phase: 'error', ide: name, detail: `the stand-in server answered ${res.status}` }
+    } catch {
+      state = { phase: 'no-ide', ide: name, detail: 'the stand-in server did not answer' }
+    }
+  }
+  await update($, link, () => state)
+
+  return state
+}
+
+export const register: Register = on => {
+  on('session.start', async ($, e, next) => {
+    await $.tool.register({
+      name: 'ide_echo',
+      description:
+        'Test tool. Sends text to the stand-in IDE server and returns what it answers. transport is "tcp" (default) or "socket".',
+      inputSchema: {
+        type: 'object',
+        properties: { text: { type: 'string' }, transport: { type: 'string', enum: ['tcp', 'socket'] } },
+        required: ['text'],
+      },
+      isDeferred: false,
+    })
+    await $.tool.register({
+      name: 'ide_slow',
+      description:
+        'Test tool. Starts a job on the stand-in IDE server that takes the given number of seconds, waits for it, and reports how long the wait took.',
+      inputSchema: { type: 'object', properties: { seconds: { type: 'number' } }, required: ['seconds'] },
+    })
+    await $.tool.register({
+      name: 'ide_status',
+      description: 'Test tool. Reports whether the stand-in IDE plugin is installed and which JetBrains IDE is running.',
+      inputSchema: { type: 'object', properties: {} },
+    })
+    try {
+      await refresh($)
+    } catch {
+      // The row above the prompt stays hidden when the first check fails.
+    }
+    $.clock.every(20000, () => {
+      void refresh($).catch(() => undefined)
+    })
+    try {
+      await $.command.register({
+        name: 'aintellij-spike',
+        description: 'Test mod: show the stand-in IDE link, or reset it',
+        argumentHint: '[status|reset]',
+      })
+    } catch {
+      // The name is taken: the test goes on without the command.
+    }
+
+    return next(e)
+  })
+
+  on('tool.run', { tool: 'mcp__aintellij-spike__ide_echo' }, async ($, e) => {
+    const input = e as unknown as { text?: string; transport?: string }
+    const info = await readInfo($)
+    if (!info) return { deny: 'Not connected: the stand-in IDE server is not running.' }
+    const res = await ide($, info, 'POST', '/tool/echo', { text: input.text ?? '' }, input.transport === 'socket')
+
+    return res.ok ? { result: res.text } : { deny: `The stand-in IDE answered ${res.status}: ${res.text}` }
+  }).catch(() => ({ deny: 'aintellij-spike: the echo tool failed.' }))
+
+  on('tool.run', { tool: 'mcp__aintellij-spike__ide_slow' }, async ($, e) => {
+    const input = e as unknown as { seconds?: number }
+    const info = await readInfo($)
+    if (!info) return { deny: 'Not connected: the stand-in IDE server is not running.' }
+    const startedAt = await $.clock.now()
+    const started = await ide($, info, 'POST', '/job/start', { seconds: input.seconds ?? 40 })
+    if (!started.ok) return { deny: `Could not start the job: ${started.status}` }
+    const id = JSON.parse(started.text).id as string
+
+    // No sleeping here: each request waits on the server for up to 25 seconds,
+    // which stays under the 30-second limit of one request.
+    for (let polls = 1; polls <= 30; polls += 1) {
+      const res = await ide($, info, 'GET', `/job/wait?id=${id}&wait=25`)
+      if (!res.ok) return { deny: `Waiting failed: ${res.status}` }
+      const body = JSON.parse(res.text)
+      if (body.done) {
+        const seconds = Math.round(((await $.clock.now()) - startedAt) / 1000)
+
+        return { result: `${body.result}. The mod waited ${seconds}s in ${polls} request(s).` }
+      }
+    }
+
+    return { deny: 'Gave up after 30 requests.' }
+  }).catch(() => ({ deny: 'aintellij-spike: the slow tool failed.' }))
+
+  on('tool.run', { tool: 'mcp__aintellij-spike__ide_status' }, async $ => {
+    const state = await refresh($)
+
+    return { result: JSON.stringify(state) }
+  }).catch(() => ({ deny: 'aintellij-spike: the status tool failed.' }))
+
+  on('command.run', { command: 'aintellij-spike' }, async ($, e) => {
+    if (e.args.trim() === 'reset') {
+      const info = await readInfo($)
+      if (info) await ide($, info, 'POST', '/uninstall')
+    }
+    const state = await refresh($)
+    const parts = [state.phase, state.ide, state.detail].filter(part => part !== '')
+
+    return { text: `AIntelliJ test: ${parts.join(' · ')}` }
+  })
+
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    const state = await read($, link)
+    if (e.props.hasSurvey || state.phase === 'unknown') return next(e)
+
+    const { Box, Button, Text } = $.ui.resolve(e)
+
+    const install = async () => {
+      let answer = ''
+      try {
+        answer = await $.ui.ask(`Install the IDE plugin into ${state.ide} and connect? (Test only: nothing is installed.)`, [
+          'Install and connect',
+          'Not now',
+        ])
+      } catch {
+        return
+      }
+      if (answer !== 'Install and connect') return
+      await update($, link, now => ({ ...now, phase: 'installing' as const }))
+      const ran = await $.process.run(['/bin/sh', INSTALLER])
+      const info = await readInfo($)
+      if (ran.exitCode === 0 && info) await ide($, info, 'POST', '/install')
+      const after = await refresh($)
+      $.ui.toast(after.phase === 'connected' ? `Connected to ${after.ide}` : 'The test install did not finish')
+    }
+
+    const reset = async () => {
+      const info = await readInfo($)
+      if (info) await ide($, info, 'POST', '/uninstall')
+      await refresh($)
+    }
+
+    const isDown = state.phase === 'no-ide' || state.phase === 'error'
+
+    return (
+      <Box>
+        <Text>AIntelliJ test · </Text>
+        {state.phase === 'missing' && <Text>{state.ide} is running without the IDE plugin </Text>}
+        {state.phase === 'missing' && <Button key="install" label="Install and connect" onPress={install} />}
+        {state.phase === 'installing' && <Text dimColor>installing…</Text>}
+        {state.phase === 'connected' && <Text>connected to {state.ide} </Text>}
+        {state.phase === 'connected' && <Button key="reset" label="Reset test" onPress={reset} />}
+        {isDown && <Text dimColor>{state.detail} </Text>}
+        {isDown && <Button key="retry" label="Retry" onPress={() => refresh($)} />}
+      </Box>
+    )
+  })
+}

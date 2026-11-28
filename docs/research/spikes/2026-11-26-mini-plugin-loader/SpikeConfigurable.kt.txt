@@ -1,0 +1,12 @@
+package spike.mini
+
+import com.intellij.openapi.options.Configurable
+import javax.swing.JComponent
+import javax.swing.JLabel
+
+class SpikeConfigurable : Configurable {
+    override fun getDisplayName(): String = "Spike Mini"
+    override fun createComponent(): JComponent = JLabel("Hello from a live-loaded settings page")
+    override fun isModified(): Boolean = false
+    override fun apply() {}
+}
