@@ -1,7 +1,23 @@
 <svg width="40" height="40" viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg">
-    <!-- Monet: three overlapping soft brush-stroke petals over a water line. -->
-    <path d="M6 30.5C11 27.5 29 27.5 34 30.5C29 33.5 11 33.5 6 30.5Z" fill="#3F7FBF" fill-opacity="0.85"/>
-    <path d="M20 6C25.5 11.5 25.5 21.5 20 27.5C14.5 21.5 14.5 11.5 20 6Z" fill="#C2577A" fill-opacity="0.9"/>
-    <path d="M8 15C14.5 14.5 20 20.5 20 27.5C13 27.5 8 22 8 15Z" fill="#7A9F3F" fill-opacity="0.85"/>
-    <path d="M32 15C25.5 14.5 20 20.5 20 27.5C27 27.5 32 22 32 15Z" fill="#E08A4F" fill-opacity="0.85"/>
+  <!-- Monet: after "Impression, Sunrise" (1872): orange sun in a hazy sky, its broken reflection, a rowing boat. -->
+  <defs>
+    <clipPath id="monetTile"><rect x="4" y="4" width="32" height="32" rx="7"/></clipPath>
+    <linearGradient id="monetSky" x1="0" y1="4" x2="0" y2="21" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#F6B46A"/><stop offset=".55" stop-color="#D9A0B4"/><stop offset="1" stop-color="#8E92DA"/>
+    </linearGradient>
+  </defs>
+  <g clip-path="url(#monetTile)" stroke-linecap="round">
+    <rect x="4" y="4" width="32" height="18" fill="url(#monetSky)"/>
+    <rect x="4" y="20" width="32" height="16" fill="#3A54BE"/>
+    <path d="M8 9.5h7M6 13h5M12 16.5h9" stroke="#F9C98C" stroke-width="1.5" opacity=".7"/>
+    <path d="M9 20V12M11.5 20v-6M33 20v-5" stroke="#7A7FC8" stroke-width="1.2" opacity=".8"/>
+    <path d="M4 20.6h32" stroke="#6E78D4" stroke-width="2"/>
+    <path d="M6 24h6M15 25.5h5M30 24.5h4M6 31h7M16 33.5h6M29 30h5" stroke="#617BDF" stroke-width="1.5"/>
+    <path d="M8 28h4M18 30h4M30 34h4" stroke="#283C99" stroke-width="1.5"/>
+    <circle cx="26" cy="12.5" r="3.5" fill="#EF5A1C"/>
+    <path d="M24 23.2h4.5M25 25.8h3.4M23.8 28.4h3.6M25.2 31h2.4M24.6 33.6h2" stroke="#F2722B" stroke-width="1.5"/>
+    <path d="M8.6 27h7.4l-1.4 1.7H10Z" fill="#17204F"/>
+    <path d="M12.6 27v-3.6" stroke="#17204F" stroke-width="1.4"/>
+    <circle cx="12.6" cy="22.9" r=".9" fill="#17204F"/>
+  </g>
 </svg>
