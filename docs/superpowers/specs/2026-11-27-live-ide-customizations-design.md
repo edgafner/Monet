@@ -194,6 +194,9 @@ that works for an unpublished plugin. In v1 the files come from this machine onl
 ways that install into a running IDE with no restart and no prompt were rejected: both work by running arbitrary
 code inside the IDE (findings §14).
 
+**B is the path from 2026.3.1 on (2026-11-29).** The IDE plugin goes on JetBrains Marketplace, so the install link
+works, with no restart (`2026-11-29-marketplace-release-and-ci-design.md`).
+
 ---
 
 ## 5. The pieces
@@ -756,11 +759,13 @@ Rules:
 - **Our IDE plugin must itself load without a restart** when the IDE installs it (step 3, and the fallback). See
   §11, steps 0 and 0b.
 
-**Where the releases live: local only for now (decided).** The three choices were a public GitHub repo, a private
-one, and no hosting at all. With no hosting there is no download to secure and nothing to publish, and the first
-version stays small.
+**Where the releases live: JetBrains Marketplace (decided 2026-11-29).** The IDE plugin is published on Marketplace,
+and the IDE installs and updates it itself. See `2026-11-29-marketplace-release-and-ci-design.md`. *(Until
+2026-11-29: "local only for now (decided)". The three choices were a public GitHub repo, a private one, and no
+hosting at all.)*
 
-**For the day the plugin is published,** these rules are already settled, and none of them is built in v1:
+**For the day the plugin is published** *(superseded for the IDE plugin on 2026-11-29: the IDE installs Marketplace
+plugins itself, so no download, checksum or unpacking code is needed for it)*, these rules had been settled:
 
 - The zip is downloaded from the releases, and the IDE's normal update check finds new versions through an update
   file next to them.

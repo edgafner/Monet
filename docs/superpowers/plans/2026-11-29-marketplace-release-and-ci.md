@@ -47,7 +47,7 @@
 2. **An IDE build the verifier or Starter cannot resolve on a hosted runner** (the 2026.3.1 RC). Expected: the job fails with the resolution error. Nothing should silently fall back to another build. Pinned in Task 2, step 2, which runs the verifier on all three builds locally first.
 3. **A fork PR labeled `ready`.** It runs on a hosted runner with no repository secrets. Expected: `run-ui-tests.yml` and `build.yml` reference no `secrets.` other than `GITHUB_TOKEN`. Pinned in Task 3, step 7.
 4. **A release with an empty release body,** so patchChangelog is skipped. Expected: the published change notes still come from the `## [2026.3.1]` section and are not empty. Pinned in Task 1 (`checkPluginDescriptor` asserts non-empty `<change-notes>`).
-5. **The repo goes public with a local machine path left in a tracked file.** Expected: `git grep '/Users/'` finds nothing. Pinned in Task 4, step 3.
+5. **The repo goes public with a local machine path left in a tracked file.** Expected: no tracked file contains the local user name or a path under the home folder. Pinned in Task 4, step 3.
 
 ---
 
@@ -211,9 +211,9 @@
   - Keep the `/plugin install monet --marketplace edgafner/Monet` line.
 
 - [ ] **Step 3: Local paths, and pin Review Focus 5.**
-  - In every tracked file, replace `~/IdeaProjects/edgafner/AIntelliJ` with `<repo>`, then any remaining `~` with `~`.
+  - In every tracked file, replace the absolute path of this checkout with `<repo>`, a session scratchpad path with `<scratchpad>`, then any remaining home-folder path with `~`.
   - In `docs/testing/by-hand-checklist.md`, the `--plugin-dir` line becomes `claude --plugin-dir <repo>/claude-plugin`.
-  - Run: `git grep -n '/Users/'`. Expected: no output.
+  - Run: `git grep -n -i '<the local user name>'`. Expected: no output. (`git grep '/Users/'` still finds the generic `/Users/x` and `/Users/u` paths of two tests and this plan; those stay. Executor's ruling, 2026-11-29.)
 
 - [ ] **Step 4: Main spec.**
   - **§8.2:** replace the paragraph "**Where the releases live: local only for now (decided).**" with "**Where the releases live: JetBrains Marketplace (decided 2026-11-29).**" Add one line pointing to `2026-11-29-marketplace-release-and-ci-design.md`.

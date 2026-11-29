@@ -59,3 +59,7 @@ those minimums when tests are added; never lower them.
 
 See "When things go wrong" in [claude-plugin/README.md](claude-plugin/README.md): take the IDE's own "disable plugin" offer,
 or, as a last resort, quit the IDE and delete the `monet-*.jar` files from its plugins folder.
+
+## License
+
+Apache License 2.0, see [LICENSE](LICENSE).
