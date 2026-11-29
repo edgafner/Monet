@@ -5,8 +5,10 @@ import org.w3c.dom.Element
 import org.gradle.api.tasks.testing.logging.TestExceptionFormat
 import org.jetbrains.changelog.Changelog
 import org.jetbrains.changelog.markdownToHTML
+import org.jetbrains.intellij.platform.gradle.IntelliJPlatformType
 import org.jetbrains.intellij.platform.gradle.TestFrameworkType
 import org.jetbrains.intellij.platform.gradle.tasks.PrepareSandboxTask
+import org.jetbrains.intellij.platform.gradle.tasks.VerifyPluginTask
 
 plugins {
     id("org.jetbrains.intellij.platform")
@@ -170,6 +172,24 @@ intellijPlatform {
 
     // Part 1 has no settings page, so there is nothing to index.
     buildSearchableOptions = false
+
+    pluginVerification {
+        // Explicit builds only: recommended() and select {} re-resolve on every run and can pick a build that is not published
+        // to the IDE download repository (GBrowser's lesson).
+        ides {
+            // The build Monet compiles and is tested against (the 2026.3.1 RC).
+            create(IntelliJPlatformType.IntellijIdeaUltimate, providers.gradleProperty("platformVersion"))
+            // 2026.3 GA (263.7307.200): the oldest build pluginSinceBuild=263 admits.
+            create(IntelliJPlatformType.IntellijIdeaUltimate, "2026.3")
+            // RustRover 2026.3.1.1. Moves together with MonetStarterSupport.RUST_ROVER_BUILD (the uiTestRustRover build).
+            create(IntelliJPlatformType.RustRover, "263.7307.349")
+        }
+        // Internal API usages are reported but are not a failure level: the gateway uses them on purpose (main spec §9).
+        failureLevel = listOf(
+            VerifyPluginTask.FailureLevel.COMPATIBILITY_PROBLEMS,
+            VerifyPluginTask.FailureLevel.OVERRIDE_ONLY_API_USAGES,
+        )
+    }
 }
 
 changelog {
