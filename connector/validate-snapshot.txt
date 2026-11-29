@@ -68,11 +68,6 @@ Hosts not read for: modules (1)
 
 Plugin directory checks for <repo>/claude-plugin. The plugin directory is the catalog that plugins are submitted to; this is a subset of what it runs.
 
-✘ Found 1 problem the plugin directory refuses a submission for:
-
-  ❯ LICENSE: License missing (LICENSE_MISSING). This plugin has no LICENSE file and plugin.json has no `license`. The directory requires one of them.
-    Fix: Add a LICENSE file to the plugin folder, or set `license` (an SPDX id) in plugin.json. A LICENSE at the repository root also counts for a plugin in a sub-folder.
-
 ⚠ Found 1 plugin directory warning:
 
   ❯ .claude-plugin/plugin.json icon: No icon (ICON_MISSING). No icon found in the plugin. The validator looked for `icon` in plugin.json and for a file at .claude-plugin/icon.png or .svg, assets/icon.png or .svg, or a similar path.
@@ -80,10 +75,9 @@ Plugin directory checks for <repo>/claude-plugin. The plugin directory is the ca
 
 About these checks:
 
-  ❯ The repository root was taken to be <repo>, the nearest parent folder with a .git folder or file. No license file that counts (a regular file with one of the file names the plugin directory accepts) was found there either. For a plugin submitted from a git repository, the repository root is the top folder of that repository, with only what is committed there, so check that the folder named above is that top folder.
   ❯ hooks/hooks.json names a hooks module (a code file listed under `modules`). The plugin directory has rules of its own for such code, and these checks apply none of them, so passing here does not mean the directory accepts the plugin. The developer portal's own validation applies those rules.
 
-These plugin directory checks do not change the result below. To fail on problems the directory refuses a submission for, run this command with --profile directory.
+These plugin directory checks do not change the result below.
 
 The directory also runs a safety scan and a policy review that this command does not.
 
