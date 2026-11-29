@@ -6,9 +6,10 @@ on:
 
 jobs:
   claude-review:
-    # Skip for Dependabot PRs and external contributors. CLAUDE_CODE_OAUTH_TOKEN is the one repository secret a
-    # pull_request workflow uses; GitHub withholds secrets from fork PRs, and the `if` below skips them anyway.
+    # Skip for Dependabot PRs, fork PRs and external contributors. CLAUDE_CODE_OAUTH_TOKEN is the one repository secret a
+    # pull_request workflow uses. GitHub withholds secrets from fork PRs, so a fork PR is skipped here rather than failing red.
     if: |
+      github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.user.login != 'dependabot[bot]' &&
       github.event.pull_request.user.login != 'dependabot-preview[bot]' &&
       github.event.pull_request.author_association != 'NONE' &&

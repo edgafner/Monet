@@ -9,8 +9,11 @@ them live, with no restart. It talks to the Monet IDE plugin over a signed link 
 In Claude Code 2.1.328 or newer:
 
 ```
-/plugin install monet --marketplace edgafner/Monet
+/plugin marketplace add edgafner/Monet
+/plugin install monet@monet
 ```
+
+From a shell, the same in one step: `claude plugin install monet --marketplace edgafner/Monet`.
 
 The Monet IDE plugin is installed separately in this version. Once its JetBrains Marketplace listing is approved, install it
 in the IDE from Settings, Plugins, Marketplace: search for "Monet". Until then, build it with `./gradlew buildPlugin --no-scan`

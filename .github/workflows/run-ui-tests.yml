@@ -16,8 +16,10 @@ on:
   pull_request:
     types: [ opened, synchronize, reopened, labeled ]
 
+# A newer run for the same PR cancels the one in flight, but an event that will test nothing (another label added, or a PR
+# without `ready`) gets a group of its own, so it can never cancel a real run. JirAI's form; keep it in sync with the gate's `if:`.
 concurrency:
-  group: ui-tests-${{ github.event.pull_request.number || github.ref }}
+  group: ui-tests-${{ (github.event_name == 'pull_request' && ((github.event.action == 'labeled' && github.event.label.name != 'ready') || !contains(github.event.pull_request.labels.*.name, 'ready'))) && format('noop-{0}', github.run_id) || github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 permissions:

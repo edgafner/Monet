@@ -578,6 +578,11 @@ val checkPluginDescriptor = tasks.register("checkPluginDescriptor") {
             if (descriptionText.isEmpty()) problems += "<description> is empty"
             if ("Claude Code" !in descriptionText) problems += "<description> does not mention 'Claude Code'"
             if ("<!--" in descriptionText) problems += "<description> still contains an HTML comment (a README marker leaked)"
+            // The listing's install step must be the slash-command form Claude Code accepts in a session (`--marketplace` exists only
+            // on the shell command `claude plugin install`).
+            for (step in listOf("/plugin marketplace add edgafner/Monet", "/plugin install monet@monet")) {
+                if (step !in descriptionText) problems += "<description> does not give the install step '$step'"
+            }
             if (childText("change-notes").isEmpty()) problems += "<change-notes> is empty"
             val ideaVersion = child("idea-version")
             if (ideaVersion?.getAttribute("since-build") != "263" || ideaVersion.getAttribute("until-build") != "263.*") {

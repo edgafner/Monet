@@ -8,7 +8,8 @@ Ask Claude Code for what you want. Claude writes the code, Monet compiles it wit
 it into the running IDE. When a new build fails to load, Monet puts the last good one back. Your customizations come back
 after a restart.
 
-- **Needs** Claude Code 2.1.328 or newer with the Monet Claude plugin: `/plugin install monet --marketplace edgafner/Monet`.
+- **Needs** Claude Code 2.1.328 or newer with the Monet Claude plugin. In Claude Code, run
+  `/plugin marketplace add edgafner/Monet`, then `/plugin install monet@monet`.
 - **Works in** IntelliJ-based IDEs 2026.3 (IntelliJ IDEA, RustRover and others), desktop only, on macOS and Linux.
   Windows is not supported in this version.
 - **Safety:** the code Claude writes runs inside your IDE. Claude Code and the IDE talk over a signed link on your own
