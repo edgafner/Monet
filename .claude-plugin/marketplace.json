@@ -1,0 +1,14 @@
+{
+  "name": "monet",
+  "owner": { "name": "edgafner" },
+  "metadata": {
+    "description": "Monet: Claude Code builds small customizations of a running JetBrains IDE and loads them live."
+  },
+  "plugins": [
+    {
+      "name": "monet",
+      "source": "./claude-plugin",
+      "description": "Lets Claude Code build small customizations of the IDE and load them live, with no restart. Talks to the Monet plugin in a running IntelliJ IDE."
+    }
+  ]
+}

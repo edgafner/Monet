@@ -4,6 +4,18 @@ The Claude half of Monet. It lets Claude build small customizations of a running
 them live, with no restart. It talks to the Monet IDE plugin over a signed link on this machine. It needs Claude Code
 2.1.328 or newer, and says so on an older one.
 
+## Install
+
+In Claude Code 2.1.328 or newer:
+
+```
+/plugin install monet --marketplace edgafner/Monet
+```
+
+The repository is private for now, so this works only for GitHub accounts with access to it. The Monet IDE plugin is
+installed separately in this version: build it with `./gradlew buildPlugin --no-scan` and use Settings, Plugins,
+Install Plugin from Disk.
+
 ## What it gives Claude
 
 - **The tools of `tools.json`**, listed as `mcp__monet__<name>`: `customization_list`, `customization_create`,
