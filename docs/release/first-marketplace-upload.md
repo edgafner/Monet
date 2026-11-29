@@ -6,14 +6,16 @@ plugin that already exists on Marketplace. Every step below is Jonathan's; nothi
 ## The zip
 
 - **File:** `build/distributions/Monet-2026.3.1.zip`, built with `./gradlew buildPlugin --no-scan` on 2026-11-29 from the
-  tree of `feature/marketplace-release` at `6a474e1`. Later commits on that branch change docs only, not the zip.
-- **SHA-256:** `455d7c3e792ca5760a8bdb369aa9c1119769d67ed8319f7fcd48a1f3e4610682`
-- **Size:** 62,354,067 bytes (about 59 MB, of which most is the bundled Kotlin compiler in `Monet/compiler/`).
+  tree of `feature/marketplace-release` at `4f3fd65` (the "Impression, Sunrise" logo). Later commits on that branch change
+  docs only, not the zip.
+- **SHA-256:** `28bc28217f4313fe97c0025933fa4f3ca22687a8b3f55a902174f272b8db30ea`
+- **Size:** 62,354,959 bytes (about 59 MB, of which most is the bundled Kotlin compiler in `Monet/compiler/`).
 - **Gates on that tree:**
   - `verifyTestCounts -Ptier=a --rerun-tasks --no-build-cache`: root 115, backend 228, connector 17;
   - `verifyTestCounts -Ptier=b` (macOS): uiTest 12 (1 allowed skip), uiTestRustRover 1;
   - `verifyPlugin`: Compatible on IU-263.8311.100, IU-263.7307.200 and RR-263.7307.349;
   - `claude plugin validate .` passed; `claude plugin test claude-plugin`: 11 pass.
+- `build/distributions/` may also hold an older `Monet-1.0.0-SNAPSHOT.zip`; upload only `Monet-2026.3.1.zip`.
 - A rebuild gives a zip with the same contents but another checksum (file times). Check with
   `shasum -a 256 build/distributions/Monet-2026.3.1.zip` before uploading, and rebuild from `main` after the merge if you
   prefer uploading a zip built from `main`.
