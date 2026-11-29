@@ -1,0 +1,37 @@
+# Custom dependency submission workflow that sets up Java 25 before running Gradle (adapted from GBrowser).
+# This replaces GitHub's "Automatic Dependency Submission" which fails when the
+# foojay toolchain resolver API is unavailable, because it doesn't pre-install Java 25.
+#
+# After adding this workflow, disable the automatic dependency submission in:
+# Settings > Code security > Dependency graph > "Automatic dependency submission"
+
+name: Dependency Submission
+
+on:
+  push:
+    branches: [ main ]
+
+permissions:
+  contents: write
+
+jobs:
+  dependency-submission:
+    name: Submit dependencies
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch Sources
+        uses: actions/checkout@v7
+
+      - name: Setup Java
+        uses: actions/setup-java@v6.3.0
+        with:
+          distribution: zulu
+          java-version: 25
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Submit Dependency Graph
+        uses: gradle/actions/dependency-submission@v6
+        with:
+          additional-arguments: --no-scan

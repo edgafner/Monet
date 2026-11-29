@@ -1,0 +1,19 @@
+# Deletes every Actions cache of this repository (run by hand). Adapted from GBrowser; uses the built-in `gh cache`.
+name: Cleanup Repo Caches
+on:
+  workflow_dispatch:
+
+jobs:
+  cleanup:
+    permissions:
+      actions: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Cleanup
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          echo "Deleting all caches of $REPO..."
+          gh cache delete --all --repo "$REPO" || echo "No caches to delete"
+          echo "Done"

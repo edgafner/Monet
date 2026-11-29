@@ -173,6 +173,15 @@ intellijPlatform {
     // Part 1 has no settings page, so there is nothing to index.
     buildSearchableOptions = false
 
+    // release.yml runs publishPlugin with the Marketplace token in PUBLISH_TOKEN. The channel is the version's suffix
+    // (2026.3.2-beta.1 -> beta), or `default` when there is none, as in GBrowser.
+    publishing {
+        token = providers.environmentVariable("PUBLISH_TOKEN")
+        channels = providers.gradleProperty("version").map {
+            listOf(it.substringAfter('-', "").substringBefore('.').ifEmpty { "default" })
+        }
+    }
+
     pluginVerification {
         // Explicit builds only: recommended() and select {} re-resolve on every run and can pick a build that is not published
         // to the IDE download repository (GBrowser's lesson).
