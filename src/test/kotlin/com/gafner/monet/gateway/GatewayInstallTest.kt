@@ -177,6 +177,28 @@ class GatewayInstallTest : MonetLightTestCase() {
     }
   }
 
+  /**
+   * Characterization pin: a plugin that is loaded but disabled on disk (pending a restart) still counts as loaded for the gateway's
+   * install/delete checks, though `loaded` hides it. Guards the swap to the public `PluginManagerCore.isLoaded(PluginId)`.
+   */
+  fun testLoadedButDisabledOnDiskStillCountsAsLoaded() {
+    run {
+      assertEquals(InstallResult.Loaded, gw.installAndLoad(v1))
+      val id = PluginId.getId(ID)
+      PluginEnabler.HEADLESS.disableById(setOf(id))
+      try {
+        assertTrue(gw.isDisabled(ID))
+        assertNull(gw.loaded(ID))
+        assertEquals(InstallResult.NeedsRestart("an older version is still loaded"), gw.installAndLoad(v2))
+        assertFalse(gw.deleteUnloadedJar(ID))
+        assertNotNull(gw.installedJar(ID))
+      }
+      finally {
+        PluginEnabler.HEADLESS.enableById(setOf(id))
+      }
+    }
+  }
+
   private fun callV(): String = gw.classLoaderOf(ID)!!.loadClass("t.V").getMethod("v").invoke(null) as String
 
   private fun copyIntoPluginsDir(jar: Path) {

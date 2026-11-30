@@ -129,7 +129,7 @@ class ApplyPipelineTest {
   @Test fun unknownExtensionPointIsInvalid() { gw.extensionPoints -= "com.intellij.toolWindow"; assertContains(apply().problems.single(), "com.intellij.toolWindow") }
 
   @Test fun nonDynamicExtensionPointIsInvalidBeforeCompile() {
-    gw.extensionPoints["com.intellij.x"] = ExtensionPointInfo("com.intellij.x", false, "a.B", "core")
+    gw.extensionPoints["com.intellij.x"] = ExtensionPointInfo("com.intellij.x", false)
     val r = apply(USES_X)
     assertEquals(Outcome.INVALID, r.outcome); assertEquals(0, compiler.calls)
   }

@@ -31,7 +31,6 @@ import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.diagnostic.logger
 import com.intellij.openapi.extensions.ExtensionPoint
 import com.intellij.openapi.extensions.PluginId
-import com.intellij.openapi.extensions.impl.ExtensionPointImpl
 import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.project.ProjectManager
 import com.intellij.openapi.updateSettings.impl.PluginUpdateSourceService
@@ -132,14 +131,14 @@ class Platform263Gateway : PlatformGateway {
 
   override fun classLoaderOf(pluginId: String): ClassLoader? = loadedDescriptor(pluginId)?.pluginClassLoader
 
-  override fun isDisabled(pluginId: String): Boolean = PluginEnabler.HEADLESS.isDisabled(PluginId.getId(pluginId))
+  override fun isDisabled(pluginId: String): Boolean = PluginManagerCore.isDisabled(PluginId.getId(pluginId))
 
   override fun inPluginSetNotLoaded(pluginId: String): Boolean {
     requireCustomization(pluginId)
     val descriptor = PluginManagerCore.getPlugin(PluginId.getId(pluginId)) as? PluginMainDescriptor ?: return false
     // A build for another IDE branch (left from before an IDE upgrade) is in the set too, but only as the incompatible jar the IDE
     // refused at startup: it is not a disabled plugin, and the startup check replaces it live (findings §18.23).
-    return !PluginManagerCore.isLoaded(descriptor) && !PluginManagerCore.isIncompatible(descriptor)
+    return !PluginManagerCore.isLoaded(PluginId.getId(pluginId)) && !PluginManagerCore.isIncompatible(descriptor)
   }
 
   override fun reasonCannotLoad(jar: Path): String? {
@@ -170,7 +169,7 @@ class Platform263Gateway : PlatformGateway {
     // all inside one EDT block: the id is enabled on disk only while the synchronous uninstall call runs, never while this
     // coroutine waits for the EDT.
     val id = PluginId.getId(pluginId)
-    val disabledWhileLoaded = withContext(Dispatchers.EDT) { PluginManagerCore.isLoaded(descriptor) && isDisabled(pluginId) }
+    val disabledWhileLoaded = withContext(Dispatchers.EDT) { PluginManagerCore.isLoaded(id) && isDisabled(pluginId) }
     // Unload (when loaded), then delete the jar; false means the IDE scheduled the delete for the next start instead.
     val done = if (!disabledWhileLoaded) {
       onEdtWithoutOurFrames(UNINSTALL.bindTo(descriptor)) as Boolean
@@ -179,7 +178,7 @@ class Platform263Gateway : PlatformGateway {
       // Rare (a restart is pending anyway): this path keeps the flag change and the uninstall in one EDT block, with our frame on
       // the EDT's stack while it runs.
       withContext(Dispatchers.EDT) {
-        val lifted = PluginManagerCore.isLoaded(descriptor) && isDisabled(pluginId)
+        val lifted = PluginManagerCore.isLoaded(id) && isDisabled(pluginId)
         if (lifted) PluginEnabler.HEADLESS.enableById(setOf(id))
         try {
           PluginInstaller.uninstallDynamicPlugin(descriptor)
@@ -436,8 +435,6 @@ class Platform263Gateway : PlatformGateway {
     return ExtensionPointInfo(
       name = qualifiedName,
       dynamic = ep.isDynamic,
-      beanOrInterface = (ep as? ExtensionPointImpl<*>)?.className ?: "",
-      declaredBy = ep.pluginDescriptor.pluginId.idString,
     )
   }
 
@@ -519,9 +516,6 @@ class Platform263Gateway : PlatformGateway {
     service.setPluginUpdateSourceId(PluginId.getId(pluginId), service.createCustomRepositoryPluginUpdateSourceId(UPDATE_HOST))
     return true
   }
-
-  override fun updateSourceOf(pluginId: String): String? =
-    PluginUpdateSourceService.getInstance().getPluginUpdateSourceId(PluginId.getId(pluginId))?.presentableName
 
   override fun availablePluginIds(): Set<String> {
     val ids = LinkedHashSet<String>()
@@ -645,11 +639,11 @@ class Platform263Gateway : PlatformGateway {
   }
 
   private fun isLoadedAtAll(pluginId: String): Boolean =
-    (PluginManagerCore.getPlugin(PluginId.getId(pluginId)) as? PluginMainDescriptor)?.let { PluginManagerCore.isLoaded(it) } ?: false
+    PluginManagerCore.isLoaded(PluginId.getId(pluginId))
 
   private fun loadedDescriptor(pluginId: String): PluginMainDescriptor? {
     val descriptor = PluginManagerCore.getPlugin(PluginId.getId(pluginId)) as? PluginMainDescriptor ?: return null
-    return descriptor.takeIf { PluginManagerCore.isLoaded(it) && !isDisabled(pluginId) }
+    return descriptor.takeIf { PluginManagerCore.isLoaded(PluginId.getId(pluginId)) && !isDisabled(pluginId) }
   }
 
   private fun loadMainDescriptor(jar: Path): PluginMainDescriptor? =

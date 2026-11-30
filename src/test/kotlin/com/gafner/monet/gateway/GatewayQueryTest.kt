@@ -205,7 +205,6 @@ class GatewayQueryTest : MonetLightTestCase() {
   fun testExtensionPointDynamicFlag() {
     val ep = gw.extensionPoint("com.intellij.toolWindow")!!
     assertTrue(ep.dynamic)
-    assertEquals("com.intellij.openapi.wm.ToolWindowEP", ep.beanOrInterface)
     assertNull(gw.extensionPoint("com.intellij.noSuchThing"))
     // A project-level one (area IDEA_PROJECT) is found too.
     assertTrue(gw.extensionPoint("com.intellij.projectViewNodeDecorator")!!.dynamic)
@@ -237,7 +236,7 @@ class GatewayQueryTest : MonetLightTestCase() {
     // Switched off explicitly: in 263.8311.100 the registry flag is on by default (the light test IDE reports the feature on).
     Registry.get(UPDATE_SOURCE_FEATURE).setValue(false, testRootDisposable)
     assertFalse(gw.assignUpdateSource(ID))
-    assertNull(gw.updateSourceOf(ID))
+    assertNull(updateSourceOf(ID))
   }
 
   fun testUpdateSourceIsStoredWhenFeatureOn() {
@@ -246,7 +245,7 @@ class GatewayQueryTest : MonetLightTestCase() {
       try {
         assertEquals(InstallResult.Loaded, gw.installAndLoad(v1))
         assertTrue(gw.assignUpdateSource(ID))
-        assertNotNull(gw.updateSourceOf(ID))
+        assertNotNull(updateSourceOf(ID))
       }
       finally {
         // Erased while the feature is still on (the service ignores the call when it is off).
@@ -289,6 +288,9 @@ class GatewayQueryTest : MonetLightTestCase() {
       assertEquals(listOf(GROUP_ID), gw.collidingIds(listOf(GROUP_ID), emptyList(), OTHER))
     }
   }
+
+  private fun updateSourceOf(pluginId: String): String? =
+    PluginUpdateSourceService.getInstance().getPluginUpdateSourceId(PluginId.getId(pluginId))?.presentableName
 
   private companion object {
     val CID: CustomizationId = CustomizationId.parse("gateway-query")!!

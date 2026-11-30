@@ -40,7 +40,7 @@ class FakePlatformGateway(private val pluginsDir: Path, private val log: Mutable
     "com.intellij.toolWindow", "com.intellij.applicationService", "com.intellij.projectService",
     "com.intellij.applicationConfigurable", "com.intellij.projectConfigurable", "com.intellij.postStartupActivity",
     "com.intellij.statusBarWidgetFactory", "com.intellij.notificationGroup",
-  ).associateWithTo(LinkedHashMap()) { ExtensionPointInfo(it, true, "a.Bean", "com.intellij") }
+  ).associateWithTo(LinkedHashMap()) { ExtensionPointInfo(it, true) }
 
   var reasonCannotLoad: String? = null
   var preflight: Preflight = Preflight.Clear
@@ -273,8 +273,6 @@ class FakePlatformGateway(private val pluginsDir: Path, private val log: Mutable
     assignUpdateSourceFailure?.let { throw it }
     return true
   }
-
-  override fun updateSourceOf(pluginId: String): String? = null
 
   /** The errors of [errorsOf]: here they are attached synchronously, so nothing has to settle. */
   override suspend fun settledErrorsOf(pluginId: String, since: Instant): List<AttributedError> {

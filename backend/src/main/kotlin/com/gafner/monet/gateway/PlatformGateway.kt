@@ -8,8 +8,8 @@ import java.time.Instant
  * Everything the engine asks of the IDE's plugin machinery, in one place. The implementation for branch 263 is
  * [Platform263Gateway], the only code (with `engine/PlatformUiQuiescer.kt`) that touches `@Internal` platform calls.
  *
- * Plugin ids here are customization ids (`com.gafner.monet.c.` + hash12), never our own plugin's, except in [assignUpdateSource]
- * and [updateSourceOf], which also serve our own plugin (`com.gafner.monet`, spec §6.5).
+ * Plugin ids here are customization ids (`com.gafner.monet.c.` + hash12), never our own plugin's, except in [assignUpdateSource],
+ * which also serves our own plugin (`com.gafner.monet`, spec §6.5).
  */
 interface PlatformGateway {
   /** The descriptor in [jar], read with the IDE's own loader, or null when it cannot be read. */
@@ -152,9 +152,6 @@ interface PlatformGateway {
    */
   fun assignUpdateSource(pluginId: String): Boolean
 
-  /** The update source the IDE has for [pluginId], by its shown name, or null when it has none (or the feature is off). */
-  fun updateSourceOf(pluginId: String): String?
-
   /**
    * Plugin ids (and plugin aliases such as `com.intellij.modules.platform`) a descriptor may depend on: those of plugins that are
    * loaded, minus every id on the IDE's disabled list. A plugin still loaded but already disabled on disk counts as missing.
@@ -190,11 +187,8 @@ sealed interface Preflight {
 /** [jars] in classpath order (core first); [unresolved] are declared plugin ids and module names the IDE does not have enabled. */
 data class ClasspathResult(val jars: List<Path>, val unresolved: List<String>)
 
-/**
- * One extension point. [beanOrInterface] is its bean class or interface name; [declaredBy] the id of the plugin that declares it
- * (`com.intellij` for the platform).
- */
-data class ExtensionPointInfo(val name: String, val dynamic: Boolean, val beanOrInterface: String, val declaredBy: String)
+/** One extension point: its qualified [name], and whether plugins can add to it and remove from it without a restart ([dynamic]). */
+data class ExtensionPointInfo(val name: String, val dynamic: Boolean)
 
 /** One error the IDE attributes to a plugin. [timeMillis] is epoch millis (Task 19 serializes it); [stack] the full trace text. */
 @Serializable
