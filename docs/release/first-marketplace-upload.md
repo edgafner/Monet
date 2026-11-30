@@ -6,7 +6,7 @@ plugin that already exists on Marketplace. Every step below is Jonathan's; nothi
 ## The zip
 
 - **File:** `build/distributions/Monet-2026.3.1.zip`, built with `./gradlew buildPlugin --no-scan` on 2026-11-29 from the
-  tree of `feature/marketplace-release` at `4f3fd65` (the "Impression, Sunrise" logo). Later commits on that branch change
+  tree of `feature/marketplace-release` at `c03dbda` (the "Impression, Sunrise" logo). Later commits on that branch change
   docs only, not the zip.
 - **SHA-256:** `28bc28217f4313fe97c0025933fa4f3ca22687a8b3f55a902174f272b8db30ea`
 - **Size:** 62,354,959 bytes (about 59 MB, of which most is the bundled Kotlin compiler in `Monet/compiler/`).

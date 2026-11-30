@@ -4,7 +4,7 @@ The execution ran subagent-driven: one implementer and one reviewer per plan tas
 
 - Plan: `docs/superpowers/plans/2026-11-27-live-ide-customizations-part1.md`
 - Spec: `docs/superpowers/specs/2026-11-27-live-ide-customizations-design.md`
-- Branch: `feature/live-customizations-part1` (first commit `83a7ae9` on `main`)
+- Branch: `feature/live-customizations-part1` (first commit `5977ebf` on `main`)
 
 "Task N" means plan Task N. "I1", "M4" and similar refer to findings of that task's review.
 
@@ -50,7 +50,7 @@ The execution ran subagent-driven: one implementer and one reviewer per plan tas
 - Ruling: tearDown re-enables via PluginEnabler.HEADLESS.enableById (DisabledPluginsState.setEnabledState takes descriptors in 263) — plan API name was wrong — none.
 - Ruling: 263.8311.100 is the 2026.3.1 RC; Starter uses useRC() + build number; re-pin to useRelease when GA ships — record for the final review — cost if wrong: uiTest download fails after RC expiry.
 - Ruling: typescript pinned 7.0.2 (native tsc) — current latest, tsc works — cost if wrong: swap to 5.x if a flag misbehaves.
-- Task 4: BASE d54bdc0. Ruling: run steps 2-6 (mods proofs) now; step 1 (RustRover) after Jonathan confirms the plugins folder, as a follow-up round with the same implementer — the steps are independent — none.
+- Task 4: BASE fdface9. Ruling: run steps 2-6 (mods proofs) now; step 1 (RustRover) after Jonathan confirms the plugins folder, as a follow-up round with the same implementer — the steps are independent — none.
 - Ruling: Task 20 Io offers sha256 + random (no crypto.subtle HMAC); HMAC-SHA256 implemented in sign.ts on top of sha256, tested against the openssl vectors — subtle.importKey missing in mods — none.
 - Ruling: Task 21 drops the io.random session-id fallback; uses $.session.id() — exists in 2.1.332 — none.
 - Ruling: path guard checks file_path, path and notebook_path (spec §7.3 + Task 20/21) — NotebookEdit uses notebook_path — none.
@@ -160,20 +160,20 @@ Reviewers raised these and judged them minor. The final review triaged them, and
 
 ## How part 1 ended
 
-- **Final whole-branch review** (`83a7ae9..e2e7891`): "with fixes", no Critical. It found five Important issues:
+- **Final whole-branch review** (`5977ebf..fce1989`): "with fixes", no Critical. It found five Important issues:
   - I1: two "restart needed" applies broke the IDE's startup script.
   - I2: a load that throws was not rolled back in a real IDE.
   - I3: "Not now" was a dead end.
   - I4: the work-folder security check ran after the swap.
   - I5: an `@Internal` call sat outside the gateway.
-- **One fix wave** (`46aac9b`, `a64235f`, `cbd0380`, `52c13eb`) fixed all five, plus the minors named in the scope ruling above. It also found two real bugs:
+- **One fix wave** (`67c6a0d`, `f1cdaa5`, `44c25a3`, `e3f42fe`) fixed all five, plus the minors named in the scope ruling above. It also found two real bugs:
   - the tier-a gate did not run the backend's tests;
   - a customization with only resources (no Kotlin source) did not apply.
 - **Gate after the fix wave:**
   - tier a: root 115, backend 228, connector 17;
   - tier b: uiTest 12, including 1 allowed skip, and uiTestRustRover 1;
   - `claude plugin test`: 11.
-- **Scoped re-review** (`e2e7891..52c13eb`): every finding addressed, no new Critical or Important issue. Its three minors are parked as the last ruling above.
+- **Scoped re-review** (`fce1989..e3f42fe`): every finding addressed, no new Critical or Important issue. Its three minors are parked as the last ruling above.
 
 ## Still open
 
