@@ -88,12 +88,35 @@ class GatewayQueryTest : MonetLightTestCase() {
     }
   }
 
-  fun testPreflightRestartWhenAnyoneStagedAnInstall() {
+  /**
+   * Spec item #7, accepted trade-off: another plugin's pending startup command (not Monet's) no longer blocks a live apply,
+   * because the gateway no longer reads the IDE's internal startup action script.
+   */
+  fun testAnotherPluginsStagedInstallDoesNotBlock() {
     run {
       val otherDescriptor = loadDescriptor(other, false, PluginXmlPathResolver.DEFAULT_PATH_RESOLVER)!!
       PluginInstaller.installAfterRestart(otherDescriptor, other, null, false) // not through our gateway
       assertTrue(gw.stagedByUs().isEmpty())
-      assertIs<Preflight.RestartNeeded>(gw.preflight(v1, null))
+      assertEquals(Preflight.Clear, gw.preflight(v1, null))
+    }
+  }
+
+  fun testPreflightRestartWhenAnEarlierInstanceStaged() {
+    run {
+      val earlier = Platform263Gateway(pendingRestart = { listOf(OTHER) })
+      assertTrue(earlier.stagedByUs().isEmpty())
+      val p = earlier.preflight(v1, null) as Preflight.RestartNeeded
+      assertEquals(p.toString(), listOf(OTHER), p.otherPlugins)
+    }
+  }
+
+  fun testPreflightClearOnceThePendingMarkIsGone() {
+    run {
+      val marks = mutableListOf(OTHER)
+      val live = Platform263Gateway(pendingRestart = { marks.toList() })
+      assertIs<Preflight.RestartNeeded>(live.preflight(v1, null))
+      marks.clear()
+      assertEquals(Preflight.Clear, live.preflight(v1, null))
     }
   }
 

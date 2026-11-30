@@ -45,7 +45,6 @@ import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.jetbrains.annotations.TestOnly
-import java.io.IOException
 import java.lang.invoke.MethodHandle
 import java.lang.invoke.MethodHandleProxies
 import java.lang.invoke.MethodHandles
@@ -119,7 +118,13 @@ fun dropFromClassLoaderPool(pool: ZipFilePool, jar: Path): Boolean {
  * bookkeeping (plugin set, disabled list, startup script) stays its own. The only exceptions are the two places where calling
  * the platform would do harm, documented on [installAndLoad].
  */
-class Platform263Gateway : PlatformGateway {
+class Platform263Gateway(
+  /**
+   * The customization plugin ids that the applied store marks as waiting for a restart. Called on each pre-flight, so a mark
+   * that was cleared stops blocking at once.
+   */
+  private val pendingRestart: () -> List<String> = { emptyList() },
+) : PlatformGateway {
   // In memory only here; Task 14 persists it through AppliedStore.markPending.
   private val staged = LinkedHashSet<String>()
 
@@ -317,12 +322,11 @@ class Platform263Gateway : PlatformGateway {
     replacing?.let(::requireCustomization)
     require(replacing != null || !isLoadedAtAll(newId)) { "$newId is loaded: pass its plugin id as replacing" }
 
-    // Quick checks first: anything already waiting for a restart means this swap waits for it too.
-    val staged = stagedByUs()
-    if (staged.isNotEmpty()) {
-      return@withContext Preflight.RestartNeeded(staged, "customizations are already staged for the next restart: ${staged.joinToString()}")
+    // Quick checks first: anything of ours already waiting for a restart means this swap waits for it too.
+    val waiting = (stagedByUs() + pendingRestart()).distinct()
+    if (waiting.isNotEmpty()) {
+      return@withContext Preflight.RestartNeeded(waiting, "customizations are already waiting for the next restart: ${waiting.joinToString()}")
     }
-    pendingStartupActions()?.let { return@withContext Preflight.RestartNeeded(emptyList(), it) }
     if (InstalledPluginsState.getInstance().isRestartRequired) {
       return@withContext Preflight.RestartNeeded(emptyList(), "the IDE already has a restart pending")
     }
@@ -576,19 +580,6 @@ class Platform263Gateway : PlatformGateway {
     catch (_: InvalidPathException) {
       null
     }
-
-  /** Why the IDE's startup action script makes a restart pending, or null when it has no commands. */
-  private fun pendingStartupActions(): String? {
-    val script = PathManager.getStartupScriptDir().resolve(StartupActionScriptManager.ACTION_SCRIPT_FILE)
-    return try {
-      val commands = StartupActionScriptManager.loadActionScript(script)
-      if (commands.isEmpty()) null else "the IDE has ${commands.size} install or delete action(s) waiting for the next restart"
-    }
-    catch (e: IOException) {
-      LOG.info("cannot read the startup action script $script", e)
-      "the IDE's startup action script cannot be read, so a restart may be pending"
-    }
-  }
 
   /**
    * Runs [call] (a method handle of a platform method, bound to all its arguments) on the EDT so that no class of ours is on the

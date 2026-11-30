@@ -96,7 +96,8 @@ data class CustomizationView(
  */
 @Service(Service.Level.APP)
 class CustomizationEngine(private val cs: CoroutineScope) : Disposable {
-  private val gw = Platform263Gateway()
+  // The marks are read live on each pre-flight: the store is built from the current paths, as everywhere else in this class.
+  private val gw = Platform263Gateway(pendingRestart = { AppliedStore(paths()).pending().map { it.first.pluginId } })
 
   /** The engine's own quiescer. Public for Task 23's negative control and the light tests. */
   val uiQuiescer: PlatformUiQuiescer = PlatformUiQuiescer(gw)

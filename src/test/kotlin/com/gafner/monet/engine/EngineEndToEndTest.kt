@@ -187,13 +187,19 @@ class EngineEndToEndTest : MonetLightTestCase() {
     run {
       val id = id("e2e-restart-twice")
       val src = engine.create(id, "E2E restart twice", compose = false)
-      // Someone else's staged install: every apply now waits for the restart.
+      // Someone else's staged install sits in the script (it must survive our staging and pruning). It no longer makes an
+      // apply wait (spec item #7): Monet's own pending mark of an earlier instance does.
       val otherId = id("e2e-restart-other")
       val other = TestPluginJars(tmpHome.resolve("jars")).customization(otherId, "1")
       PluginInstaller.installAfterRestart(loadDescriptor(other, false, PluginXmlPathResolver.DEFAULT_PATH_RESOLVER)!!, other, null, false)
+      val store = AppliedStore(service<MonetPathsService>().paths)
+      val otherSrc = engine.create(otherId, "E2E restart other", compose = false)
+      val otherSnapshot = assertIs<SnapshotResult.Ok>(SnapshotCopier().copy(otherSrc, store.newStagingDir(otherId), otherId)).snapshot
+      store.markPending(otherId, store.commit(otherSnapshot, other))
 
       writeAction(src, "monet.e2e.restart", "One")
-      assertEquals(Outcome.RESTART_NEEDED, awaitDone(engine.submitApply(id)).outcome)
+      val r1 = awaitDone(engine.submitApply(id))
+      assertEquals(r1.toString(), Outcome.RESTART_NEEDED, r1.outcome)
       writeAction(src, "monet.e2e.restart", "Two")
       assertEquals(Outcome.RESTART_NEEDED, awaitDone(engine.submitApply(id)).outcome)
       val applied = AppliedStore(service<MonetPathsService>().paths)
