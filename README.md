@@ -1,5 +1,7 @@
 # Monet
 
+<img src="docs/images/monet-logo.png" alt="Monet logo" width="96" align="right">
+
 <!-- Plugin description -->
 **Monet** lets [Claude Code](https://claude.com/claude-code) build small customizations of the IDE you are working in and
 load them live, with no restart: a tool window, an action, a status bar widget, a settings page, or Compose UI.
