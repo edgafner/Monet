@@ -505,9 +505,9 @@ class Platform263Gateway : PlatformGateway {
   }
 
   override fun ownPluginPath(): Path =
-    checkNotNull(PluginManagerCore.getPlugin(PluginId.getId(OWN_PLUGIN_ID))) { "our own plugin $OWN_PLUGIN_ID is not in the plugin set" }.pluginPath
+    checkNotNull(OwnPlugin.descriptor()) { "our own plugin's descriptor is not known (not loaded by a plugin class loader)" }.pluginPath
 
-  override fun ownVersion(): String = PluginManagerCore.getPlugin(PluginId.getId(OWN_PLUGIN_ID))?.version ?: "unknown"
+  override fun ownVersion(): String = OwnPlugin.descriptor()?.version ?: "unknown"
 
   override fun assignUpdateSource(pluginId: String): Boolean {
     requireOursOrCustomization(pluginId)
