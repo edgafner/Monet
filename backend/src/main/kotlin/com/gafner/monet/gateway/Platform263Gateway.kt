@@ -448,11 +448,19 @@ class Platform263Gateway(
           appPoint.addChangeListener(onChange, parent)
           continue
         }
-        // Project-level: a dynamic load registers the extension in the default project and in every open project.
+        // Project-level: a dynamic load registers the extension in the default project and in every open project, so one
+        // listener that sees it is enough. Each project is best-effort: one disposed since the check (its area then refuses) is
+        // left unwatched and logged, never a failure of the swap this watch spans.
         val projectManager = ProjectManager.getInstance()
         for (project in (listOf(projectManager.defaultProject) + projectManager.openProjects).distinct()) {
           if (project.isDisposed) continue
-          project.extensionArea.getExtensionPointIfRegistered<Any>(name)?.addChangeListener(onChange, parent)
+          try {
+            project.extensionArea.getExtensionPointIfRegistered<Any>(name)?.addChangeListener(onChange, parent)
+          }
+          catch (e: Exception) {
+            if (e is ProcessCanceledException || e is CancellationException) throw e
+            LOG.warn("cannot watch the extension point $name in ${project.name}", e)
+          }
         }
       }
     }
