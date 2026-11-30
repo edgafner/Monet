@@ -9,6 +9,7 @@ import com.intellij.ide.plugins.PluginInstaller
 import com.intellij.ide.plugins.PluginManagerCore
 import com.intellij.ide.plugins.PluginXmlPathResolver
 import com.intellij.ide.plugins.loadDescriptor
+import com.intellij.ide.startup.StartupActionScriptManager
 import com.intellij.openapi.application.EDT
 import com.intellij.openapi.application.PathManager
 import com.intellij.openapi.extensions.PluginId
@@ -257,6 +258,36 @@ class GatewayInstallTest : MonetLightTestCase() {
       assertTrue(gw.deleteUnloadedJar(ID))
       assertFalse(legacy.exists())
       assertEquals(emptyList<String>(), jarsOfId())
+    }
+  }
+
+  /** Final review T8: an uninstall the platform did also deletes every other jar of the id left in the plugins folder. */
+  fun testUninstallDeletesEveryJarOfTheId() {
+    run {
+      assertEquals(InstallResult.Loaded, gw.installAndLoad(v1))
+      Files.copy(v2, PathManager.getPluginsDir().resolve(CID.jarName))
+      assertEquals(2, jarsOfId().size)
+      assertEquals(UninstallResult.UNINSTALLED, gw.uninstall(ID))
+      assertEquals(emptyList<String>(), jarsOfId())
+    }
+  }
+
+  /**
+   * Final review T8: a restart-staged replace deletes the installed jar at the next start. When the IDE's descriptor names a path
+   * that is no longer a file (its jar went), the jar in the plugins folder is the one to delete.
+   */
+  fun testStagedReplaceDeletesTheJarThatIsThere() {
+    run {
+      assertEquals(InstallResult.Loaded, gw.installAndLoad(v1))
+      val gone = gw.installedJar(ID)!!
+      Files.delete(gone)
+      val legacy = PathManager.getPluginsDir().resolve(CID.jarName)
+      Files.copy(v1, legacy)
+      gw.stageForRestart(v2, ID)
+      val script = PathManager.getStartupScriptDir().resolve(StartupActionScriptManager.ACTION_SCRIPT_FILE)
+      val commands = StartupActionScriptManager.loadActionScript(script).map { it.toString() }
+      assertTrue(commands.toString(), commands.any { it.startsWith("delete[") && legacy.toString() in it })
+      assertFalse(commands.toString(), commands.any { gone.toString() in it })
     }
   }
 

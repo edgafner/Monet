@@ -150,7 +150,10 @@ class Platform263Gateway(
         }
       }
     }
-    return if (done) UninstallResult.UNINSTALLED else UninstallResult.NEEDS_RESTART
+    if (!done) return UninstallResult.NEEDS_RESTART
+    // Unloaded and its jar deleted: any other jar of the id still in the plugins folder (a leftover under the other name) goes too.
+    deleteJarsOf(pluginId)
+    return UninstallResult.UNINSTALLED
   }
 
   /**
@@ -217,7 +220,8 @@ class Platform263Gateway(
     requireCustomization(pluginId)
     val existing = replacing?.let { old ->
       requireCustomization(old)
-      PluginManagerCore.getPlugin(PluginId.getId(old))?.pluginPath ?: installedJar(old)
+      // The descriptor's path only while it is still a file there (its jar may have gone since), else the jar that is there.
+      PluginManagerCore.getPlugin(PluginId.getId(old))?.pluginPath?.takeIf { Files.isRegularFile(it) } ?: installedJar(old)
     }
     PluginInstaller.installAfterRestart(descriptor, jar, existing, false)
     synchronized(staged) { staged += pluginId }
