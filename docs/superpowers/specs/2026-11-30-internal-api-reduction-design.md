@@ -163,3 +163,30 @@ Line numbers are on `main` at `41781a4`. **G** = `backend/src/main/kotlin/com/ga
 
 The next Marketplace version (2026.3.2, with PR #2's 2026.3 target, PR #12's logo and PR #13's dependencies). The version
 bump and changelog line are a separate, small change.
+
+## Result
+
+Built on `feature/internal-api-reduction` (2026-11-30). Counts are the verifier's, the same on all three IDEs:
+
+| | internal | experimental | deprecated |
+|---|---|---|---|
+| Before (IU-263.7307.200, IU-263.8311.100, RR-263.7307.349) | 193 | 17 | 4 |
+| After (same three) | 127 | 1 | 0 |
+
+- **Landed:** all 13 items. 1 to 7 (disabled list, own path and version, extension point info, update source read-back, the
+  Plugins page check, the IDE's jar layout, pending startup actions), 8 (the JVM default-method mode: experimental 17 to 1,
+  deprecated 4 to 0), 9 (errors from the log tap), 10 ("loaded" by id), 11 (unique jar names), 12 (extensions after load by change
+  listeners) and 13 (`checkInternalApiBaseline`, now at 127).
+- **Gates:** tier a 125 / 248 / 17 tests; tier b `uiTest` 12 (1 allowed skip) and `uiTestRustRover` 1; the minimums in
+  `docs/testing/test-counts.properties` are raised to match.
+- **Rulings that shaped it:**
+  - Item 9: the error level is `Level.SEVERE`. The tap never throws: a `RuntimeException` or a `LinkageError` while it reads a
+    record falls back to the class name. `ThrowingLoadTest` is the tier b pin.
+  - Item 11: live installs are named `monet-<hash12>-<sha12>.jar`. Restart-staged installs keep `monet-<hash12>.jar`, which
+    stays valid, so there is no migration.
+  - Item 12: `PluginInfo.extensionNames` was removed in favour of the change-listener watch.
+  - Item 8: the JVM default mode was kept.
+- **What remains (127, the next discussion):** the non-goals above. The installer and the dynamic-plugin checks
+  (`PluginInstaller`, `DynamicPlugins`, `PluginEnabler`), the descriptor model (`loadDescriptor`, `PluginMainDescriptor`,
+  `ContentModuleDescriptor`, `PluginSet`, `PluginModuleId`, `ModuleDependencies`) mostly behind `compileClasspath`, the startup
+  action script (`StartupActionScriptManager`), `PluginUpdateSourceService`, and the one kept `ExtensionPoint.isDynamic`.
