@@ -33,4 +33,4 @@ bundled-kotlin-reflect = { module = "org.jetbrains.kotlin:kotlin-reflect", versi
 bundled-kotlin-daemon = { module = "org.jetbrains.kotlin:kotlin-daemon-embeddable", version.ref = "bundled-kotlin" }
 bundled-coroutines-core = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm", version.ref = "bundled-coroutines" }
 bundled-trove4j = { module = "org.jetbrains.intellij.deps:trove4j", version = "1.0.20200330" }
-bundled-annotations = { module = "org.jetbrains:annotations", version = "26.0.2" }
+bundled-annotations = { module = "org.jetbrains:annotations", version = "26.1.0" }
