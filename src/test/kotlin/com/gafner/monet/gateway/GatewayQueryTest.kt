@@ -1,10 +1,9 @@
 package com.gafner.monet.gateway
 
+import com.gafner.monet.engine.CustomizationLogTap
 import com.gafner.monet.store.CustomizationId
 import com.gafner.monet.testing.MonetLightTestCase
 import com.gafner.monet.testing.TestPluginJars
-import com.intellij.diagnostic.LogMessage
-import com.intellij.diagnostic.MessagePool
 import com.intellij.ide.plugins.DisabledPluginsState
 import com.intellij.ide.plugins.InstalledPluginsState
 import com.intellij.ide.plugins.PluginInstaller
@@ -23,6 +22,8 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.attribute.PosixFilePermissions
 import java.time.Instant
+import java.util.logging.Level
+import java.util.logging.LogRecord
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 
@@ -260,14 +261,16 @@ class GatewayQueryTest : MonetLightTestCase() {
     assertFalse(gw.extensionPoint("com.intellij.projectIndexesWarmupSupport")!!.dynamic)
   }
 
+  /** Spec item #9: a SEVERE record whose throwable the IDE attributes to the customization reaches the gateway through the tap. */
   fun testErrorsAttributedToPlugin() {
     run {
+      val tap = CustomizationLogTap().also { it.install() }
+      val gw = Platform263Gateway(errors = tap)
       try {
         assertEquals(InstallResult.Loaded, gw.installAndLoad(v1))
         val t = gw.classLoaderOf(ID)!!.loadClass("t.V").getMethod("boom").invoke(null) as Throwable // its top frame is in t.V
         assertEquals("t.V", t.stackTrace.first().className)
-        MessagePool.getInstance().addErrorMessage(LogMessage(t, null, emptyList()))
-        MessagePool.getInstance().awaitPendingJobs()
+        java.util.logging.Logger.getLogger("").log(LogRecord(Level.SEVERE, "boom").apply { thrown = t })
         val errors = gw.errorsOf(ID, Instant.EPOCH)
         assertEquals(errors.toString(), 1, errors.size)
         assertTrue(errors.single().stack, errors.single().stack.contains("boom from t.V"))
@@ -275,7 +278,7 @@ class GatewayQueryTest : MonetLightTestCase() {
         assertTrue(gw.errorsOf(ID, Instant.now().plusSeconds(60)).isEmpty())
       }
       finally {
-        MessagePool.getInstance().clearErrors()
+        tap.uninstall()
       }
     }
   }

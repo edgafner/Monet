@@ -1,8 +1,6 @@
 package com.gafner.monet.gateway
 
 import com.gafner.monet.store.CustomizationId
-import com.intellij.diagnostic.DialogAppender
-import com.intellij.diagnostic.MessagePool
 import com.intellij.ide.plugins.ContentModuleDescriptor
 import com.intellij.ide.plugins.DynamicPlugins
 import com.intellij.ide.plugins.IdeaPluginDescriptorImpl
@@ -14,7 +12,6 @@ import com.intellij.ide.plugins.PluginMainDescriptor
 import com.intellij.ide.plugins.PluginManagerCore
 import com.intellij.ide.plugins.PluginModuleDescriptor
 import com.intellij.ide.plugins.PluginModuleId
-import com.intellij.ide.plugins.PluginUtil
 import com.intellij.ide.plugins.PluginXmlPathResolver
 import com.intellij.ide.plugins.ResolvedPluginSet
 import com.intellij.ide.plugins.loadDescriptor
@@ -119,6 +116,8 @@ fun dropFromClassLoaderPool(pool: ZipFilePool, jar: Path): Boolean {
  * the platform would do harm, documented on [installAndLoad].
  */
 class Platform263Gateway(
+  /** The customizations' load errors (spec item #9): in the IDE, the engine's log tap. */
+  private val errors: LoadErrorSource = LoadErrorSource.NONE,
   /**
    * The customization plugin ids that the applied store marks as waiting for a restart. Called on each pre-flight, so a mark
    * that was cleared stops blocking at once.
@@ -440,39 +439,26 @@ class Platform263Gateway(
     )
   }
 
-  override fun errorsOf(pluginId: String, since: Instant): List<AttributedError> {
-    val id = PluginId.getId(pluginId)
-    val sinceMillis = since.toEpochMilli()
-    return MessagePool.getInstance().getFatalErrors(true, true)
-      .filter { it.date.time >= sinceMillis && PluginUtil.getInstance().findPluginId(it.throwable) == id }
-      .map { message ->
-        val t = message.throwable
-        AttributedError(message.date.time, message.message ?: t.message ?: t.javaClass.name, message.throwableText)
-      }
-  }
+  override fun errorsOf(pluginId: String, since: Instant): List<AttributedError> = errors.loadErrorsOf(pluginId, since.toEpochMilli())
 
   /**
-   * The path an error takes to the pool in 263: the plugin's `LOG.error` (or the platform's, for what a listener threw) goes to
-   * the platform's log thread (`AsyncLogKt`), which hands it to the root handlers in order; the error appender (`DialogAppender`)
-   * then adds it to the pool from a coroutine of its own. So this first lets the EDT run what is queued on it (a listener's
-   * `invokeLater`), then logs a marker on a category of its own and waits until a handler on that category sees it (every record
-   * logged before it has reached the root handlers then), then waits for the appender's and the pool's pending jobs, all
-   * within [SETTLE_LIMIT]. When the marker never arrives (a logger that is not the platform's), it polls the pool every
-   * [SETTLE_POLL] until an error is found or the limit has passed.
+   * The path an error takes to the log tap in 263: the plugin's `LOG.error` (or the platform's, for what a listener threw) goes to
+   * the platform's log thread (`AsyncLogKt`), which hands it to the root handlers in order, the tap among them, and the tap keeps
+   * it during that call. So this first lets the EDT run what is queued on it (a listener's `invokeLater`), then logs a marker on a
+   * category of its own and waits until a handler on that category sees it, within [SETTLE_LIMIT]: once the marker is seen, every
+   * record logged before it has been through the root handlers, so the tap has it. When the marker never arrives (a logger that
+   * is not the platform's), it polls [errorsOf] every [SETTLE_POLL] until an error is found or the limit has passed.
    */
   override suspend fun settledErrorsOf(pluginId: String, since: Instant): List<AttributedError> {
     val settled = withTimeoutOrNull(SETTLE_LIMIT) {
       withContext(Dispatchers.EDT + ModalityState.any().asContextElement()) {}
-      if (!logQueueDrained()) return@withTimeoutOrNull false
-      for (handler in java.util.logging.Logger.getLogger("").handlers) (handler as? DialogAppender)?.awaitPendingJobs()
-      MessagePool.getInstance().awaitPendingJobs()
-      true
+      logQueueDrained()
     } == true
     if (settled) return errorsOf(pluginId, since)
     val deadline = TimeSource.Monotonic.markNow() + SETTLE_LIMIT
     while (true) {
-      val errors = errorsOf(pluginId, since)
-      if (errors.isNotEmpty() || deadline.hasPassedNow()) return errors
+      val found = errorsOf(pluginId, since)
+      if (found.isNotEmpty() || deadline.hasPassedNow()) return found
       delay(SETTLE_POLL)
     }
   }

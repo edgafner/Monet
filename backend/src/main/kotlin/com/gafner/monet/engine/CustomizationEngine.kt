@@ -96,13 +96,15 @@ data class CustomizationView(
  */
 @Service(Service.Level.APP)
 class CustomizationEngine(private val cs: CoroutineScope) : Disposable {
+  /** Declared before [gw], which reads the customizations' load errors from it. */
+  private val tap = CustomizationLogTap()
+
   // The marks are read live on each pre-flight: the store is built from the current paths, as everywhere else in this class.
-  private val gw = Platform263Gateway(pendingRestart = { AppliedStore(paths()).pending().map { it.first.pluginId } })
+  private val gw = Platform263Gateway(errors = tap, pendingRestart = { AppliedStore(paths()).pending().map { it.first.pluginId } })
 
   /** The engine's own quiescer. Public for Task 23's negative control and the light tests. */
   val uiQuiescer: PlatformUiQuiescer = PlatformUiQuiescer(gw)
 
-  private val tap = CustomizationLogTap()
   private val notifier = LoadNotifier(disable = { submitDisable(it) }, snapshotOf = ::appliedSnapshotOf)
 
   /** Located on first use: the compiler folder is under our plugin's folder, which the plugin set knows once we are loaded. */
@@ -219,16 +221,16 @@ class CustomizationEngine(private val cs: CoroutineScope) : Disposable {
 
   /**
    * What the IDE attributes to [id] since its last load: the load errors of its last job's report (read by the pipeline right
-   * after the load: 263 attributes errors only while a build is loaded, so a rolled-back build's errors are found nowhere else),
-   * the IDE's error pool since the record's `lastLoadedAt`, and the log records of its classes since then; without duplicates
-   * (same time and message), cut to the answer size of [capErrors].
+   * after the load), the load errors the log tap attributed to it since the record's `lastLoadedAt`, and the log records of its
+   * classes since then; without duplicates (same time and message), cut to the answer size of [capErrors]. The tap starts with
+   * the engine, so errors logged before that (those of the IDE's loads at startup) are not reported.
    */
   fun errors(id: CustomizationId): List<AttributedError> {
     val since = records().get(id)?.lastLoadedAt ?: 0L
     val fromReport = queue.lastResult(id)?.second?.loadErrors.orEmpty()
-    val fromPool = gw.errorsOf(id.pluginId, Instant.ofEpochMilli(since))
+    val fromLoads = gw.errorsOf(id.pluginId, Instant.ofEpochMilli(since))
     val tapped = tap.recordsOf(id).filter { it.timeMillis >= since }
-    return capErrors((fromReport + fromPool + tapped).distinctBy { it.timeMillis to it.message })
+    return capErrors((fromReport + fromLoads + tapped).distinctBy { it.timeMillis to it.message })
   }
 
   /** Our own plugin's version, as the IDE's plugin set has it ("unknown" when it does not). */

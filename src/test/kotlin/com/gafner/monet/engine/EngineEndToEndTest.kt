@@ -14,8 +14,6 @@ import com.gafner.monet.store.RecordStore
 import com.gafner.monet.testing.MonetLightTestCase
 import com.gafner.monet.testing.TestPluginJars
 import com.gafner.monet.testing.leakReport
-import com.intellij.diagnostic.LogMessage
-import com.intellij.diagnostic.MessagePool
 import com.intellij.ide.plugins.PluginInstaller
 import com.intellij.ide.plugins.PluginXmlPathResolver
 import com.intellij.ide.plugins.loadDescriptor
@@ -42,6 +40,8 @@ import java.nio.file.attribute.PosixFilePermissions
 import java.util.Collections
 import java.util.EnumSet
 import java.util.function.Consumer
+import java.util.logging.Level
+import java.util.logging.LogRecord
 import kotlin.io.path.ExperimentalPathApi
 import kotlin.io.path.createDirectories
 import kotlin.io.path.deleteRecursively
@@ -158,23 +158,17 @@ class EngineEndToEndTest : MonetLightTestCase() {
       assertLoaded(awaitDone(engine.submitApply(id)))
 
       // v2's listener throws when the platform instantiates it at load (to send it `pluginLoaded`). The IDE logs that as an
-      // error, which in the IDE goes to its error pool; here the processor does what the IDE's log appender does.
+      // error, which in the IDE reaches the root JUL handlers at SEVERE (the engine's log tap among them); here the processor
+      // does what the IDE's logger does.
       writeAction(src, "monet.e2e.throws", "Say Two", throwingListener = true)
-      try {
-        val report = LoggedErrorProcessor.executeWith(ToErrorPool()).use { awaitDone(engine.submitApply(id)) }
-        assertEquals(report.toString(), Outcome.LOAD_FAILED, report.outcome)
-        assertEquals(true, report.oldVersionBack)
-        assertEquals("Say One", action("monet.e2e.throws")!!.templatePresentation.text)
-        assertTrue(report.loadErrors.toString(), report.loadErrors.any { BOOM in it.stack })
-        // v2 is no longer loaded, so the error pool no longer attributes it: the report's load errors still name it.
-        assertTrue(gw.errorsOf(id.pluginId, java.time.Instant.EPOCH).none { BOOM in it.stack })
-        assertTrue(engine.errors(id).toString(), engine.errors(id).any { BOOM in it.stack })
-        // v2 logged before it threw, during its load: the log tap learned its loader from the IDE's "plugin loaded" and kept it.
-        waitUntil(5.seconds) { engine.errors(id).any { LOAD_TIME_MARKER in it.message } }
-      }
-      finally {
-        MessagePool.getInstance().clearErrors()
-      }
+      val report = LoggedErrorProcessor.executeWith(SevereToRootLogger()).use { awaitDone(engine.submitApply(id)) }
+      assertEquals(report.toString(), Outcome.LOAD_FAILED, report.outcome)
+      assertEquals(true, report.oldVersionBack)
+      assertEquals("Say One", action("monet.e2e.throws")!!.templatePresentation.text)
+      assertTrue(report.loadErrors.toString(), report.loadErrors.any { BOOM in it.stack })
+      assertTrue(engine.errors(id).toString(), engine.errors(id).any { BOOM in it.stack })
+      // v2 logged before it threw, during its load: the log tap learned its loader from the IDE's "plugin loaded" and kept it.
+      waitUntil(5.seconds) { engine.errors(id).any { LOAD_TIME_MARKER in it.message } }
     }
   }
 
@@ -484,14 +478,13 @@ class EngineEndToEndTest : MonetLightTestCase() {
     for ((rel, text) in sources) dir.resolve(rel).also { it.parent.createDirectories() }.writeText(text)
   }
 
-  /** Logs what the IDE's log appender would send to the error pool there, and waits until the pool has it; never rethrows. */
-  private class ToErrorPool : LoggedErrorProcessor() {
+  /**
+   * Logs an error with a throwable on the root JUL logger at SEVERE, as the IDE's logger does there (the engine's log tap sees it
+   * during that call); never rethrows.
+   */
+  private class SevereToRootLogger : LoggedErrorProcessor() {
     override fun processError(category: String, message: String, details: Array<out String>, t: Throwable?): Set<Action> {
-      if (t != null) {
-        val added = MessagePool.getInstance().addErrorMessage(LogMessage(t, message, emptyList()))
-        val deadline = System.nanoTime() + 5_000_000_000L
-        while (!added.isCompleted && System.nanoTime() < deadline) Thread.onSpinWait()
-      }
+      if (t != null) java.util.logging.Logger.getLogger("").log(LogRecord(Level.SEVERE, message).apply { thrown = t })
       return EnumSet.of(Action.LOG)
     }
   }

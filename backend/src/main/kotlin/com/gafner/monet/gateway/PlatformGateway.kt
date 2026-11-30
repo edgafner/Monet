@@ -131,13 +131,17 @@ interface PlatformGateway {
    */
   fun extensionPoint(qualifiedName: String): ExtensionPointInfo?
 
-  /** The errors in the IDE's error pool that the IDE attributes to [pluginId] and that were reported at or after [since]. */
+  /**
+   * The load errors of [pluginId] logged at or after [since]: the error-level records with a throwable that the IDE attributes to
+   * it (`PluginUtil.findPluginId`), as Monet's log tap kept them since the engine started (errors logged before, such as those of
+   * the IDE's loads at startup, are not reported).
+   */
   fun errorsOf(pluginId: String, since: Instant): List<AttributedError>
 
   /**
-   * [errorsOf] once what was logged before this call has reached the error pool. In the IDE an error takes an asynchronous path
-   * there (the platform's log thread, then the error appender's own coroutine, then the pool), so [errorsOf] right after a load
-   * can miss what the load threw. This waits for that path to drain, at most about a second, then reads. Not on the EDT.
+   * [errorsOf] once what was logged before this call has reached the log tap. In the IDE an error takes an asynchronous path
+   * there (the platform's log thread, which hands it to the root handlers), so [errorsOf] right after a load can miss what the
+   * load threw. This waits for that path to drain, at most about a second, then reads. Not on the EDT.
    */
   suspend fun settledErrorsOf(pluginId: String, since: Instant): List<AttributedError>
 
