@@ -18,7 +18,7 @@ pluginManagement {
 plugins {
     // Lets Gradle provision the JBR 25 toolchain that build.gradle.kts requires on a machine without one.
     id("org.gradle.toolchains.foojay-resolver-convention") version "1.0.0"
-    id("org.jetbrains.intellij.platform.settings") version "2.20.0"
+    id("org.jetbrains.intellij.platform.settings") version "2.20.1"
 }
 
 rootProject.name = "Monet"
