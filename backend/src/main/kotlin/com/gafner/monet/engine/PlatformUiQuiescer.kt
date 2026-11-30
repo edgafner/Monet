@@ -2,7 +2,6 @@ package com.gafner.monet.engine
 
 import com.gafner.monet.gateway.PlatformGateway
 import com.intellij.ide.plugins.PluginManagerCore
-import com.intellij.ide.plugins.PluginManagerConfigurable
 import com.intellij.ide.plugins.PluginModuleId
 import com.intellij.openapi.application.EDT
 import com.intellij.openapi.application.ModalityState
@@ -11,8 +10,6 @@ import com.intellij.openapi.diagnostic.logger
 import com.intellij.openapi.extensions.PluginId
 import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.fileEditor.ex.FileEditorManagerEx
-import com.intellij.openapi.options.newEditor.SettingsEditor
-import com.intellij.openapi.options.newEditor.SettingsNonModalDialog
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.project.ProjectManager
 import com.intellij.openapi.ui.DialogWrapper
@@ -217,17 +214,17 @@ class PlatformUiQuiescer(private val gw: PlatformGateway) : UiQuiescer {
 
   private class Probe(val pluginsPage: String?, val modal: Boolean, val dialogTitle: String?)
 
-  /** The title of a showing window that shows the Plugins settings page, or null (approach recorded in findings §18.22). */
+  /**
+   * The title of a showing window that shows the Plugins settings page, or null (approach recorded in findings §18.22). A window
+   * shows it when a showing component in it is a class of the platform's plugins UI ([PLUGINS_UI_PACKAGE]), whatever kind of window
+   * hosts it (a modal dialog, or the non-modal Settings window).
+   */
   private fun pluginsPageTitle(): String? {
     for (window in Window.getWindows()) {
       if (!window.isShowing) continue
-      val settingsWindow = window is Dialog || SettingsNonModalDialog.isSettingsWindow(window)
-      if (!settingsWindow) continue
       var found = false
       walk(window) { c ->
-        val onPluginsPage = (c is SettingsEditor && c.isShowing && c.selectedConfigurableId == PluginManagerConfigurable.ID) ||
-                            (c.isShowing && c.javaClass.name.startsWith(PLUGINS_UI_PACKAGE))
-        if (onPluginsPage) found = true
+        if (c.isShowing && c.javaClass.name.startsWith(PLUGINS_UI_PACKAGE)) found = true
         !found
       }
       if (found) return titleOf(window)?.let { "$it, the Plugins page" } ?: "the Plugins settings page"
