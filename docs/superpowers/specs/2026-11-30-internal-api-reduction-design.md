@@ -1,6 +1,7 @@
 # Monet: fewer IntelliJ internal API usages (cheap + medium)
 
-- **Date:** 2026-11-30. **Status:** draft for Jonathan's approval.
+- **Date:** 2026-11-30. **Status:** approved by Jonathan on 2026-11-30, including dropping the report of errors thrown at IDE
+  startup (see "Known trade-offs").
 - **Scope picked by Jonathan:** option 2, "cheap plus medium" (about −70 of 193 usages). The remaining ~120 (live install and
   unload, the compile classpath) are a separate discussion and a separate design.
 
@@ -125,7 +126,7 @@ Line numbers are on `main` at `41781a4`. **G** = `backend/src/main/kotlin/com/ga
   would move that refusal after a full compile, to the (also internal) `DynamicPlugins` check. Kept; revisited with the core.
 - **Unique jar names leave the old build's jar mapped** in the IDE's zip cache until the restart (the cache has no public
   "forget"): small (a customization jar is kilobytes) and bounded by how often a user re-applies in one session.
-- **Errors at IDE startup are no longer reported** *(builder check, my call; Jonathan to confirm)*. The error pool keeps what a
+- **Errors at IDE startup are no longer reported** *(builder check, my call; confirmed by Jonathan 2026-11-30)*. The error pool keeps what a
   customization threw while the IDE loaded it at startup, and the `errors` tool reports it today (`since` is the record's
   `lastLoadedAt`, set only by a live apply, ApplyPipeline.kt:417). The tap starts with the engine, after those loads, so after
   a restart the `errors` tool shows only what happened since. Accepted: the startup check already rebuilds and reloads
