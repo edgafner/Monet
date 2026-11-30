@@ -4,6 +4,11 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    ignore:
+      # Compile-only: Monet runs on the kotlinx.serialization the IDE bundles (1.11.0 in 263.7307 and 263.8311), so compiling
+      # against a newer one risks NoSuchMethodError in users' IDEs. Raise this bound when the target IDE bundles a newer one.
+      - dependency-name: "org.jetbrains.kotlinx:kotlinx-serialization*"
+        versions: [ ">1.11.0" ]
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
