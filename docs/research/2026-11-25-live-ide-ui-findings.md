@@ -152,7 +152,7 @@ Terminal, Universal.
 
 ## 4. `resolve_intellij_platform_sources` (Plugin DevKit 263.7307.363+)
 
-**Tested on this repo** (`projectPath=~/IdeaProjects/edgafner/AIntelliJ`):
+**Tested on this repo** (`projectPath=<repo>`):
 
 - Returned **1 PLATFORM** archive, `idea-262.11879.100-sources.jar` (the project's target platform), and
   **34 LIBRARY** archives (ide-starter + products, driver, test-framework, codeowners, …). No `API` archive.

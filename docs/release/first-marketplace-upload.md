@@ -1,0 +1,44 @@
+# Monet 2026.3.1: the first JetBrains Marketplace upload
+
+The first version of a plugin is uploaded by hand: `publishPlugin` (and so `release.yml`) can only add versions to a
+plugin that already exists on Marketplace. Every step below is Jonathan's; nothing here runs on its own.
+
+## The zip
+
+- **File:** `build/distributions/Monet-2026.3.1.zip`, built with `./gradlew buildPlugin --no-scan` on 2026-11-29 from the
+  tree of `feature/marketplace-release` at `c03dbda` (the "Impression, Sunrise" logo). Later commits on that branch change
+  docs only, not the zip.
+- **SHA-256:** `28bc28217f4313fe97c0025933fa4f3ca22687a8b3f55a902174f272b8db30ea`
+- **Size:** 62,354,959 bytes (about 59 MB, of which most is the bundled Kotlin compiler in `Monet/compiler/`).
+- **Gates on that tree:**
+  - `verifyTestCounts -Ptier=a --rerun-tasks --no-build-cache`: root 115, backend 228, connector 17;
+  - `verifyTestCounts -Ptier=b` (macOS): uiTest 12 (1 allowed skip), uiTestRustRover 1;
+  - `verifyPlugin`: Compatible on IU-263.8311.100, IU-263.7307.200 and RR-263.7307.349;
+  - `claude plugin validate .` passed; `claude plugin test claude-plugin`: 11 pass.
+- `build/distributions/` may also hold an older `Monet-1.0.0-SNAPSHOT.zip`; upload only `Monet-2026.3.1.zip`.
+- A rebuild gives a zip with the same contents but another checksum (file times). Check with
+  `shasum -a 256 build/distributions/Monet-2026.3.1.zip` before uploading, and rebuild from `main` after the merge if you
+  prefer uploading a zip built from `main`.
+
+## Steps, in order
+
+1. **Secrets.** In `edgafner/Monet`, Settings, Secrets and variables, Actions, add:
+   - `PUBLISH_TOKEN`: a Marketplace permanent token (plugins.jetbrains.com, your profile, My Tokens);
+   - `CLAUDE_CODE_OAUTH_TOKEN`: for `claude.yml` and `claude-code-review.yml`.
+2. **Visibility.** Switch `edgafner/Monet` to public (Settings, General, Danger Zone).
+   - The tracked files no longer hold local paths or the local user name, but **earlier commits still do** (for example
+     the first commit and the part 1 docs). Making the repo public publishes that history. Decide first: accept it, or
+     rewrite the history before the switch.
+   - Keep "Require approval for all external contributors" on for Actions, as in GBrowser.
+3. **First upload.** At plugins.jetbrains.com, choose "Upload plugin" and pick the zip above. Set:
+   - license: Apache-2.0;
+   - source code / repository: `https://github.com/edgafner/Monet`;
+   - tags, for example AI, Tools Integration, Code tools.
+   Then submit for review. JetBrains reviews a new plugin before it is listed, usually within a few working days.
+4. **After approval: a git tag only.** Tag the commit on `main` whose tree the zip was built from (after the merge):
+   `git tag 2026.3.1 <that commit> && git push origin 2026.3.1`.
+   - Do **not** create a GitHub release for 2026.3.1. A release starts `release.yml`, and its `publishPlugin` would fail,
+     because Marketplace already has that version.
+5. **Later releases.** Bump `version` in `gradle.properties` and `version` in `claude-plugin/.claude-plugin/plugin.json`,
+   and add the version's `CHANGELOG.md` section, in a PR. Merge it, then create the GitHub release `<version>` on `main`.
+   `release.yml` checks that the tag equals `version`, publishes, attaches the zip and opens the changelog PR.

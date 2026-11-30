@@ -63,7 +63,7 @@
 Decided on 2026-11-28: rename to Monet first, then one first commit on `main` holding the template and `docs/`, then the feature branch.
 
 - [x] **Step 1:** Rename AIntelliJ to Monet in the template, the spec and this plan (descriptor files `Monet.{shared,frontend,backend}.xml`, plugin id `com.gafner.monet`, `rootProject.name = "Monet"`).
-- [x] **Step 2:** Add `.superpowers/` to `.gitignore`, make the first commit on `main`, then `git switch -c feature/live-customizations-part1`. Record it in the ledger (`.superpowers/sdd/2026-11-27-live-ide-customizations-part1/progress.md`, gitignored). Done 2026-11-28: first commit `83a7ae9` on `main`, branch created.
+- [x] **Step 2:** Add `.superpowers/` to `.gitignore`, make the first commit on `main`, then `git switch -c feature/live-customizations-part1`. Record it in the ledger (`.superpowers/sdd/2026-11-27-live-ide-customizations-part1/progress.md`, gitignored). Done 2026-11-28: first commit `5977ebf` on `main`, branch created.
 
 ---
 
@@ -1198,7 +1198,7 @@ The pre-flight scan (`.superpowers/sdd/2026-11-27-live-ide-customizations-part1/
 - P62 → Task 19 `contractFiles()` excludes `signing.json`.
 - P67 → counts stated: Task 3 (2), Task 11 (5), Task 23 (`uiTest` 11, `uiTestRustRover` 1).
 - P68 → Task 23: `uiTest` excludes the RustRover test; `uiTestRustRover` includes only it.
-- T00 → Task 0 Step 2 ticked (commit `83a7ae9`, branch created); ledger path corrected.
+- T00 → Task 0 Step 2 ticked (commit `5977ebf`, branch created); ledger path corrected.
 - T01 → Task 1 adds `kotlin.stdlib.default.dependency=false`, Java 25 in all three workflows, the three library aliases (`opentest4j` kept: the platform test framework needs it at run time), and picks our `plugin.xml` from `getResources` by id.
 - T02 / F07 → `@types/node` (24.x, exact) in `connector/package.json`.
 - T03 → `checkZipLayout` also forbids stdlib, reflect, script-runtime, coroutines and annotations jars under `lib/`.

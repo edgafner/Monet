@@ -1,0 +1,92 @@
+# Tier b: the IDE Starter UI tests (uiTest, then uiTestRustRover) on a GitHub-hosted Linux runner under Xvfb.
+#
+# 🔴 Monet is a PUBLIC repository: only GitHub-hosted runners, and no secret other than GITHUB_TOKEN. A fork PR with the
+# `ready` label runs this workflow too, on a hosted machine that gets no repository secret.
+#
+# Scope: a PR runs it only while it carries the `ready` label (adding the label starts a run without a new push); a manual
+# run (workflow_dispatch) always runs it. The gate expression is JirAI's (run-ui-tests-linux.yml) without its cancel handling.
+#
+# 🔴 Never put the path component `ide-tests` on a command line here: Starter's KillOutdatedProcesses SIGTERMs every process
+# with it in its arguments (build.gradle.kts, the uiTest comment). Starter writes under out/ at the repository root.
+# The macOS-only quarantine step in MonetStarterSupport returns at once on Linux.
+
+name: Run UI Tests
+on:
+  workflow_dispatch:
+  pull_request:
+    types: [ opened, synchronize, reopened, labeled ]
+
+# A newer run for the same PR cancels the one in flight, but an event that will test nothing (another label added, or a PR
+# without `ready`) gets a group of its own, so it can never cancel a real run. JirAI's form; keep it in sync with the gate's `if:`.
+concurrency:
+  group: ui-tests-${{ (github.event_name == 'pull_request' && ((github.event.action == 'labeled' && github.event.label.name != 'ready') || !contains(github.event.pull_request.labels.*.name, 'ready'))) && format('noop-{0}', github.run_id) || github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  GDK_BACKEND: x11
+  _JAVA_AWT_WM_NONREPARENTING: "1"
+
+jobs:
+
+  gate:
+    name: UI test gate
+    if: >-
+      github.actor != 'dependabot[bot]' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (contains(github.event.pull_request.labels.*.name, 'ready') &&
+        (github.event.action != 'labeled' || github.event.label.name == 'ready')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Decide
+        run: echo "::notice title=UI tests::$GITHUB_EVENT_NAME run of tier b (uiTest, uiTestRustRover) on Linux."
+
+  testUI:
+    name: Test Monet UI on Linux
+    needs: gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+
+      - name: Maximize Build Space
+        uses: jlumbroso/free-disk-space@v2.0.0
+        with:
+          tool-cache: false
+          large-packages: false
+
+      - name: Fetch Sources
+        uses: actions/checkout@v7
+
+      - name: Setup Java
+        uses: actions/setup-java@v6.3.0
+        with:
+          distribution: zulu
+          java-version: 25
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+
+      - name: Install Xvfb
+        run: command -v xvfb-run || (sudo apt-get update && sudo apt-get install -y xvfb)
+
+      - name: Run UI Tests
+        run: xvfb-run -a -s "-screen 0 1920x1080x24" ./gradlew verifyTestCounts -Ptier=b --no-scan
+
+      - name: Collect UI Test Results
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ui-tests-result
+          path: |
+            ${{ github.workspace }}/build/test-results/uiTest*
+            ${{ github.workspace }}/build/reports/tests
+            ${{ github.workspace }}/out/**/log/
+            ${{ github.workspace }}/out/**/reports/
+          if-no-files-found: warn
+          retention-days: 7

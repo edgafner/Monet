@@ -10,7 +10,7 @@ Run them on the branch `feature/live-customizations-part1`, in a sandbox IDE, ne
 
 1. In a terminal at the repository root: `./gradlew runIde --no-scan`. It starts a sandbox IntelliJ IDEA 2026.3.1 with the
    Monet plugin (its own config and plugins folders; your IDE is untouched). Leave it open.
-2. In a second terminal, in any folder: `claude --plugin-dir ~/IdeaProjects/edgafner/AIntelliJ/claude-plugin`.
+2. In a second terminal, in any folder: `claude --plugin-dir <repo>/claude-plugin`.
    Claude Code must be 2.1.328 or newer (`claude --version`).
 3. This run writes to your real `~/.monet` (`customizations/`, `trash/`, and the private run/state folders); nothing else is touched.
 

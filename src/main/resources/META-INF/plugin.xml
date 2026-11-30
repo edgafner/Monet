@@ -8,14 +8,9 @@
     <name>Monet</name>
 
     <!-- A displayed Vendor name or Organization ID displayed on the Plugins Page. -->
-    <vendor>Jonathan Gafner</vendor>
+    <vendor email="jgafner@dorkag.com" url="https://dorkag.com">Dorkag</vendor>
 
-    <!-- Description of the plugin displayed on the Plugin Page and IDE Plugin Manager.
-         Guidelines: https://plugins.jetbrains.com/docs/marketplace/best-practices-for-listing.html#plugin-description -->
-    <description><![CDATA[
-        Lets Claude Code build small customizations of the IDE and load them live, with no restart.<br>
-        Each customization is a tiny plugin that Monet compiles, loads, and can unload again.
-    ]]></description>
+    <!-- The description comes from README.md, between the "Plugin description" markers (build.gradle.kts). -->
 
     <content>
         <module name="Monet.shared" loading="required"/>

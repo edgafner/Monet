@@ -3,8 +3,12 @@ import java.util.zip.ZipFile
 import javax.xml.parsers.DocumentBuilderFactory
 import org.w3c.dom.Element
 import org.gradle.api.tasks.testing.logging.TestExceptionFormat
+import org.jetbrains.changelog.Changelog
+import org.jetbrains.changelog.markdownToHTML
+import org.jetbrains.intellij.platform.gradle.IntelliJPlatformType
 import org.jetbrains.intellij.platform.gradle.TestFrameworkType
 import org.jetbrains.intellij.platform.gradle.tasks.PrepareSandboxTask
+import org.jetbrains.intellij.platform.gradle.tasks.VerifyPluginTask
 
 plugins {
     id("org.jetbrains.intellij.platform")
@@ -12,6 +16,7 @@ plugins {
     id("rpc") apply false
     id("org.jetbrains.kotlin.plugin.serialization") apply false
     id("org.jetbrains.qodana")
+    id("org.jetbrains.changelog")
 }
 
 // Compiled and tested on JBR 25, the runtime of IntelliJ IDEA 2026.3. `jvmToolchain` sets the Java toolchain and Kotlin's
@@ -135,6 +140,30 @@ intellijPlatform {
     splitMode = false
 
     pluginConfiguration {
+        version = providers.gradleProperty("version")
+        // The Marketplace description is the README section between these two markers (as in GBrowser and the template).
+        description = providers.fileContents(layout.projectDirectory.file("README.md")).asText.map {
+            val start = "<!-- Plugin description -->"
+            val end = "<!-- Plugin description end -->"
+            with(it.lines()) {
+                if (!containsAll(listOf(start, end))) {
+                    throw GradleException("Plugin description section not found in README.md:\n$start ... $end")
+                }
+                subList(indexOf(start) + 1, indexOf(end)).joinToString("\n").let(::markdownToHTML)
+            }
+        }
+
+        // The change notes are this version's CHANGELOG.md section, or [Unreleased] when it has none yet.
+        val changelog = project.changelog
+        changeNotes = providers.gradleProperty("version").map { pluginVersion ->
+            with(changelog) {
+                renderItem(
+                    (getOrNull(pluginVersion) ?: getUnreleased()).withHeader(false).withEmptySections(false),
+                    Changelog.OutputType.HTML,
+                )
+            }
+        }
+
         ideaVersion {
             sinceBuild = providers.gradleProperty("pluginSinceBuild")
             untilBuild = providers.gradleProperty("pluginUntilBuild")
@@ -143,6 +172,39 @@ intellijPlatform {
 
     // Part 1 has no settings page, so there is nothing to index.
     buildSearchableOptions = false
+
+    // release.yml runs publishPlugin with the Marketplace token in PUBLISH_TOKEN. The channel is the version's suffix
+    // (2026.3.2-beta.1 -> beta), or `default` when there is none, as in GBrowser.
+    publishing {
+        token = providers.environmentVariable("PUBLISH_TOKEN")
+        channels = providers.gradleProperty("version").map {
+            listOf(it.substringAfter('-', "").substringBefore('.').ifEmpty { "default" })
+        }
+    }
+
+    pluginVerification {
+        // Explicit builds only: recommended() and select {} re-resolve on every run and can pick a build that is not published
+        // to the IDE download repository (GBrowser's lesson).
+        ides {
+            // The build Monet compiles and is tested against (the 2026.3.1 RC).
+            create(IntelliJPlatformType.IntellijIdeaUltimate, providers.gradleProperty("platformVersion"))
+            // 2026.3 GA (263.7307.200): the oldest build pluginSinceBuild=263 admits.
+            create(IntelliJPlatformType.IntellijIdeaUltimate, "2026.3")
+            // RustRover 2026.3.1.1. Moves together with MonetStarterSupport.RUST_ROVER_BUILD (the uiTestRustRover build).
+            create(IntelliJPlatformType.RustRover, "263.7307.349")
+        }
+        // Internal API usages are reported but are not a failure level: the gateway uses them on purpose (main spec §9).
+        failureLevel = listOf(
+            VerifyPluginTask.FailureLevel.COMPATIBILITY_PROBLEMS,
+            VerifyPluginTask.FailureLevel.OVERRIDE_ONLY_API_USAGES,
+        )
+    }
+}
+
+changelog {
+    groups.empty()
+    repositoryUrl = providers.gradleProperty("pluginRepositoryUrl")
+    headerParserRegex.set("""(\d+\.\d+\.\d+)""".toRegex())
 }
 
 // ---- Contract files for the root light tests ------------------------------------------------------------------------------
@@ -461,4 +523,80 @@ val checkZipLayout = tasks.register("checkZipLayout") {
 
 tasks.named("check") {
     dependsOn(checkZipLayout)
+}
+
+// ---- Marketplace descriptor check ----------------------------------------------------------------------------------------
+// Reads the plugin.xml that patchPluginXml wrote into the built zip and fails when the listing would be wrong: identity,
+// version, the Dorkag vendor block, the description from the README, change notes, the build range and both icons.
+val checkPluginDescriptor = tasks.register("checkPluginDescriptor") {
+    description = "Fails when the built zip's plugin.xml is not ready for the JetBrains Marketplace listing."
+    group = "verification"
+    val zip = tasks.buildPlugin.flatMap { it.archiveFile }
+    inputs.file(zip)
+    val expected = providers.gradleProperty("version")
+    inputs.property("v", expected)
+    doLast {
+        val problems = mutableListOf<String>()
+        ZipFile(zip.get().asFile).use { z ->
+            val jars = z.entries().asSequence().filter { it.name.startsWith("Monet/lib/") && it.name.endsWith(".jar") }.toList()
+            // A jar inside the zip is read through a temporary copy: java.util.zip cannot open a nested jar in place.
+            val withDescriptor = jars.mapNotNull { entry ->
+                val tmp = File.createTempFile("monet-descriptor", ".jar")
+                try {
+                    z.getInputStream(entry).use { input -> tmp.outputStream().use { input.copyTo(it) } }
+                    ZipFile(tmp).use { jar ->
+                        jar.getEntry("META-INF/plugin.xml")?.let { xml ->
+                            fun text(name: String) = jar.getEntry(name)?.let { e -> jar.getInputStream(e).use { it.readBytes().toString(Charsets.UTF_8) } }
+                            Triple(entry.name, jar.getInputStream(xml).use { it.readBytes() }, listOf("META-INF/pluginIcon.svg", "META-INF/pluginIcon_dark.svg").associateWith { text(it) })
+                        }
+                    }
+                } finally {
+                    tmp.delete()
+                }
+            }
+            if (withDescriptor.size != 1) {
+                problems += "expected exactly one Monet/lib/*.jar with META-INF/plugin.xml, found ${withDescriptor.map { it.first }}"
+                return@use
+            }
+            val (_, xmlBytes, icons) = withDescriptor.single()
+            val root = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(xmlBytes.inputStream()).documentElement
+            fun child(tag: String): Element? = root.getElementsByTagName(tag).let { if (it.length > 0) it.item(0) as Element else null }
+            fun childText(tag: String): String = child(tag)?.textContent?.trim().orEmpty()
+
+            if (childText("id") != "com.gafner.monet") problems += "<id> is '${childText("id")}', expected 'com.gafner.monet'"
+            if (childText("name") != "Monet") problems += "<name> is '${childText("name")}', expected 'Monet'"
+            if (childText("version") != expected.get()) problems += "<version> is '${childText("version")}', expected '${expected.get()}'"
+            val vendor = child("vendor")
+            if (vendor == null) {
+                problems += "<vendor> is missing"
+            } else {
+                if (vendor.textContent.trim() != "Dorkag") problems += "<vendor> is '${vendor.textContent.trim()}', expected 'Dorkag'"
+                if (vendor.getAttribute("email").isBlank()) problems += "<vendor> has no email"
+                if (vendor.getAttribute("url") != "https://dorkag.com") problems += "<vendor> url is '${vendor.getAttribute("url")}', expected 'https://dorkag.com'"
+            }
+            val descriptionText = childText("description")
+            if (descriptionText.isEmpty()) problems += "<description> is empty"
+            if ("Claude Code" !in descriptionText) problems += "<description> does not mention 'Claude Code'"
+            if ("<!--" in descriptionText) problems += "<description> still contains an HTML comment (a README marker leaked)"
+            // The listing's install step must be the slash-command form Claude Code accepts in a session (`--marketplace` exists only
+            // on the shell command `claude plugin install`).
+            for (step in listOf("/plugin marketplace add edgafner/Monet", "/plugin install monet@monet")) {
+                if (step !in descriptionText) problems += "<description> does not give the install step '$step'"
+            }
+            if (childText("change-notes").isEmpty()) problems += "<change-notes> is empty"
+            val ideaVersion = child("idea-version")
+            if (ideaVersion?.getAttribute("since-build") != "263" || ideaVersion.getAttribute("until-build") != "263.*") {
+                problems += "<idea-version> is since '${ideaVersion?.getAttribute("since-build")}' until '${ideaVersion?.getAttribute("until-build")}', expected 263 and 263.*"
+            }
+            for ((name, svg) in icons) {
+                if (svg == null) problems += "missing $name in the descriptor jar"
+                else if ("viewBox=\"0 0 40 40\"" !in svg) problems += "$name has no viewBox=\"0 0 40 40\""
+            }
+        }
+        check(problems.isEmpty()) { "Plugin descriptor is not ready for Marketplace:\n" + problems.joinToString("\n") { "  - $it" } }
+    }
+}
+
+tasks.named("check") {
+    dependsOn(checkPluginDescriptor)
 }

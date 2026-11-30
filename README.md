@@ -1,5 +1,22 @@
 # Monet
 
+<!-- Plugin description -->
+**Monet** lets [Claude Code](https://claude.com/claude-code) build small customizations of the IDE you are working in and
+load them live, with no restart: a tool window, an action, a status bar widget, a settings page, or Compose UI.
+
+Ask Claude Code for what you want. Claude writes the code, Monet compiles it with its own bundled Kotlin compiler and loads
+it into the running IDE. When a new build fails to load, Monet puts the last good one back. Your customizations come back
+after a restart.
+
+- **Needs** Claude Code 2.1.328 or newer with the Monet Claude plugin. In Claude Code, run
+  `/plugin marketplace add edgafner/Monet`, then `/plugin install monet@monet`.
+- **Works in** IntelliJ-based IDEs 2026.3 (IntelliJ IDEA, RustRover and others), desktop only, on macOS and Linux.
+  Windows is not supported in this version.
+- **Safety:** the code Claude writes runs inside your IDE. Claude Code and the IDE talk over a signed link on your own
+  machine, and the IDE asks you to allow that link before anything runs.
+<!-- Plugin description end -->
+
+## About this repository
 Monet lets Claude Code build small customizations of a running IntelliJ IDEA or RustRover 2026.3 (a tool window, an action,
 a status bar widget, a settings page, Compose UI) and load them live, with no restart. Claude writes the Kotlin source and a
 `plugin.xml` under `~/.monet/customizations/<id>/`; the IDE plugin checks the descriptor, compiles it with its own bundled
@@ -43,3 +60,7 @@ those minimums when tests are added; never lower them.
 
 See "When things go wrong" in [claude-plugin/README.md](claude-plugin/README.md): take the IDE's own "disable plugin" offer,
 or, as a last resort, quit the IDE and delete the `monet-*.jar` files from its plugins folder.
+
+## License
+
+Apache License 2.0, see [LICENSE](LICENSE).

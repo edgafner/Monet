@@ -1,0 +1,27 @@
+# Deletes a closed PR's merge-ref caches. Adapted from GBrowser; uses the built-in `gh cache`.
+name: Cleanup Branch on Merge
+on:
+  pull_request:
+    types:
+      - closed
+
+jobs:
+  cleanup:
+    permissions:
+      actions: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Cleanup
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          BRANCH: refs/pull/${{ github.event.pull_request.number }}/merge
+        run: |
+          echo "Fetching the cache keys of $BRANCH"
+          keys=$(gh cache list --repo "$REPO" --ref "$BRANCH" --limit 100 --json key --jq '.[].key')
+
+          echo "Deleting caches..."
+          echo "$keys" | while IFS= read -r key; do
+            [ -n "$key" ] && gh cache delete "$key" --repo "$REPO" || true
+          done
+          echo "Done"

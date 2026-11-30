@@ -8,7 +8,7 @@ import type { Link } from '../types'
 type Engine = EngineInterface
 
 const SPIKE =
-  '/private/tmp/claude-501/-Users-<user>-IdeaProjects-edgafner-AIntelliJ/1e29cac2-4c04-417e-83b6-d977c02ca45c/scratchpad/mod-spike'
+  '<scratchpad>/mod-spike'
 const INFO = `${SPIKE}/run/ide.json`
 const INSTALLER = `${SPIKE}/fake-install.sh`
 // Each running JetBrains IDE (2026.3) writes a small file here about itself.

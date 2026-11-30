@@ -115,9 +115,9 @@ Do not ship the 60-70 MB zip inside the Claude plugin: copied plugins are stored
 Not settled here: whether the IDE loads a copied plugin without a restart. That belongs to the IDE threads.
 
 Evidence copies:
-- /private/tmp/claude-501/-Users-<user>-IdeaProjects-edgafner-AIntelliJ/1e29cac2-4c04-417e-83b6-d977c02ca45c/scratchpad/install-research/claude-plugin-capabilities-verify/docs/ (raw docs pages)
-- /private/tmp/claude-501/-Users-<user>-IdeaProjects-edgafner-AIntelliJ/1e29cac2-4c04-417e-83b6-d977c02ca45c/scratchpad/install-research/claude-plugin-capabilities-verify/changelog/CHANGELOG.md
-- /private/tmp/claude-501/-Users-<user>-IdeaProjects-edgafner-AIntelliJ/1e29cac2-4c04-417e-83b6-d977c02ca45c/scratchpad/install-research/claude-plugin-capabilities-verify/bin-strings/claude-2.1.332.strings.txt (strings of the installed CLI)
+- <scratchpad>/install-research/claude-plugin-capabilities-verify/docs/ (raw docs pages)
+- <scratchpad>/install-research/claude-plugin-capabilities-verify/changelog/CHANGELOG.md
+- <scratchpad>/install-research/claude-plugin-capabilities-verify/bin-strings/claude-2.1.332.strings.txt (strings of the installed CLI)
 
 ## VERIFICATION: verdicts
 - [C1] confirmed
