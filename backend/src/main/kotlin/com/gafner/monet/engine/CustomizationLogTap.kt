@@ -171,10 +171,32 @@ class CustomizationLogTap(
     if (record.level.intValue() < Level.SEVERE.intValue()) return
     val thrown = record.thrown ?: return
     val pluginId = attribute(thrown)?.takeIf { it.startsWith(CustomizationId.PLUGIN_ID_PREFIX) } ?: return
-    val message = record.message?.takeIf { it.isNotEmpty() }?.let { messageOf(record) } ?: thrown.message ?: thrown.javaClass.name
-    // Cut keeping start and end: a load error's root cause (the last "Caused by:") is at the end of its stack.
-    val error = AttributedError(record.instant.toEpochMilli(), headAndTail(message), headAndTail(thrown.stackTraceToString()))
-    keep(loadErrors, pluginId, error)
+    keep(loadErrors, pluginId, loadErrorOf(record, thrown))
+  }
+
+  /**
+   * [record] as strings. The throwable's `getMessage` / `toString` (and a parameter's `toString`) are often a customization's
+   * code: one that fails gives a load error of the class name alone, since a handler must not throw and the load did fail.
+   */
+  private fun loadErrorOf(record: LogRecord, thrown: Throwable): AttributedError {
+    val time = record.instant.toEpochMilli()
+    return try {
+      val message = record.message?.takeIf { it.isNotEmpty() }?.let { messageOf(record) } ?: thrown.message ?: thrown.javaClass.name
+      // Cut keeping start and end: a load error's root cause (the last "Caused by:") is at the end of its stack.
+      AttributedError(time, headAndTail(message), headAndTail(thrown.stackTraceToString()))
+    }
+    catch (e: RuntimeException) {
+      if (e is ProcessCanceledException || e is CancellationException) throw e
+      unreadable(time, thrown, e)
+    }
+    catch (e: LinkageError) {
+      unreadable(time, thrown, e)
+    }
+  }
+
+  private fun unreadable(time: Long, thrown: Throwable, failure: Throwable): AttributedError {
+    val name = thrown.javaClass.name
+    return AttributedError(time, name, "$name (its text could not be read: ${failure.javaClass.name})")
   }
 
   /**
@@ -187,6 +209,9 @@ class CustomizationLogTap(
     }
     catch (e: RuntimeException) {
       if (e is ProcessCanceledException || e is CancellationException) throw e
+      return null
+    }
+    catch (_: LinkageError) {
       return null
     }
     finally {

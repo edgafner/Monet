@@ -12,10 +12,14 @@ import java.nio.file.attribute.PosixFilePermissions
 /**
  * Spec §6.7 in a real IDE (final review I2): a build whose listener throws while the IDE loads it is a failed load, and the last
  * good build is running again. In 263 the IDE catches what the listener throws, logs it and still loads the plugin; the error
- * reaches the error pool asynchronously (the log thread, then the error appender's coroutine), so the engine's read right after
- * the load has to wait for it. The listener keeps the log thread busy first (as a busy IDE does during a load), so the race is not left to
- * luck: without that wait the error is not in the pool yet when the engine reads it, and the broken build stays. The light test `EngineEndToEndTest.testThrowingLoadPutsLastGoodBack` stands in for that path
- * synchronously; this one runs it as the IDE does.
+ * reaches the engine's log tap asynchronously (the IDE's logger writes it at SEVERE on its log thread, which hands it to the root
+ * JUL handlers), where `PluginUtil.findPluginId` attributes it to the customization (spec item #9). So the engine's read right
+ * after the load has to wait for it. The listener keeps the log thread busy first (as a busy IDE does during a load), so the race
+ * is not left to luck: without that wait the error is not in the tap yet when the engine reads it, and the broken build stays.
+ *
+ * This is the tier-b pin of spec item #9's "what counts as a load error": the IDE's own logger marks the error SEVERE (in light
+ * tests `TestLogger` does not, so `EngineEndToEndTest.testThrowingLoadPutsLastGoodBack` logs the SEVERE record itself and stands
+ * in for this path synchronously); this one runs it as the IDE does.
  */
 @Tag("ui")
 class ThrowingLoadTest {
@@ -44,6 +48,7 @@ class ThrowingLoadTest {
         assertEquals("LOAD_FAILED", outcomeOf(second), second)
         assertTrue(""""oldVersionBack":true""" in second, second)
         assertTrue(BOOM in second, "the report does not carry what the listener threw: $second")
+        assertTrue("threw while loading" in second, "the load error is not what failed the apply: $second")
         assertEquals("v1", bridge.callStatic(id, "uitest.tl.Marker", "text"), "the last good build is not the one running")
         assertTrue(isPluginLoaded(MonetStarterSupport.pluginIdOf(id)))
       }

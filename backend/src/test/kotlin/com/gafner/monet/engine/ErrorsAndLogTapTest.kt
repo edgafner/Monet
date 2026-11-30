@@ -115,6 +115,26 @@ class ErrorsAndLogTapTest {
     assertTrue(tap.loadErrorsOf(PLUGIN, 0).isEmpty())
   }
 
+  /** Review fix 1: a throwable whose own text fails (a customization's override) never makes the handler throw. */
+  @Test fun testThrowableWhoseMessageThrowsIsKeptByItsClassName() {
+    val thrown = object : RuntimeException() {
+      override val message: String get() = throw IllegalStateException("getMessage fails")
+    }
+    val tap = CustomizationLogTap(findPluginId = { PLUGIN })
+    tap.publish(LogRecord(Level.SEVERE, null).also { it.thrown = thrown })
+    tap.publish(LogRecord(Level.SEVERE, "with a message").also { it.thrown = thrown })
+    val errors = tap.loadErrorsOf(PLUGIN, 0)
+    assertEquals(listOf(thrown.javaClass.name, thrown.javaClass.name), errors.map { it.message }, "$errors")
+    assertTrue(errors.all { IllegalStateException::class.java.name in it.stack }, "$errors")
+  }
+
+  /** Review fix 2: a finder that fails to link (a class missing on the log thread) is a "no", as in `definedBy`. */
+  @Test fun testFinderThatFailsToLinkIsANo() {
+    val tap = CustomizationLogTap(findPluginId = { throw NoClassDefFoundError("com/example/Missing") })
+    tap.publish(severe("boom"))
+    assertTrue(tap.loadErrorsOf(PLUGIN, 0).isEmpty())
+  }
+
   @Test fun testSinceFiltersLoadErrors() {
     val tap = CustomizationLogTap(findPluginId = { PLUGIN })
     val record = severe("boom")
