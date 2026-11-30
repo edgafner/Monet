@@ -84,7 +84,7 @@ class RestartTest {
     }
     // The IDE is stopped: make the installed build and the record say "built for 2025.3", as after an IDE upgrade.
     val pluginId = MonetStarterSupport.pluginIdOf(id)
-    val jar = ide.context.paths.pluginsDir.resolve("monet-${pluginId.substringAfterLast('.')}.jar")
+    val jar = singleJarOf(ide.context.paths.pluginsDir, pluginId)
     rewriteDescriptor(jar) { xml ->
       val out = xml.replace("since-build=\"263\"", "since-build=\"253\"").replace("\"263.*\"", "\"253.*\"")
       check(out != xml && "263" !in Regex("""<idea-version[^>]*>""").find(out)!!.value) { "no idea-version to rewrite in $xml" }
@@ -111,7 +111,8 @@ class RestartTest {
       assertEquals("v2", bridge().callStatic(id, "uitest.sw.Marker", "text"))
       assertEquals(1, descriptorCount(pluginId))
     }
-    val rebuilt = readDescriptor(jar)
+    // Each build is installed live under a name of its own (`monet-<hash12>-<sha12>.jar`): the rebuilt one replaced the old file.
+    val rebuilt = readDescriptor(singleJarOf(ide.context.paths.pluginsDir, pluginId))
     assertTrue(Regex("""since-build="263"""").containsMatchIn(rebuilt), "the installed jar is not the rebuilt one: $rebuilt")
   }
 
@@ -161,6 +162,16 @@ class RestartTest {
     finally {
       ide.cleanUp()
     }
+  }
+
+  /**
+   * The one jar of the customization [pluginId] in [pluginsDir]: `monet-<hash12>.jar` (a restart-staged install) or
+   * `monet-<hash12>-<sha12>.jar` (a live install).
+   */
+  private fun singleJarOf(pluginsDir: Path, pluginId: String): Path {
+    val hash12 = pluginId.substringAfterLast('.')
+    val jars = Files.newDirectoryStream(pluginsDir, "monet-$hash12*.jar").use { it.toList() }
+    return jars.singleOrNull() ?: error("expected one jar of $pluginId in $pluginsDir, found ${jars.map { it.fileName }}")
   }
 
   /** Rewrites `META-INF/plugin.xml` inside [jar] (a zip file system: the other entries stay as they are). */

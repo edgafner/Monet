@@ -33,7 +33,6 @@ import com.intellij.openapi.project.ProjectManager
 import com.intellij.openapi.updateSettings.impl.PluginUpdateSourceService
 import com.intellij.openapi.wm.ToolWindowEP
 import com.intellij.openapi.wm.ToolWindowManager
-import com.intellij.util.lang.ZipFilePool
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -46,13 +45,13 @@ import java.lang.invoke.MethodHandle
 import java.lang.invoke.MethodHandleProxies
 import java.lang.invoke.MethodHandles
 import java.lang.invoke.MethodType
-import java.lang.reflect.Field
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.InvalidPathException
 import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.Callable
@@ -67,46 +66,6 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 
 private val LOG = logger<Platform263Gateway>()
-
-/**
- * The map field `pool` (jar path to cached jar) of the class-loader zip cache [poolClass] or one of its superclasses, or null when it
- * has none: the one place the gateway knows the private shape of 263's `ZipFilePoolImpl` (findings §18.23). Public for the light
- * test that pins that shape.
- */
-fun poolMapField(poolClass: Class<*>): Field? =
-  generateSequence(poolClass) { it.superclass }
-    .firstNotNullOfOrNull { c -> c.declaredFields.firstOrNull { it.name == "pool" && Map::class.java.isAssignableFrom(it.type) } }
-
-/**
- * Drops [jar] from the class-loader zip cache [pool] (see [poolMapField]), so the next class loader that reads that path reads the
- * file as it is now. True when it was dropped (or was not cached); false, with a warning, when [pool] is not the shape this code
- * knows. Public for the light test that pins it (light tests run without the IDE's cache, findings §18.23).
- */
-fun dropFromClassLoaderPool(pool: ZipFilePool, jar: Path): Boolean {
-  val field = poolMapField(pool.javaClass)
-  if (field == null) {
-    LOG.warn("the IDE's class-loader zip cache (${pool.javaClass.name}) has no map field 'pool': a re-applied customization would run its previous classes")
-    return false
-  }
-  try {
-    field.isAccessible = true
-    val map = field.get(pool) as MutableMap<*, *>
-    val target = jar.toAbsolutePath().normalize()
-    val keys = map.keys.filter { it is Path && it.toAbsolutePath().normalize() == target }
-    for (key in keys) map.remove(key)
-    if (keys.isNotEmpty()) LOG.info("dropped $target from the IDE's class-loader zip cache")
-    return true
-  }
-  catch (e: ReflectiveOperationException) {
-    LOG.warn("cannot drop $jar from the IDE's class-loader zip cache: a re-applied customization would run its previous classes", e)
-    return false
-  }
-  catch (e: RuntimeException) {
-    if (e is ProcessCanceledException || e is CancellationException) throw e
-    LOG.warn("cannot drop $jar from the IDE's class-loader zip cache: a re-applied customization would run its previous classes", e)
-    return false
-  }
-}
 
 /**
  * [PlatformGateway] for IntelliJ Platform branch 263. A plain class: the engine holds one, each light test its own.
@@ -160,10 +119,8 @@ class Platform263Gateway(
     val descriptor = PluginManagerCore.getPlugin(PluginId.getId(pluginId)) as? PluginMainDescriptor
     if (descriptor == null) {
       // Not in the IDE's plugin set: a jar we copied while the id was disabled (see installAndLoad). Nothing of it is loaded,
-      // so deleting the file is all an uninstall means.
-      val jar = installedJar(pluginId) ?: return UninstallResult.NOT_INSTALLED
-      Files.deleteIfExists(jar)
-      return UninstallResult.UNINSTALLED
+      // so deleting its files is all an uninstall means.
+      return if (deleteJarsOf(pluginId)) UninstallResult.UNINSTALLED else UninstallResult.NOT_INSTALLED
     }
     // Loaded but already disabled on disk (pending a restart): 263 unloads it and deletes the jar, but keeps the descriptor in
     // its plugin set, because its unload removes a plugin from the set only when the plugin is not disabled. That stale
@@ -190,8 +147,6 @@ class Platform263Gateway(
         }
       }
     }
-    // The deleted jar's cached copy would otherwise stay mapped for the rest of the session (findings §18.23).
-    if (done) evictFromClassLoaderPool(descriptor.pluginPath)
     return if (done) UninstallResult.UNINSTALLED else UninstallResult.NEEDS_RESTART
   }
 
@@ -203,6 +158,14 @@ class Platform263Gateway(
    *   disabled flag whatever the load does (`plugins.drop-disabled-flag-of-uninstalled-plugins`; in 263.8311.100 it returns
    *   false, loads nothing and still enables the id, findings §18.20), and a disabled customization must stay off.
    * - Otherwise the platform's own install call copies and loads it. "true" is not trusted alone: [loaded] must see it.
+   *
+   * The IDE's class-loader zip cache (`ZipFilePool.PATH_CLASSLOADER_POOL`) keeps each jar it opened by its path for the whole
+   * session, with no public call to forget one, so a build installed under an earlier build's path would run the earlier build's
+   * classes (findings §18.23). That cache is avoided by name: each build goes into the plugins folder as [installedJarName]
+   * (`monet-<hash12>-<sha12>.jar`), so a changed build always has a path the cache has not seen, and the same bytes always come
+   * back under the same name. The old build's jar stays mapped in the cache until the restart (spec, known trade-offs). The
+   * platform copies a jar under its own file name, so the copy handed to it is made under that name in a temporary folder first.
+   * Every earlier jar of the id ([isJarNameOf]) is deleted before the new one is copied in.
    */
   override suspend fun installAndLoad(jar: Path): InstallResult {
     val descriptor = requireNotNull(loadMainDescriptor(jar)) { "the IDE cannot read the plugin descriptor in $jar" }
@@ -214,23 +177,37 @@ class Platform263Gateway(
     if (isLoadedAtAll(pluginId)) return InstallResult.NeedsRestart("an older version is still loaded")
     if (isDisabled(pluginId)) {
       Files.createDirectories(pluginsDir())
-      Files.copy(jar, pluginsDir().resolve(jar.fileName.toString()), StandardCopyOption.REPLACE_EXISTING)
+      deleteJarsOf(pluginId)
+      Files.copy(jar, pluginsDir().resolve(installedJarName(hash12, jar)), StandardCopyOption.REPLACE_EXISTING)
       return InstallResult.Disabled
     }
-    // The installed copy keeps the file name of every earlier build of this id: the IDE's class-loader zip cache must not hand the
-    // new class loader the old build's classes (findings §18.23).
-    if (!evictFromClassLoaderPool(pluginsDir().resolve(jar.fileName.toString()))) {
-      return InstallResult.NeedsRestart("the IDE's class-loader cache cannot be cleared for ${jar.fileName}: restart to load the new version")
+    val staging = Files.createTempDirectory("monet-install-")
+    try {
+      // Named after the bytes of this copy, so the name always matches what the platform installs.
+      val copy = staging.resolve(jarName(hash12))
+      Files.copy(jar, copy)
+      val named = Files.move(copy, staging.resolve(installedJarName(hash12, copy)))
+      val namedDescriptor = requireNotNull(loadMainDescriptor(named)) { "the IDE cannot read the plugin descriptor in $named" }
+      check(namedDescriptor.pluginId.idString == pluginId) { "the copy of $jar declares ${namedDescriptor.pluginId}, not $pluginId" }
+      // Not loaded (checked above): every jar of the id in the plugins folder is a leftover, the new build's own name too.
+      deleteJarsOf(pluginId)
+      val ok = onEdtWithoutOurFrames(MethodHandles.insertArguments(INSTALL, 0, named, namedDescriptor)) as Boolean
+      return when {
+        !ok -> InstallResult.NeedsRestart("the IDE asked for a restart")
+        loaded(pluginId) != null -> InstallResult.Loaded
+        else -> InstallResult.Disabled
+      }
     }
-    val ok = onEdtWithoutOurFrames(MethodHandles.insertArguments(INSTALL, 0, jar, descriptor)) as Boolean
-    return when {
-      !ok -> InstallResult.NeedsRestart("the IDE asked for a restart")
-      loaded(pluginId) != null -> InstallResult.Loaded
-      else -> InstallResult.Disabled
+    finally {
+      deleteTree(staging)
     }
   }
 
-  /** [replacing] is the plugin id of the installed version to delete first, if any. */
+  /**
+   * [replacing] is the plugin id of the installed version to delete first, if any. The IDE copies [jar] at the next start under
+   * [jar]'s own file name (the store's `monet-<hash12>.jar`, which must survive until then), so a staged install comes back under
+   * that legacy name; [isJarNameOf] accepts it.
+   */
   override fun stageForRestart(jar: Path, replacing: String?) {
     val descriptor = requireNotNull(loadMainDescriptor(jar)) { "the IDE cannot read the plugin descriptor in $jar" }
     val pluginId = descriptor.pluginId.idString
@@ -253,13 +230,12 @@ class Platform263Gateway(
 
   override fun unstage(pluginId: String): Boolean {
     val hash12 = requireNotNull(customizationOrNull(pluginId)) { "not a customization id: $pluginId" }
-    val name = jarName(hash12)
     val script = PathManager.getStartupScriptDir().resolve(StartupActionScriptManager.ACTION_SCRIPT_FILE)
     // The platform's own writers (addActionCommand and friends) are static synchronized on the class: same lock, no lost command.
     val removed = synchronized(StartupActionScriptManager::class.java) {
       if (!Files.isRegularFile(script)) return@synchronized false
       val commands = StartupActionScriptManager.loadActionScript(script)
-      val kept = commands.filterNot { installsJarNamed(it, name) }
+      val kept = commands.filterNot { installsJarOf(it, hash12) }
       if (kept.size == commands.size) return@synchronized false
       if (kept.isEmpty()) Files.deleteIfExists(script) else replaceActionScript(script, kept)
       true
@@ -292,23 +268,38 @@ class Platform263Gateway(
   override fun deleteUnloadedJar(pluginId: String): Boolean {
     requireCustomization(pluginId)
     if (isLoadedAtAll(pluginId)) return false
-    val jar = installedJar(pluginId) ?: return false
-    return Files.deleteIfExists(jar)
+    return deleteJarsOf(pluginId)
   }
 
   override fun installedJar(pluginId: String): Path? {
-    val hash12 = customizationOrNull(pluginId) ?: return null
-    val jar = pluginsDir().resolve(jarName(hash12))
-    return jar.takeIf { Files.isRegularFile(it, LinkOption.NOFOLLOW_LINKS) }
+    val jars = jarsOf(pluginId)
+    if (jars.size <= 1) return jars.singleOrNull()
+    val newest = jars.maxBy { Files.getLastModifiedTime(it, LinkOption.NOFOLLOW_LINKS) }
+    LOG.warn("${jars.size} jars of $pluginId in the plugins folder (${jars.joinToString { it.fileName.toString() }}): using the newest, ${newest.fileName}")
+    return newest
   }
+
+  /** Every regular file in [pluginsDir] whose name [isJarNameOf] the customization [pluginId] (none for any other id). */
+  private fun jarsOf(pluginId: String): List<Path> {
+    val hash12 = customizationOrNull(pluginId) ?: return emptyList()
+    val dir = pluginsDir()
+    if (!Files.isDirectory(dir)) return emptyList()
+    return Files.newDirectoryStream(dir, "monet-$hash12*.jar").use { s ->
+      s.filter { isJarNameOf(hash12, it.fileName.toString()) && Files.isRegularFile(it, LinkOption.NOFOLLOW_LINKS) }.sorted()
+    }
+  }
+
+  /** Deletes every jar of [pluginId] in [pluginsDir] ([jarsOf]); true when one was deleted. The caller knows none is loaded. */
+  private fun deleteJarsOf(pluginId: String): Boolean =
+    jarsOf(pluginId).fold(false) { deleted, jar -> Files.deleteIfExists(jar) || deleted }
 
   override fun installedCustomizations(): List<PluginInfo> {
     val dir = pluginsDir()
     if (!Files.isDirectory(dir)) return emptyList()
     val jars = Files.newDirectoryStream(dir, "monet-*.jar").use { s -> s.filter { Files.isRegularFile(it, LinkOption.NOFOLLOW_LINKS) } }
     return jars.mapNotNull { jar ->
-      // Only `monet-<hash12>.jar` of the id the descriptor declares: any other name is not one of ours as we install them.
-      readDescriptor(jar)?.takeIf { info -> customizationOrNull(info.id)?.let(::jarName) == jar.fileName.toString() }
+      // Only a name of the id the descriptor declares ([isJarNameOf]): any other name is not one of ours as we install them.
+      readDescriptor(jar)?.takeIf { info -> customizationOrNull(info.id)?.let { isJarNameOf(it, jar.fileName.toString()) } == true }
     }.sortedBy { it.id }
   }
 
@@ -546,17 +537,18 @@ class Platform263Gateway(
   }
 
   /**
-   * Whether [command] copies or unzips a file named [name], by its source or its target. Only `getSource()` is public; the target
-   * is read from `toString()`, which in 263 is `copy[<source>,<target>]` / `unzip[<source>,<target>]` (the part after the last comma).
+   * Whether [command] copies or unzips a jar of the customization [hash12] ([isJarNameOf]), by its source or its target. Only
+   * `getSource()` is public; the target is read from `toString()`, which in 263 is `copy[<source>,<target>]` /
+   * `unzip[<source>,<target>]` (the part after the last comma).
    */
-  private fun installsJarNamed(command: StartupActionScriptManager.ActionCommand, name: String): Boolean {
+  private fun installsJarOf(command: StartupActionScriptManager.ActionCommand, hash12: String): Boolean {
     val source = when (command) {
       is StartupActionScriptManager.CopyCommand -> command.source
       is StartupActionScriptManager.UnzipCommand -> command.source
       else -> return false
     }
     val target = command.toString().removeSuffix("]").substringAfterLast(',', missingDelimiterValue = "")
-    return fileNameOf(source) == name || fileNameOf(target) == name
+    return listOf(source, target).any { path -> fileNameOf(path)?.let { isJarNameOf(hash12, it) } == true }
   }
 
   private fun fileNameOf(path: String): String? =
@@ -599,18 +591,17 @@ class Platform263Gateway(
     result
   }
 
-  /**
-   * Drops [jar] from the zip cache every plugin class loader reads its jars through (`ZipFilePool.PATH_CLASSLOADER_POOL`; in 263 a
-   * `ZipFilePoolImpl` that keeps each opened jar by its path for the whole session and has no call to forget one). A customization
-   * is always installed as the same `monet-<hash12>.jar`, so without this the class loader of a new build is handed the old build's
-   * cached jar and runs the old classes (findings §18.23, seen only in a real IDE: light tests run without that cache). The entry's
-   * old copy stays reachable from the old class loader as long as that lives, and only from it. True when there is nothing to drop
-   * (no such cache) or it was dropped; false, with a warning, when the cache is not the shape this code knows, so the caller can
-   * refuse a live load instead of loading stale classes.
-   */
-  private fun evictFromClassLoaderPool(jar: Path): Boolean {
-    val pool = ZipFilePool.PATH_CLASSLOADER_POOL ?: return true
-    return dropFromClassLoaderPool(pool, jar)
+  /** Deletes [dir] and everything in it, best effort: a leftover temporary file is logged, never thrown. */
+  private fun deleteTree(dir: Path) {
+    try {
+      Files.walk(dir).use { paths -> paths.sorted(Comparator.reverseOrder()).forEach(Files::deleteIfExists) }
+    }
+    catch (e: java.io.IOException) {
+      LOG.warn("cannot delete the temporary folder $dir", e)
+    }
+    catch (e: java.io.UncheckedIOException) {
+      LOG.warn("cannot delete the temporary folder $dir", e)
+    }
   }
 
   private fun isLoadedAtAll(pluginId: String): Boolean =
@@ -645,24 +636,46 @@ class Platform263Gateway(
       extensionNames = extensions.keys.sorted(),
     )
 
-  private companion object {
-    val HASH12 = Regex("^[0-9a-f]{12}$")
+  companion object {
+    private val HASH12 = Regex("^[0-9a-f]{12}$")
+
+    /**
+     * The file name a live install gives the customization build [jar] in the plugins folder: `monet-<hash12>-<sha12>.jar`,
+     * `<sha12>` being the first 12 hex digits of the SHA-256 of [jar]'s bytes. A changed build gets a path the IDE's class-loader
+     * zip cache has not seen; the same bytes always get the same name.
+     */
+    fun installedJarName(hash12: String, jar: Path): String = "monet-$hash12-${sha256Hex(Files.readAllBytes(jar)).take(12)}.jar"
+
+    /**
+     * Whether [fileName] is a jar name of the customization [hash12]: `monet-<hash12>.jar` (the legacy name, also what every
+     * restart-staged install leaves, see [stageForRestart]) or `monet-<hash12>-<12 hex>.jar` ([installedJarName]).
+     */
+    fun isJarNameOf(hash12: String, fileName: String): Boolean {
+      if (fileName == jarName(hash12)) return true
+      val prefix = "monet-$hash12-"
+      return fileName.startsWith(prefix) && fileName.endsWith(".jar") &&
+             HASH12.matches(fileName.substring(prefix.length, fileName.length - ".jar".length))
+    }
+
+    /** Lowercase hex of the SHA-256 of [bytes]. */
+    private fun sha256Hex(bytes: ByteArray): String =
+      MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
     /** Our own plugin's id (never a customization's; those start with `com.gafner.monet.c.`). */
-    const val OWN_PLUGIN_ID = "com.gafner.monet"
+    private const val OWN_PLUGIN_ID = "com.gafner.monet"
 
     /** The Compose UI plugin of 2026.3 (`plugins/platform-compose-plugin`): Compose, Jewel and Skiko modules. */
-    const val COMPOSE_PLUGIN_ID = "com.intellij.modules.compose"
+    private const val COMPOSE_PLUGIN_ID = "com.intellij.modules.compose"
 
     /** The JUL category of [logQueueDrained]'s marker. */
-    const val SETTLE_CATEGORY = "monet.settle-errors"
+    private const val SETTLE_CATEGORY = "monet.settle-errors"
 
     /** How long [settledErrorsOf] waits for the error path to drain, and how often it polls when it cannot tell. */
-    val SETTLE_LIMIT = 1.seconds
-    val SETTLE_POLL = 100.milliseconds
+    private val SETTLE_LIMIT = 1.seconds
+    private val SETTLE_POLL = 100.milliseconds
 
     /** A made-up host nothing serves (spec §6.5, `.invalid` is reserved, RFC 2606): no update is ever found there. */
-    const val UPDATE_HOST = "updates.monet.invalid"
+    private const val UPDATE_HOST = "updates.monet.invalid"
 
     /** `PluginInstaller.installAndLoadDynamicPlugin(Path, IdeaPluginDescriptorImpl)`, for [onEdtWithoutOurFrames]. */
     private val INSTALL: MethodHandle = MethodHandles.publicLookup().findStatic(
@@ -685,30 +698,30 @@ class Platform263Gateway(
      * [target]: present in one and not the other. Descriptors are compared by identity, so a plugin replaced by another build of
      * the same id counts as changed.
      */
-    fun changedPluginIds(current: ResolvedPluginSet, target: ResolvedPluginSet): Set<String> {
+    private fun changedPluginIds(current: ResolvedPluginSet, target: ResolvedPluginSet): Set<String> {
       val before = current.sortedResolvedDescriptors
       val after = target.sortedResolvedDescriptors
       return ((before - after) + (after - before)).mapTo(LinkedHashSet()) { it.pluginId.idString }
     }
 
     /** Our own plugin or a customization. */
-    fun isOurs(pluginId: String): Boolean = pluginId == OWN_PLUGIN_ID || pluginId.startsWith(CustomizationId.PLUGIN_ID_PREFIX)
+    private fun isOurs(pluginId: String): Boolean = pluginId == OWN_PLUGIN_ID || pluginId.startsWith(CustomizationId.PLUGIN_ID_PREFIX)
 
     /** [assignUpdateSource] serves customizations and our own plugin (spec §6.5), nothing else. */
-    fun requireOursOrCustomization(pluginId: String) {
+    private fun requireOursOrCustomization(pluginId: String) {
       if (pluginId != OWN_PLUGIN_ID) requireCustomization(pluginId)
     }
 
     /** The hash12 of a customization plugin id, or null when [pluginId] is not one. */
-    fun customizationOrNull(pluginId: String): String? =
+    private fun customizationOrNull(pluginId: String): String? =
       pluginId.takeIf { it.startsWith(CustomizationId.PLUGIN_ID_PREFIX) }
         ?.removePrefix(CustomizationId.PLUGIN_ID_PREFIX)
         ?.takeIf { HASH12.matches(it) }
 
     /** The gateway only ever handles customization plugins, never our own plugin or anyone else's. */
-    fun requireCustomization(pluginId: String): String =
+    private fun requireCustomization(pluginId: String): String =
       requireNotNull(customizationOrNull(pluginId)) { "$pluginId is not a customization plugin id" }
 
-    fun jarName(hash12: String): String = "monet-$hash12.jar"
+    private fun jarName(hash12: String): String = "monet-$hash12.jar"
   }
 }

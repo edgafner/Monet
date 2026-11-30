@@ -49,22 +49,25 @@ interface PlatformGateway {
   suspend fun uninstall(pluginId: String): UninstallResult
 
   /**
-   * Copies [jar] into [pluginsDir] (same file name) and loads it. Never touches the platform while an older version of the same
-   * id is still loaded. Callers put a time limit on it: it waits for the EDT.
+   * Copies [jar] into [pluginsDir] under a file name of that build's own, `monet-<hash12>-<sha12>.jar` (`<sha12>`: the first 12 hex
+   * digits of the SHA-256 of its bytes), and loads it; every earlier jar of the id in [pluginsDir] is deleted first. A changed
+   * build so never shares a path with an earlier one (the IDE's class-loader zip cache keys by path). Never touches the platform
+   * while an older version of the same id is still loaded. Callers put a time limit on it: it waits for the EDT.
    *
    * The platform work itself is not cancellable: once it has started on the EDT it runs to the end even when the caller's
    * coroutine is cancelled or times out. After a timeout or a cancellation, callers re-read [loaded] and [installedJar] instead of
    * assuming nothing changed.
    *
    * @throws IllegalArgumentException when the IDE cannot read the descriptor in [jar], its id is not a customization id, or the
-   *   file name is not `monet-<hash12>.jar` of that id.
+   *   file name is not `monet-<hash12>.jar` of that id (the store's name; the installed copy gets its own).
    */
   suspend fun installAndLoad(jar: Path): InstallResult
 
   /**
    * Asks the IDE to install [jar] at the next start, deleting the installed version of plugin id [replacing] first, if given.
-   * The IDE copies [jar] itself at that start and does not delete it (`deleteSourceFile = false`), so [jar] must still exist then:
-   * pass a file that survives until the next start (the applied store's), never a temporary one.
+   * The IDE copies [jar] itself at that start, under [jar]'s file name, and does not delete it (`deleteSourceFile = false`), so
+   * [jar] must still exist then: pass a file that survives until the next start (the applied store's), never a temporary one.
+   * Such an install so comes back as `monet-<hash12>.jar`, a name every lookup here still accepts.
    */
   fun stageForRestart(jar: Path, replacing: String?)
 
@@ -73,7 +76,8 @@ interface PlatformGateway {
 
   /**
    * Takes back every install that the IDE's startup action script would do at the next start for the customization [pluginId]:
-   * the copy (or unzip) commands whose source or target is its `monet-<hash12>.jar`. Every other command (another plugin's,
+   * the copy (or unzip) commands whose source or target file name is one of its jar names (`monet-<hash12>.jar` or
+   * `monet-<hash12>-<sha12>.jar`). Every other command (another plugin's,
    * or a delete) is left as it is. [pluginId] also leaves [stagedByUs]. Returns whether a command was removed.
    *
    * The script is replaced atomically (a new file beside it, then a move over it): a failed write leaves it exactly as it was,
@@ -84,17 +88,21 @@ interface PlatformGateway {
   fun unstage(pluginId: String): Boolean
 
   /**
-   * Deletes `pluginsDir()/monet-<hash12>.jar` of the customization [pluginId] when no version of it is loaded (also one loaded but
-   * disabled on disk). False, deleting nothing, when it is loaded or there is no such file. Nothing else is touched.
+   * Deletes every jar of the customization [pluginId] in [pluginsDir] (`monet-<hash12>.jar` and `monet-<hash12>-<sha12>.jar`) when
+   * no version of it is loaded (also one loaded but disabled on disk). False, deleting nothing, when it is loaded or there is no
+   * such file. Nothing else is touched.
    */
   fun deleteUnloadedJar(pluginId: String): Boolean
 
-  /** `pluginsDir()/monet-<hash12>.jar` for [pluginId] if that file exists, loaded or not. */
+  /**
+   * The jar of [pluginId] in [pluginsDir] (`monet-<hash12>.jar` or `monet-<hash12>-<sha12>.jar`) if one exists, loaded or not.
+   * Should there be several, the newest by modification time (with a warning in the log).
+   */
   fun installedJar(pluginId: String): Path?
 
   /**
    * Every customization descriptor (`com.gafner.monet.c.*`) in [pluginsDir], loaded or not. A jar is listed only when its file
-   * name is `monet-<hash12>.jar` of the id its descriptor declares.
+   * name is a jar name (`monet-<hash12>.jar` or `monet-<hash12>-<sha12>.jar`) of the id its descriptor declares.
    */
   fun installedCustomizations(): List<PluginInfo>
 

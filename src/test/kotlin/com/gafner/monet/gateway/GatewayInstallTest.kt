@@ -24,8 +24,9 @@ import kotlin.test.assertIs
 
 /**
  * The proof spec §11 asks for before anything else is built on §6.1: an INSTALLED customization is replaced live (uninstall v1,
- * install v2 with the same jar file name, v2's code runs), also while a v1 class is still held. v1, v2 and v3 all carry the file
- * name `monet-<hash12>.jar`.
+ * install v2, v2's code runs), also while a v1 class is still held. v1, v2 and v3 all carry the store's file name
+ * `monet-<hash12>.jar`; a live install puts each build in the plugins folder under a name of its own,
+ * `monet-<hash12>-<sha12>.jar` ([Platform263Gateway.installedJarName]).
  */
 class GatewayInstallTest : MonetLightTestCase() {
   private lateinit var jars: TestPluginJars
@@ -134,7 +135,7 @@ class GatewayInstallTest : MonetLightTestCase() {
       val result = withContext(Dispatchers.EDT) { PluginInstaller.installAndLoadDynamicPlugin(jar, descriptor) }
       val loaded = PluginManagerCore.isLoaded(id)
       val disabled = PluginEnabler.HEADLESS.isDisabled(id)
-      val copied = Files.isRegularFile(PathManager.getPluginsDir().resolve(FRESH.jarName))
+      val copied = gw.installedJar(FRESH.pluginId) != null
       assertEquals("result, loaded, disabled, copied", listOf(false, false, false, true), listOf(result, loaded, disabled, copied))
     }
   }
@@ -199,7 +200,75 @@ class GatewayInstallTest : MonetLightTestCase() {
     }
   }
 
+  fun testLiveInstallUsesTheBuildsOwnFileName() {
+    run {
+      assertEquals(InstallResult.Loaded, gw.installAndLoad(v1))
+      val name = gw.installedJar(ID)!!.fileName.toString()
+      assertEquals(Platform263Gateway.installedJarName(CID.hash12, v1), name)
+      assertFalse(name == CID.jarName)
+    }
+  }
+
+  fun testReplacedBuildGetsANewNameAndOnlyOneJarStays() {
+    run {
+      assertEquals(InstallResult.Loaded, gw.installAndLoad(v1))
+      val first = gw.installedJar(ID)!!.fileName.toString()
+      assertEquals(UninstallResult.UNINSTALLED, gw.uninstall(ID))
+      assertEquals(InstallResult.Loaded, gw.installAndLoad(v2))
+      val second = gw.installedJar(ID)!!.fileName.toString()
+      assertFalse("$first == $second", first == second)
+      assertEquals(listOf(second), jarsOfId())
+      assertEquals("2", gw.classLoaderOf(ID)!!.loadClass("t.V").getMethod("v").invoke(null))
+    }
+  }
+
+  fun testReapplyingTheSameBytesGivesTheSameName() {
+    run {
+      assertEquals(InstallResult.Loaded, gw.installAndLoad(v1))
+      val first = gw.installedJar(ID)!!.fileName.toString()
+      assertEquals(UninstallResult.UNINSTALLED, gw.uninstall(ID))
+      assertEquals(InstallResult.Loaded, gw.installAndLoad(v1))
+      assertEquals(first, gw.installedJar(ID)!!.fileName.toString())
+    }
+  }
+
+  fun testDisabledCopyReplacesAnEarlierJar() {
+    run {
+      DisabledPluginsState.setEnabledState(setOf(PluginId.getId(ID)), false)
+      assertEquals(InstallResult.Disabled, gw.installAndLoad(v1))
+      assertEquals(InstallResult.Disabled, gw.installAndLoad(v2))
+      assertEquals(1, jarsOfId().size)
+      assertContentEquals(v2.readBytes(), gw.installedJar(ID)!!.readBytes())
+    }
+  }
+
+  fun testLegacyNamedJarIsStillHandled() {
+    run {
+      val legacy = PathManager.getPluginsDir().resolve(CID.jarName)
+      Files.createDirectories(legacy.parent)
+      Files.copy(v1, legacy)
+      assertEquals(legacy, gw.installedJar(ID))
+      assertEquals(listOf(ID), gw.installedCustomizations().map { it.id })
+      assertEquals(InstallResult.Loaded, gw.installAndLoad(v2))
+      assertEquals(listOf(Platform263Gateway.installedJarName(CID.hash12, v2)), jarsOfId())
+      assertEquals("2", callV())
+      // A fresh run: nothing loaded, only a legacy-named jar (what a restart-staged install leaves).
+      assertEquals(UninstallResult.UNINSTALLED, gw.uninstall(ID))
+      Files.copy(v1, legacy)
+      assertTrue(gw.deleteUnloadedJar(ID))
+      assertFalse(legacy.exists())
+      assertEquals(emptyList<String>(), jarsOfId())
+    }
+  }
+
   private fun callV(): String = gw.classLoaderOf(ID)!!.loadClass("t.V").getMethod("v").invoke(null) as String
+
+  /** The file names of every `monet-<hash12>*.jar` of [ID] in the plugins folder, sorted. */
+  private fun jarsOfId(): List<String> {
+    val dir = PathManager.getPluginsDir()
+    if (!Files.isDirectory(dir)) return emptyList()
+    return Files.newDirectoryStream(dir, "monet-${CID.hash12}*.jar").use { s -> s.map { it.fileName.toString() }.sorted() }
+  }
 
   private fun copyIntoPluginsDir(jar: Path) {
     Files.copy(jar, PathManager.getPluginsDir().resolve(jar.fileName))
