@@ -1,7 +1,7 @@
 [versions]
 # The compiler Monet ships in <plugin>/compiler/ and runs as a separate process: the spike's working set.
 bundled-kotlin = "2.4.21"
-bundled-coroutines = "1.10.2"
+bundled-coroutines = "1.11.0"
 kotlin-serialization = "1.9.0"
 junit4 = "4.13.2"
 coroutines-test = "1.10.2"
