@@ -473,6 +473,37 @@ val verifyTestCounts = tasks.register("verifyTestCounts") {
     mustRunAfter(":test", ":backend:test", ":uiTest", ":uiTestRustRover", connectorTest)
 }
 
+// ---- Internal API baseline ------------------------------------------------------------------------------------------------
+// Runs the Plugin Verifier, then counts the lines of every IDE's internal-api-usages.txt and fails when any IDE reports more
+// than `internalApiBaseline` (gradle.properties). The number only goes down: lower it in the commit that removes usages.
+val checkInternalApiBaseline = tasks.register("checkInternalApiBaseline") {
+    description = "Fails when the Plugin Verifier reports more internal API usages than internalApiBaseline allows."
+    group = "verification"
+    val baseline = providers.gradleProperty("internalApiBaseline")
+    val pluginVersion = providers.gradleProperty("version")
+    val reportsDir = layout.buildDirectory.dir("reports/pluginVerifier")
+    inputs.property("internalApiBaseline", baseline)
+    inputs.property("pluginVersion", pluginVersion)
+    // A result is a measurement of the run just made: never up to date.
+    outputs.upToDateWhen { false }
+    doLast {
+        val limit = baseline.get().trim().toInt()
+        val version = pluginVersion.get()
+        val counts = reportsDir.get().asFile.listFiles { f -> f.isDirectory }.orEmpty().sortedBy { it.name }
+            .map { it to it.resolve("plugins/com.gafner.monet/$version/internal-api-usages.txt") }
+            .filter { (_, report) -> report.isFile }
+            .associate { (ide, report) -> ide.name to report.readLines().count { it.isNotBlank() } }
+        check(counts.isNotEmpty()) { "checkInternalApiBaseline: no internal-api-usages.txt found under build/reports/pluginVerifier; run verifyPlugin first" }
+        counts.forEach { (ide, count) -> println("checkInternalApiBaseline $ide: $count") }
+        val over = counts.filterValues { it > limit }
+        check(over.isEmpty()) {
+            "checkInternalApiBaseline failed: more internal API usages than the baseline $limit (gradle.properties):\n  " +
+                over.entries.joinToString("\n  ") { "${it.key}: ${it.value}" }
+        }
+    }
+    dependsOn("verifyPlugin")
+}
+
 // ---- Zip layout check ----------------------------------------------------------------------------------------------------
 // The built zip must carry the compiler and the Claude plugin OUTSIDE lib/ (lib/ is on the plugin's classpath and would put a
 // second Kotlin compiler into the IDE), and none of the connector's development files.
