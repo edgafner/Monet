@@ -93,6 +93,8 @@ class FakePlatformGateway(private val pluginsDir: Path, private val log: Mutable
   var onPreflight: () -> Unit = {}
   /** Runs when [installAndLoad] starts, before the copy; may throw. */
   var onInstall: () -> Unit = {}
+  /** Runs when [settledErrorsOf] starts; may throw. */
+  var onSettledErrors: () -> Unit = {}
   /** Backs [inPluginSetNotLoaded]. */
   val inPluginSetNotLoaded: MutableSet<String> = HashSet()
   /** Added to [installedCustomizations] (a built plugin nobody here made: an "unknown customization"). */
@@ -309,6 +311,7 @@ class FakePlatformGateway(private val pluginsDir: Path, private val log: Mutable
   /** The errors of [errorsOf]: here they are attached synchronously, so nothing has to settle. */
   override suspend fun settledErrorsOf(pluginId: String, since: Instant): List<AttributedError> {
     record("settledErrorsOf", pluginId)
+    onSettledErrors()
     return errors[pluginId].orEmpty()
   }
 

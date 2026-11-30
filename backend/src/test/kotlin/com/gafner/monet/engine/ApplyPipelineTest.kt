@@ -13,6 +13,7 @@ import com.gafner.monet.store.CustomizationId
 import com.gafner.monet.store.IdeStateFile
 import com.gafner.monet.store.MonetPaths
 import com.gafner.monet.store.RecordStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -402,6 +403,21 @@ class ApplyPipelineTest {
     val r = apply()
     assertEquals(Outcome.LOAD_FAILED, r.outcome, r.toString()); assertContains(r.message, "the install failed: disk full")
     assertEquals(listOf(listOf("com.intellij.toolWindow")), gw.watches.map { it.names })
+    assertTrue(gw.watches.single().closed)
+  }
+
+  /** The watch is closed when the load is cancelled: `install` rethrows the cancellation, so the `try` is left abnormally. */
+  @Test fun watchIsClosedWhenTheLoadIsCancelled() {
+    gw.onInstall = { throw CancellationException("cancelled during the load") }
+    kotlin.test.assertFailsWith<CancellationException> { apply() }
+    assertTrue(gw.watches.single().closed)
+  }
+
+  /** The watch is closed when the settled error read throws after the load. */
+  @Test fun watchIsClosedWhenTheErrorReadThrows() {
+    gw.onSettledErrors = { throw IllegalStateException("log tap broken") }
+    val e = kotlin.test.assertFailsWith<IllegalStateException> { apply() }
+    assertEquals("log tap broken", e.message)
     assertTrue(gw.watches.single().closed)
   }
 
