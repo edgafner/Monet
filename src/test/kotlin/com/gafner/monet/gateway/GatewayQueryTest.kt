@@ -16,6 +16,8 @@ import com.intellij.openapi.application.PathManager
 import com.intellij.openapi.extensions.PluginId
 import com.intellij.openapi.updateSettings.impl.PluginUpdateSourceService
 import com.intellij.openapi.util.registry.Registry
+import com.intellij.platform.buildData.productInfo.ProductInfoLayoutItemKind
+import com.intellij.platform.ide.productInfo.IdeProductInfo
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
@@ -188,6 +190,29 @@ class GatewayQueryTest : MonetLightTestCase() {
     assertTrue(gw.composeEnabled())
     assertTrue("intellij.platform.jewel.ui" in gw.availableModuleNames())
     assertEquals("263", gw.ideBranch())
+  }
+
+  /** Our own `product-info.json` parser reads the same layout as the IDE's internal one (test code may use the internal API). */
+  fun testBundledLayoutMatchesTheIdesOwnReading() {
+    val info = IdeProductInfo.getInstance().currentProductInfo
+    val home = Path.of(PathManager.getHomePath())
+    val core = info.launch.firstOrNull()?.bootClassPathJarNames.orEmpty().map { home.resolve("lib").resolve(it) }
+    val plugins = HashMap<String, List<Path>>()
+    val modules = HashMap<String, List<Path>>()
+    for (item in info.layout) {
+      if (item.classPath.isEmpty()) continue
+      val paths = item.classPath.map { home.resolve(it) }
+      when (item.kind) {
+        ProductInfoLayoutItemKind.plugin -> plugins[item.name] = paths
+        ProductInfoLayoutItemKind.moduleV2, ProductInfoLayoutItemKind.productModuleV2 -> modules[item.name] = paths
+        ProductInfoLayoutItemKind.pluginAlias -> {}
+      }
+    }
+    val ours = BundledLayout.read()
+    assertTrue(ours.coreJars.isNotEmpty())
+    assertEquals(core, ours.coreJars)
+    assertEquals(plugins, ours.pluginJars)
+    assertEquals(modules, ours.moduleJars)
   }
 
   /** A customization may not depend on Monet (DescriptorRules refuses it); the classpath never carries Monet's jars either. */

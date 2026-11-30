@@ -36,8 +36,6 @@ import com.intellij.openapi.project.ProjectManager
 import com.intellij.openapi.updateSettings.impl.PluginUpdateSourceService
 import com.intellij.openapi.wm.ToolWindowEP
 import com.intellij.openapi.wm.ToolWindowManager
-import com.intellij.platform.buildData.productInfo.ProductInfoLayoutItemKind
-import com.intellij.platform.ide.productInfo.IdeProductInfo
 import com.intellij.util.lang.ZipFilePool
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -735,32 +733,5 @@ class Platform263Gateway : PlatformGateway {
       requireNotNull(customizationOrNull(pluginId)) { "$pluginId is not a customization plugin id" }
 
     fun jarName(hash12: String): String = "monet-$hash12.jar"
-  }
-}
-
-/**
- * The IDE's own jar layout from its `product-info.json`, with paths resolved against the IDE home: the core jars (the boot class
- * path, `launch[0].bootClassPathJarNames` under `<home>/lib`) and the jars of every bundled plugin and content module.
- */
-private class BundledLayout(val coreJars: List<Path>, val pluginJars: Map<String, List<Path>>, val moduleJars: Map<String, List<Path>>) {
-  companion object {
-    fun read(): BundledLayout {
-      val info = IdeProductInfo.getInstance().currentProductInfo
-      val home = Path.of(PathManager.getHomePath())
-      val lib = home.resolve("lib")
-      val core = info.launch.firstOrNull()?.bootClassPathJarNames.orEmpty().map { lib.resolve(it) }
-      val plugins = HashMap<String, List<Path>>()
-      val modules = HashMap<String, List<Path>>()
-      for (item in info.layout) {
-        if (item.classPath.isEmpty()) continue
-        val paths = item.classPath.map { home.resolve(it) }
-        when (item.kind) {
-          ProductInfoLayoutItemKind.plugin -> plugins[item.name] = paths
-          ProductInfoLayoutItemKind.moduleV2, ProductInfoLayoutItemKind.productModuleV2 -> modules[item.name] = paths
-          ProductInfoLayoutItemKind.pluginAlias -> {}
-        }
-      }
-      return BundledLayout(core, plugins, modules)
-    }
   }
 }
