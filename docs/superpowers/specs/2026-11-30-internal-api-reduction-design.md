@@ -177,7 +177,7 @@ Built on `feature/internal-api-reduction` (2026-11-30). Counts are the verifier'
   Plugins page check, the IDE's jar layout, pending startup actions), 8 (the JVM default-method mode: experimental 17 to 1,
   deprecated 4 to 0), 9 (errors from the log tap), 10 ("loaded" by id), 11 (unique jar names), 12 (extensions after load by change
   listeners) and 13 (`checkInternalApiBaseline`, now at 127).
-- **Gates:** tier a 125 / 248 / 17 tests; tier b `uiTest` 12 (1 allowed skip) and `uiTestRustRover` 1; the minimums in
+- **Gates:** tier a 128 / 253 / 17 tests (after the final review fixes); tier b `uiTest` 12 (1 allowed skip) and `uiTestRustRover` 1; the minimums in
   `docs/testing/test-counts.properties` are raised to match.
 - **Rulings that shaped it:**
   - Item 9: the error level is `Level.SEVERE`. The tap never throws: a `RuntimeException` or a `LinkageError` while it reads a
@@ -186,6 +186,11 @@ Built on `feature/internal-api-reduction` (2026-11-30). Counts are the verifier'
     stays valid, so there is no migration.
   - Item 12: `PluginInfo.extensionNames` was removed in favour of the change-listener watch.
   - Item 8: the JVM default mode was kept.
+  - Item 5: the Plugins-page probe walks every showing window, so the Welcome screen's Plugins tab also blocks an apply
+    (deliberate).
+  - Item 7: a pending mark counts only when it was written in this IDE process (its file is not older than the JVM's start,
+    compared by the whole second). A mark of an earlier IDE session has no pending command left (that restart ran the startup
+    script), so the startup check installs its build live; a Monet self-reload keeps the JVM, so its marks still count.
 - **What remains (127, the next discussion):** the non-goals above. The installer and the dynamic-plugin checks
   (`PluginInstaller`, `DynamicPlugins`, `PluginEnabler`), the descriptor model (`loadDescriptor`, `PluginMainDescriptor`,
   `ContentModuleDescriptor`, `PluginSet`, `PluginModuleId`, `ModuleDependencies`) mostly behind `compileClasspath`, the startup
