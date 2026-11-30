@@ -50,8 +50,12 @@ listing is live.
   "IntelliJ" in names.
 - **Vendor.** The family's vendor block is `Dorkag`, with the moderation-contact email and `https://dorkag.com`.
   JirAI, GBrowser and AZD use it. The email is then public in `plugin.xml`, as it already is for GBrowser.
-- **Target build.** 263.8311.100 is the 2026.3.1 RC, with `since-build` 263 and `until-build` 263.*. Marketplace
-  accepts it. The UI tests stay on `useRC()` until GA.
+- **Target build.** ~~263.8311.100 is the 2026.3.1 RC, with `since-build` 263 and `until-build` 263.*. Marketplace
+  accepts it. The UI tests stay on `useRC()` until GA.~~ *(2026-11-30, Jonathan: the same target as JirAI and AZD.)*
+  `platformVersion=2026.3`, the 2026.3 release (263.7307.200); the UI tests launch it with `useRelease(platformVersion)`,
+  which never expires. `since-build` 263, `until-build` 263.*. The verifier also checks the 2026.3.1 RC (263.8311.100).
+  One measured difference: 2026.3's Compose has no static `PostDelayedCancellationException`, so the warm-up's
+  "pins none of the caller's classes" check has nothing to measure there (EngineEndToEndTest says so and returns).
 - **Zip size.** The zip is about 62 MB, of which 58 MB is the bundled Kotlin compiler. That is within Marketplace's
   limits.
 - **Runner safety.** On a public repo, a pull request from a fork can run its code on any runner the workflow names.

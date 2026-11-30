@@ -164,8 +164,8 @@ object MonetStarterSupport {
     val home = Files.createTempDirectory("monet-uitest-home-").toRealPath()
 
     val testCase = when (product) {
-      // The 2026.3.1 release candidate is only in the `rc` feed; the build on its IdeInfo pins it (StarterSmokeTest).
-      "IU" -> TestCase(IdeInfo.IdeaUltimate, LocalProjectInfo(projectDir)).useRC().let { it.copy(ideInfo = it.ideInfo.copy(buildNumber = platformVersion)) }
+      // The release named by platformVersion (2026.3), as in JirAI and AZD (StarterSmokeTest).
+      "IU" -> TestCase(IdeInfo.IdeaUltimate, LocalProjectInfo(projectDir)).useRelease(platformVersion)
       // Starter downloads its own RustRover into its own folders; the user's installed RustRover is never touched.
       "RR" -> TestCase(IdeInfo.RustRover, LocalProjectInfo(projectDir)).useRelease().let { it.copy(ideInfo = it.ideInfo.copy(buildNumber = RUST_ROVER_BUILD)) }
       else -> error("monet.uiTest.product must be IU or RR, not $product")
