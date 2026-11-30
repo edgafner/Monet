@@ -186,10 +186,10 @@ intellijPlatform {
         // Explicit builds only: recommended() and select {} re-resolve on every run and can pick a build that is not published
         // to the IDE download repository (GBrowser's lesson).
         ides {
-            // The build Monet compiles and is tested against (the 2026.3.1 RC).
+            // The build Monet compiles and is tested against: 2026.3 GA (263.7307.200), as in JirAI and AZD.
             create(IntelliJPlatformType.IntellijIdeaUltimate, providers.gradleProperty("platformVersion"))
-            // 2026.3 GA (263.7307.200): the oldest build pluginSinceBuild=263 admits.
-            create(IntelliJPlatformType.IntellijIdeaUltimate, "2026.3")
+            // 2026.3.1 RC: the next build users get. Explicit build number; it moves to "2026.3.1" once that is released.
+            create(IntelliJPlatformType.IntellijIdeaUltimate, "263.8311.100")
             // RustRover 2026.3.1.1. Moves together with MonetStarterSupport.RUST_ROVER_BUILD (the uiTestRustRover build).
             create(IntelliJPlatformType.RustRover, "263.7307.349")
         }
@@ -301,7 +301,7 @@ tasks.register<Test>("uiTest") {
 }
 
 // RustRover 2026.3.1.1 (263.7307.349), downloaded by Starter into its own folders (never the RustRover installed on this machine),
-// driven by the 263.8311.100 Starter/Driver jars of this classpath.
+// driven by the Starter/Driver jars of this classpath (resolved for platformVersion).
 tasks.register<Test>("uiTestRustRover") {
     description = "Launches RustRover with the built Monet zip and compiles and loads a Compose customization there (IDE Starter). Never part of `check`."
     configureUiTest()

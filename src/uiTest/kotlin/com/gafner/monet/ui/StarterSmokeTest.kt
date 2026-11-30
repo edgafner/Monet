@@ -58,13 +58,10 @@ class StarterSmokeTest {
     // An existing `.idea` folder makes the empty directory open as a project at once, with no import step.
     projectInfo.projectDir.resolve(".idea").let(Files::createDirectories)
 
-    // 263.8311.100 is the 2026.3.1 release candidate: it is in JetBrains' `rc` feed, in neither `release` nor `eap`. `useRC()` takes
-    // no build and would float to the newest RC, so the build goes on its IdeInfo, which makes Starter pick exactly that one.
-    // When platformVersion moves to a final release, switch this to `useRelease(<marketing version>)`. Starter also stops
-    // provisioning a pre-release build some weeks after its date: re-pin before then.
-    val testCase = TestCase(ideInfo = IdeInfo.IdeaUltimate, projectInfo = projectInfo).useRC().let {
-      it.copy(ideInfo = it.ideInfo.copy(buildNumber = platformVersion))
-    }
+    // platformVersion is a RELEASE marketing version (2026.3), as in JirAI and AZD: `useRelease(version)` makes Starter take exactly
+    // that release from the `release` feed, and a release never expires. A pre-release pin would need `useRC()`/`useEAP()` with the
+    // build on its IdeInfo instead (git history before 2026-11-30).
+    val testCase = TestCase(ideInfo = IdeInfo.IdeaUltimate, projectInfo = projectInfo).useRelease(platformVersion)
     val context = Starter.newContext(testName = testName, testCase = testCase)
       .disableAutoSetupJavaProject()
     PluginConfigurator(context).installPluginFromPath(pluginZip)

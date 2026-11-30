@@ -392,6 +392,14 @@ class EngineEndToEndTest : MonetLightTestCase() {
    */
   private fun assertWarmUpPinsNoneOfTheCallersClasses(id: CustomizationId) {
     val composeLoader = gw.classLoaderOf(id.pluginId)!!.loadClass(PlatformUiQuiescer.ACTUALS).classLoader
+    // The static exception exists from 2026.3.1 (263.8311.100) on. 2026.3 (263.7307.200, the platformVersion since 2026-11-30)
+    // has neither it nor a static initializer in `Actuals_skikoKt`, so there is no stack to keep and nothing that could pin a
+    // caller. The check below then has nothing to measure; the verifier still covers 263.8311.100 (build.gradle.kts).
+    val actuals = composeLoader.loadClass(PlatformUiQuiescer.ACTUALS)
+    if (actuals.declaredFields.none { it.name == "PostDelayedCancellationException" }) {
+      println("compose warm-up: ${PlatformUiQuiescer.ACTUALS} has no static PostDelayedCancellationException in this build; nothing to pin")
+      return
+    }
     val callerJar = TestPluginJars(tmpHome.resolve("caller")).jar("caller.jar", "<idea-plugin/>", mapOf("w/Caller.java" to CALLER_JAVA))
 
     val warmed = initializeFreshCopy(callerJar, composeLoader, offStack = true)
