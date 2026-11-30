@@ -31,6 +31,7 @@ import com.intellij.openapi.extensions.PluginId
 import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.project.ProjectManager
 import com.intellij.openapi.updateSettings.impl.PluginUpdateSourceService
+import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.wm.ToolWindowEP
 import com.intellij.openapi.wm.ToolWindowManager
 import kotlinx.coroutines.CompletableDeferred
@@ -55,8 +56,10 @@ import java.security.MessageDigest
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.Callable
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.FutureTask
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.logging.Handler
 import java.util.logging.Level
 import java.util.logging.LogRecord
@@ -430,6 +433,39 @@ class Platform263Gateway(
     )
   }
 
+  override fun watchExtensionPoints(names: List<String>): ExtensionWatch {
+    val parent = Disposer.newDisposable("Monet extension watch")
+    val changed: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    try {
+      for (name in names.distinct()) {
+        val onChange = Runnable { changed += name }
+        val appPoint = ApplicationManager.getApplication().extensionArea.getExtensionPointIfRegistered<Any>(name)
+        if (appPoint != null) {
+          appPoint.addChangeListener(onChange, parent)
+          continue
+        }
+        // Project-level: a dynamic load registers the extension in the default project and in every open project.
+        val projectManager = ProjectManager.getInstance()
+        for (project in (listOf(projectManager.defaultProject) + projectManager.openProjects).distinct()) {
+          if (project.isDisposed) continue
+          project.extensionArea.getExtensionPointIfRegistered<Any>(name)?.addChangeListener(onChange, parent)
+        }
+      }
+    }
+    catch (e: Throwable) {
+      Disposer.dispose(parent)
+      throw e
+    }
+    val closed = AtomicBoolean(false)
+    return object : ExtensionWatch {
+      override fun unchanged(): List<String> = names.distinct().filter { it !in changed }
+
+      override fun close() {
+        if (closed.compareAndSet(false, true)) Disposer.dispose(parent)
+      }
+    }
+  }
+
   override fun errorsOf(pluginId: String, since: Instant): List<AttributedError> = errors.loadErrorsOf(pluginId, since.toEpochMilli())
 
   /**
@@ -633,7 +669,6 @@ class Platform263Gateway(
       version = version ?: "",
       name = name ?: "",
       path = pluginPath,
-      extensionNames = extensions.keys.sorted(),
     )
 
   companion object {

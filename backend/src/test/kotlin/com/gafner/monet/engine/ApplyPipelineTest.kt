@@ -361,9 +361,11 @@ class ApplyPipelineTest {
     apply()
     val marks = ArrayList<String?>()
     gw.onUninstall = { marks += applied.inFlight().singleOrNull()?.second?.parent?.fileName?.toString() }
-    gw.nextLoadMissesExtensions = true
+    // The watch the pipeline opens around the load reports the tool window point as never changed.
+    gw.neverRegistered += "com.intellij.toolWindow"
     val r = apply("h2")
-    assertEquals(Outcome.LOAD_FAILED, r.outcome); assertContains(r.message, "extensions are not registered"); assertEquals(true, r.oldVersionBack)
+    assertEquals(Outcome.LOAD_FAILED, r.outcome); assertEquals(true, r.oldVersionBack)
+    assertContains(r.message, "its extensions are not registered: com.intellij.toolWindow")
     // The swap's uninstall of h1 under h2's mark; the rollback's uninstall of the failed h2 already under h1's.
     assertEquals(listOf(hashes["h2"], hashes["h1"]), marks); assertTrue(applied.inFlight().isEmpty())
     assertEquals(listOf("install", "uninstall", "install", "uninstall", "install"), gw.swapCalls)
@@ -392,6 +394,15 @@ class ApplyPipelineTest {
     assertTrue(Files.isRegularFile(copies.single()), "the staged copy's source ${copies.single()} must exist")
     assertEquals(hashes["h3"], copies.single().parent.fileName.toString())
     assertTrue(gw.calls.indexOf("unstage:${id.pluginId}") < gw.calls.indexOf("stageForRestart:${id.pluginId}"))
+  }
+
+  /** Spec item 12: the extension watch opened around the load is closed even when the install itself throws. */
+  @Test fun testWatchIsClosedWhenTheInstallThrows() {
+    gw.onInstall = { throw IOException("disk full") }
+    val r = apply()
+    assertEquals(Outcome.LOAD_FAILED, r.outcome, r.toString()); assertContains(r.message, "the install failed: disk full")
+    assertEquals(listOf(listOf("com.intellij.toolWindow")), gw.watches.map { it.names })
+    assertTrue(gw.watches.single().closed)
   }
 
   /** Final review I1: a failed unstage stages nothing new, so the build an earlier copy names keeps its pending mark. */

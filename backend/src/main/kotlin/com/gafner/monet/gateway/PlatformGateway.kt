@@ -140,6 +140,14 @@ interface PlatformGateway {
   fun extensionPoint(qualifiedName: String): ExtensionPointInfo?
 
   /**
+   * Starts listening for changes on the extension points [names] (spec item 12): with the public `ExtensionPoint.addChangeListener`
+   * on the application-level point when one is registered, otherwise on the point in the default project and in every open project
+   * that has it. Any change marks the name as changed; a name without a point never changes. No extension instance is created.
+   * The caller opens it right before a load and closes it (in a `finally`) once it has read [ExtensionWatch.unchanged].
+   */
+  fun watchExtensionPoints(names: List<String>): ExtensionWatch
+
+  /**
    * The load errors of [pluginId] logged at or after [since]: the error-level records with a throwable that the IDE attributes to
    * it (`PluginUtil.findPluginId`), as Monet's log tap kept them since the engine started (errors logged before, such as those of
    * the IDE's loads at startup, are not reported).
@@ -207,8 +215,17 @@ data class ExtensionPointInfo(val name: String, val dynamic: Boolean)
 @Serializable
 data class AttributedError(val timeMillis: Long, val message: String, val stack: String)
 
-/** What the engine needs to know of one plugin. [extensionNames] are the qualified extension point names it contributes to. */
-data class PluginInfo(val id: String, val version: String, val name: String, val path: Path, val extensionNames: List<String>)
+/** What the engine needs to know of one plugin. */
+data class PluginInfo(val id: String, val version: String, val name: String, val path: Path)
+
+/** Listeners on some extension points, from [PlatformGateway.watchExtensionPoints]. */
+interface ExtensionWatch : AutoCloseable {
+  /** The watched names, in the given order, whose point never changed since the watch opened (also those that have no point). */
+  fun unchanged(): List<String>
+
+  /** Removes every listener. Idempotent. */
+  override fun close()
+}
 
 enum class UninstallResult { UNINSTALLED, NEEDS_RESTART, NOT_INSTALLED }
 

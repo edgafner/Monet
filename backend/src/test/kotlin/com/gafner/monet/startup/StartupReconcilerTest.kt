@@ -222,7 +222,7 @@ class StartupReconcilerTest {
 
   @Test fun unknownPrefixedPluginIsReportedNotLoaded() {
     val stray = "com.gafner.monet.c.0123456789ab"
-    gw.extraInstalled += PluginInfo(stray, "1", "Customization: Stray", tmp.resolve("plugins/monet-0123456789ab.jar"), emptyList())
+    gw.extraInstalled += PluginInfo(stray, "1", "Customization: Stray", tmp.resolve("plugins/monet-0123456789ab.jar"))
 
     val fresh = gw.restartedGateway()
     val r = reconcile(fresh).single { it.id == stray }

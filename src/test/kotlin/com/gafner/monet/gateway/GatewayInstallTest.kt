@@ -47,7 +47,6 @@ class GatewayInstallTest : MonetLightTestCase() {
     val info = gw.readDescriptor(v1)!!
     assertEquals(ID, info.id)
     assertEquals("1", info.version)
-    assertContains(info.extensionNames, "com.intellij.notificationGroup")
   }
 
   fun testInstallsAndLoadsFreshJar() {

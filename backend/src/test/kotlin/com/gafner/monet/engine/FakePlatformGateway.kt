@@ -4,6 +4,7 @@ import com.gafner.monet.descriptor.COMPOSE_MODULES
 import com.gafner.monet.gateway.AttributedError
 import com.gafner.monet.gateway.ClasspathResult
 import com.gafner.monet.gateway.ExtensionPointInfo
+import com.gafner.monet.gateway.ExtensionWatch
 import com.gafner.monet.gateway.InstallResult
 import com.gafner.monet.gateway.PlatformGateway
 import com.gafner.monet.gateway.PluginInfo
@@ -64,8 +65,30 @@ class FakePlatformGateway(private val pluginsDir: Path, private val log: Mutable
   var nextInstallErrors: List<AttributedError> = emptyList()
   /** Backs [isDisabled]. A disabled id not loaded is only copied in by [installAndLoad], which answers Disabled (as 263 does). */
   val disabledIds: MutableSet<String> = HashSet()
-  /** When true, the next load that succeeds registers none of its extensions (so the pipeline's verify fails); used once. */
+  /**
+   * When true, the next load that succeeds registers none of its extensions: no open [watches] sees a change (so the pipeline's
+   * verify fails); used once.
+   */
   var nextLoadMissesExtensions: Boolean = false
+  /** Extension point names no load ever changes: every [watches] entry keeps them in [ExtensionWatch.unchanged]. */
+  val neverRegistered: MutableSet<String> = HashSet()
+
+  /** Every watch [watchExtensionPoints] opened, in order. */
+  val watches: List<FakeWatch> get() = _watches
+  private val _watches = ArrayList<FakeWatch>()
+
+  /** A watch on [names]; a successful load marks the extension names its descriptor declares as changed while it is open. */
+  class FakeWatch(val names: List<String>) : ExtensionWatch {
+    val changed: MutableSet<String> = LinkedHashSet()
+    var closed: Boolean = false
+      private set
+
+    override fun unchanged(): List<String> = names.distinct().filter { it !in changed }
+
+    override fun close() {
+      closed = true
+    }
+  }
   /** Runs when [preflight] starts; may throw. */
   var onPreflight: () -> Unit = {}
   /** Runs when [installAndLoad] starts, before the copy; may throw. */
@@ -175,7 +198,11 @@ class FakePlatformGateway(private val pluginsDir: Path, private val log: Mutable
     val installed = copyIn(jar, info.id)
     val missing = nextLoadMissesExtensions
     nextLoadMissesExtensions = false
-    loadedPlugins[info.id] = info.copy(path = installed, extensionNames = if (missing) emptyList() else info.extensionNames)
+    if (!missing) {
+      val registered = extensionNamesOf(jar) - neverRegistered
+      for (watch in _watches) if (!watch.closed) watch.changed += registered
+    }
+    loadedPlugins[info.id] = info.copy(path = installed)
     loaders[info.id] = URLClassLoader(arrayOf(installed.toUri().toURL()), null)
     return InstallResult.Loaded
   }
@@ -263,6 +290,11 @@ class FakePlatformGateway(private val pluginsDir: Path, private val log: Mutable
     return extensionPoints[qualifiedName]
   }
 
+  override fun watchExtensionPoints(names: List<String>): ExtensionWatch {
+    record("watchExtensionPoints", names.joinToString(","))
+    return FakeWatch(names).also { _watches += it }
+  }
+
   override fun errorsOf(pluginId: String, since: Instant): List<AttributedError> {
     record("errorsOf", pluginId)
     return errors[pluginId].orEmpty()
@@ -307,18 +339,17 @@ class FakePlatformGateway(private val pluginsDir: Path, private val log: Mutable
 
   private fun idOf(jar: Path): String = parse(jar)?.id ?: "?"
 
-  /** The jar's real `META-INF/plugin.xml`: id, version, name and the qualified names of the extensions it registers. */
+  /** The jar's real `META-INF/plugin.xml`: id, version and name. */
   private fun parse(jar: Path): PluginInfo? {
-    if (!Files.isRegularFile(jar)) return null
-    val bytes = try {
-      ZipFile(jar.toFile()).use { zip -> zip.getEntry("META-INF/plugin.xml")?.let { e -> zip.getInputStream(e).use { it.readBytes() } } }
-    }
-    catch (_: java.io.IOException) {
-      null
-    } ?: return null
-    val root = DocumentBuilderFactory.newDefaultInstance().newDocumentBuilder().parse(ByteArrayInputStream(bytes)).documentElement
+    val root = descriptorRoot(jar) ?: return null
     fun text(tag: String) = root.getElementsByTagName(tag).item(0)?.textContent?.trim().orEmpty()
-    val extensions = ArrayList<String>()
+    return PluginInfo(text("id"), text("version"), text("name"), jar)
+  }
+
+  /** The qualified names of the extensions the jar's `META-INF/plugin.xml` registers. */
+  private fun extensionNamesOf(jar: Path): Set<String> {
+    val root = descriptorRoot(jar) ?: return emptySet()
+    val extensions = LinkedHashSet<String>()
     val blocks = root.getElementsByTagName("extensions")
     for (i in 0 until blocks.length) {
       val block = blocks.item(i) as Element
@@ -329,6 +360,17 @@ class FakePlatformGateway(private val pluginsDir: Path, private val log: Mutable
         c = c.nextSibling
       }
     }
-    return PluginInfo(text("id"), text("version"), text("name"), jar, extensions.distinct().sorted())
+    return extensions
+  }
+
+  private fun descriptorRoot(jar: Path): Element? {
+    if (!Files.isRegularFile(jar)) return null
+    val bytes = try {
+      ZipFile(jar.toFile()).use { zip -> zip.getEntry("META-INF/plugin.xml")?.let { e -> zip.getInputStream(e).use { it.readBytes() } } }
+    }
+    catch (_: java.io.IOException) {
+      null
+    } ?: return null
+    return DocumentBuilderFactory.newDefaultInstance().newDocumentBuilder().parse(ByteArrayInputStream(bytes)).documentElement
   }
 }
