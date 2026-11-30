@@ -1,13 +1,26 @@
-# Tier b: the IDE Starter UI tests (uiTest, then uiTestRustRover) on a GitHub-hosted Linux runner under Xvfb.
+# Tier b: the IDE Starter UI tests (uiTest, then uiTestRustRover) on the family's self-hosted Linux runner
+# `[ self-hosted, Linux, X64 ]` (the machine JirAI's and AZD's run-ui-tests-linux.yml use), since 2026-11-30 (owner's call;
+# it replaced the GitHub-hosted ubuntu-latest + xvfb-run job of 2026-11-29).
 #
-# 🔴 Monet is a PUBLIC repository: only GitHub-hosted runners, and no secret other than GITHUB_TOKEN. A fork PR with the
-# `ready` label runs this workflow too, on a hosted machine that gets no repository secret.
+# 🔴 Monet is a PUBLIC repository, and this runner is a shared machine of the edgafner organization. Read before changing
+# the triggers or the runner (GBrowser's run-ui-tests.yml has the same rules):
+# - For `pull_request` the workflow file is taken from the PR itself, so the gate's `if:` cannot keep a fork PR off the
+#   runner on its own; the repo setting "Require approval for all external contributors" (Settings, Actions, General) is
+#   what does. Keep it on. The `if:` keeps fork PRs off as long as the fork does not edit this file.
+# - Job logs and artifacts are world-readable: print nothing about the machine beyond the display check.
+# - The org runner group must allow this repository, and "Allow public repositories" once Monet is public; otherwise the
+#   job waits for a runner and never starts.
 #
-# Scope: a PR runs it only while it carries the `ready` label (adding the label starts a run without a new push); a manual
-# run (workflow_dispatch) always runs it. The gate expression is JirAI's (run-ui-tests-linux.yml) without its cancel handling.
+# Scope: a PR from a branch of THIS repository runs it only while it carries the `ready` label (adding the label starts a
+# run without a new push); a manual run (workflow_dispatch) always runs it.
+#
+# The display is the runner HOST's (Xvfb on :99, exported as DISPLAY in ~/actions-runner/.env): no xvfb-run here, and no
+# step may pin DISPLAY. The check below is JirAI's (.github/actions/ui-test-job-setup).
 #
 # 🔴 Never put the path component `ide-tests` on a command line here: Starter's KillOutdatedProcesses SIGTERMs every process
-# with it in its arguments (build.gradle.kts, the uiTest comment). Starter writes under out/ at the repository root.
+# with it in its arguments (build.gradle.kts, the uiTest comment). Starter writes under out/ at the repository root, which
+# checkout cleans, so every run downloads IntelliJ IDEA and RustRover again (JirAI keeps them in $RUNNER_TOOL_CACHE
+# through an IDE_CACHE_DIR hook in its test code; Monet has none yet).
 # The macOS-only quarantine step in MonetStarterSupport returns at once on Linux.
 
 name: Run UI Tests
@@ -25,10 +38,6 @@ concurrency:
 permissions:
   contents: read
 
-env:
-  GDK_BACKEND: x11
-  _JAVA_AWT_WM_NONREPARENTING: "1"
-
 jobs:
 
   gate:
@@ -36,27 +45,25 @@ jobs:
     if: >-
       github.actor != 'dependabot[bot]' &&
       (github.event_name == 'workflow_dispatch' ||
-       (contains(github.event.pull_request.labels.*.name, 'ready') &&
+       (github.event.pull_request.head.repo.full_name == github.repository &&
+        contains(github.event.pull_request.labels.*.name, 'ready') &&
         (github.event.action != 'labeled' || github.event.label.name == 'ready')))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}
     steps:
       - name: Decide
-        run: echo "::notice title=UI tests::$GITHUB_EVENT_NAME run of tier b (uiTest, uiTestRustRover) on Linux."
+        run: echo "::notice title=UI tests::$GITHUB_EVENT_NAME run of tier b (uiTest, uiTestRustRover) on the self-hosted Linux runner."
 
   testUI:
-    name: Test Monet UI on Linux
+    name: Test Monet UI on Linux (self-hosted)
     needs: gate
-    runs-on: ubuntu-latest
+    runs-on: [ self-hosted, Linux, X64 ]
     timeout-minutes: 120
+    env:
+      GDK_BACKEND: x11
+      _JAVA_AWT_WM_NONREPARENTING: "1"
     steps:
-
-      - name: Maximize Build Space
-        uses: jlumbroso/free-disk-space@v2.0.0
-        with:
-          tool-cache: false
-          large-packages: false
 
       - name: Fetch Sources
         uses: actions/checkout@v7
@@ -67,16 +74,41 @@ jobs:
           distribution: zulu
           java-version: 25
 
+      # The runner keeps its own Gradle User Home, so the Actions cache would only add upload and download time.
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v6
         with:
-          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+          cache-disabled: true
 
-      - name: Install Xvfb
-        run: command -v xvfb-run || (sudo apt-get update && sudo apt-get install -y xvfb)
+      # :0 is GNOME's XWayland, where Robot clicks are silently dropped, so it is rejected by name. The cleared variables
+      # would route JBR Robot clicks through the GNOME RemoteDesktop portal.
+      - name: Check the display environment
+        run: |
+          {
+            echo "WAYLAND_DISPLAY="
+            echo "DBUS_SESSION_BUS_ADDRESS="
+            echo "XDG_SESSION_TYPE=x11"
+          } >> "$GITHUB_ENV"
+          if [ -z "$DISPLAY" ]; then
+            echo "::error::DISPLAY is not set. Check DISPLAY=:99 in ~/actions-runner/.env, then restart the runner - it reads .env only at startup."
+            exit 1
+          fi
+          if [ "$DISPLAY" = ":0" ]; then
+            echo "::error::DISPLAY is :0, the desktop's XWayland, where Robot clicks are dropped. Restart the runner so it picks up DISPLAY=:99 from ~/actions-runner/.env."
+            exit 1
+          fi
+          if ! command -v xdpyinfo > /dev/null 2>&1; then
+            echo "::error::xdpyinfo not found. Install x11-utils on the runner."
+            exit 1
+          fi
+          if ! xdpyinfo > /dev/null 2>&1; then
+            echo "::error::No X server on $DISPLAY. Run: systemctl --user status xvfb.service"
+            exit 1
+          fi
+          echo "Display OK: $DISPLAY"
 
       - name: Run UI Tests
-        run: xvfb-run -a -s "-screen 0 1920x1080x24" ./gradlew verifyTestCounts -Ptier=b --no-scan
+        run: ./gradlew verifyTestCounts -Ptier=b --no-scan
 
       - name: Collect UI Test Results
         if: ${{ always() }}
@@ -90,3 +122,8 @@ jobs:
             ${{ github.workspace }}/out/**/reports/
           if-no-files-found: warn
           retention-days: 7
+
+      # The machine is shared with the other plugins' jobs: leave no Gradle daemon (or IDE it started) behind.
+      - name: Stop Gradle
+        if: ${{ always() }}
+        run: ./gradlew --stop --no-scan || true
