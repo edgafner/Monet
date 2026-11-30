@@ -82,6 +82,12 @@ listing is live.
    - GBrowser runs one self-hosted macOS UI job on a public repo. Monet can add the same later, triggered only by
      the owner, if the Linux UI tests miss a macOS-only case.
 
+**Changed 2026-11-30 (Jonathan's call):** tier b moved to the family's self-hosted Linux runner `[ self-hosted, Linux, X64 ]`
+(an organization runner, so nothing is registered again). Guards, as in GBrowser: the job runs only for a PR from a branch
+of this repository with `ready`, or a manual run; the repo setting "Require approval for all external contributors" stays
+on; the org runner group must allow Monet (and public repositories once Monet is public). Build, verifier, release and the
+Claude workflows stay on GitHub-hosted runners, because they run for every PR, forks included.
+
 ## The design
 
 - **Version and changelog.**
