@@ -144,11 +144,7 @@ class CustomizationLogTap(
     val name = record.loggerName?.removePrefix("#")?.takeIf { CLASS_NAME.matches(it) } ?: return
     val owner = if (current.isEmpty()) "" else ownerOfName[name] ?: lookUp(name, current)
     if (owner.isEmpty() && !collecting) return
-    val error = AttributedError(
-      record.instant.toEpochMilli(),
-      messageOf(record).take(MAX_TEXT),
-      (record.thrown?.stackTraceToString() ?: "").take(MAX_TEXT),
-    )
+    val error = AttributedError(record.instant.toEpochMilli(), readMessage(record).take(MAX_TEXT), readStack(record.thrown).take(MAX_TEXT))
     if (owner.isNotEmpty()) {
       keep(kept, owner, error)
       return
@@ -194,10 +190,11 @@ class CustomizationLogTap(
     }
   }
 
-  private fun unreadable(time: Long, thrown: Throwable, failure: Throwable): AttributedError {
-    val name = thrown.javaClass.name
-    return AttributedError(time, name, "$name (its text could not be read: ${failure.javaClass.name})")
-  }
+  private fun unreadable(time: Long, thrown: Throwable, failure: Throwable): AttributedError =
+    AttributedError(time, thrown.javaClass.name, unreadableStack(thrown, failure))
+
+  private fun unreadableStack(thrown: Throwable, failure: Throwable): String =
+    "${thrown.javaClass.name} (its text could not be read: ${failure.javaClass.name})"
 
   /**
    * [findPluginId] of [thrown], with logging during the lookup ignored. A handler must not throw: a lookup that fails is "no".
@@ -258,6 +255,36 @@ class CustomizationLogTap(
     catch (e: RuntimeException) {
       if (e is ProcessCanceledException || e is CancellationException) throw e
       false
+    }
+  }
+
+  /**
+   * [messageOf], or the raw message when a parameter's `toString` (often a customization's code) fails: a handler must not throw.
+   */
+  private fun readMessage(record: LogRecord): String =
+    try {
+      messageOf(record)
+    }
+    catch (e: RuntimeException) {
+      if (e is ProcessCanceledException || e is CancellationException) throw e
+      record.message ?: ""
+    }
+    catch (_: LinkageError) {
+      record.message ?: ""
+    }
+
+  /** [thrown]'s stack text, or its class name when its `toString` or `getMessage` (often a customization's code) fails. */
+  private fun readStack(thrown: Throwable?): String {
+    if (thrown == null) return ""
+    return try {
+      thrown.stackTraceToString()
+    }
+    catch (e: RuntimeException) {
+      if (e is ProcessCanceledException || e is CancellationException) throw e
+      unreadableStack(thrown, e)
+    }
+    catch (e: LinkageError) {
+      unreadableStack(thrown, e)
     }
   }
 

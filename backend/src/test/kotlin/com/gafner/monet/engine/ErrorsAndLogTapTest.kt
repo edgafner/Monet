@@ -128,6 +128,31 @@ class ErrorsAndLogTapTest {
     assertTrue(errors.all { IllegalStateException::class.java.name in it.stack }, "$errors")
   }
 
+  /**
+   * Final review T7: a record under an owned logger name whose throwable's `toString` and parameter's `toString` throw (a
+   * customization's code) never makes the handler throw: the raw message and the throwable's class name are kept.
+   */
+  @Test fun testOwnedRecordWhoseTextThrowsIsKeptByItsRawMessageAndClassName() {
+    val thrown = object : RuntimeException("x") {
+      override fun toString(): String = throw IllegalStateException("toString fails")
+    }
+    val parameter = object {
+      override fun toString(): String = throw IllegalStateException("parameter toString fails")
+    }
+    val tap = CustomizationLogTap(findPluginId = { null })
+    tap.addOwner(id, javaClass.classLoader)
+    tap.publish(
+      LogRecord(Level.WARNING, "value {0}").also {
+        it.loggerName = "#" + javaClass.name
+        it.parameters = arrayOf(parameter)
+        it.thrown = thrown
+      },
+    )
+    val kept = tap.recordsOf(id).single()
+    assertEquals("value {0}", kept.message)
+    assertTrue(thrown.javaClass.name in kept.stack, kept.stack)
+  }
+
   /** Review fix 2: a finder that fails to link (a class missing on the log thread) is a "no", as in `definedBy`. */
   @Test fun testFinderThatFailsToLinkIsANo() {
     val tap = CustomizationLogTap(findPluginId = { throw NoClassDefFoundError("com/example/Missing") })
