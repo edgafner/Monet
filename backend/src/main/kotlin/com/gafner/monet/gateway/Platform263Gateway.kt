@@ -81,12 +81,12 @@ class Platform263Gateway(
   /** The customizations' load errors (spec item #9): in the IDE, the engine's log tap. */
   private val errors: LoadErrorSource = LoadErrorSource.NONE,
   /**
-   * The customization plugin ids that the applied store marks as waiting for a restart. Called on each pre-flight, so a mark
-   * that was cleared stops blocking at once.
+   * The customization plugin ids that the applied store marks as waiting for a restart in this IDE process (in the IDE, the
+   * engine's `pendingThisProcess`). Called on each pre-flight, so a mark that was cleared stops blocking at once.
    */
   private val pendingRestart: () -> List<String> = { emptyList() },
 ) : PlatformGateway {
-  // In memory only here; Task 14 persists it through AppliedStore.markPending.
+  // In memory only, so lost when Monet itself reloads: [pendingRestart] (the applied store's pending marks) covers that.
   private val staged = LinkedHashSet<String>()
 
   override fun readDescriptor(jar: Path): PluginInfo? = loadMainDescriptor(jar)?.toInfo()

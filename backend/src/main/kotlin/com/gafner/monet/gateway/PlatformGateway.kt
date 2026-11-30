@@ -112,8 +112,9 @@ interface PlatformGateway {
   /**
    * Whether swapping in [newJar] (and taking out the installed plugin [replacing], if given) can happen now without a restart,
    * and with nothing else changing (spec §6.3 step 3). [RestartNeeded][Preflight.RestartNeeded] when this gateway staged
-   * something or Monet's own applied store marks a customization as waiting for a restart (an earlier instance's staging;
-   * another plugin's pending startup command does not count), when the IDE already wants a restart, or when the
+   * something or Monet's own applied store marks a customization as waiting for a restart in this IDE process (an earlier
+   * instance's staging; a mark of an earlier IDE session, whose restart ran the script, and another plugin's pending startup
+   * command do not count), when the IDE already wants a restart, or when the
    * IDE's own check says the new plugin set cannot be reached live or would load, unload or change any other plugin. Changes
    * nothing. Not on the EDT.
    *

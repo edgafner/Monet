@@ -10,6 +10,7 @@ import com.gafner.monet.engine.Lifecycle
 import com.gafner.monet.engine.Outcome
 import com.gafner.monet.engine.PluginPackager
 import com.gafner.monet.engine.Report
+import com.gafner.monet.engine.pendingThisProcess
 import com.gafner.monet.gateway.PluginInfo
 import com.gafner.monet.gateway.Preflight
 import com.gafner.monet.gateway.UninstallResult
@@ -26,6 +27,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.attribute.FileTime
 import java.security.MessageDigest
 import java.time.Instant
 import kotlin.io.path.ExperimentalPathApi
@@ -544,6 +546,47 @@ class StartupReconcilerTest {
     assertEquals(Outcome.LOADED, reconcile(fresh).of().outcome)
     assertTrue(fresh.installs().isEmpty()); assertTrue(applied.pending().isEmpty())
     assertEquals(hashes["h1"], applied.currentHash(id)); assertTrue(records.get(id)!!.wanted); assertEquals("loaded", records.get(id)!!.reconcileState)
+  }
+
+  /**
+   * Final review I1 (spec item #7): a pending build of the previous IDE session. The IDE ran (and deleted) its startup script at
+   * the restart, so that mark has no pending command left and must not make its own install wait: it loads live at startup, and
+   * nothing makes the rest of the session wait either.
+   */
+  @Test fun pendingBuildOfAnEarlierSessionInstallsLiveAtStartup() {
+    gw.preflight = Preflight.RestartNeeded(emptyList(), "the IDE has a restart pending")
+    assertEquals(Outcome.RESTART_NEEDED, apply("h1").outcome)
+    gw.preflight = Preflight.Clear
+    // This IDE process started an hour after the earlier session wrote the mark.
+    val start = Instant.now()
+    Files.setLastModifiedTime(paths.applied.resolve(id.hash12).resolve("pending"), FileTime.from(start.minusSeconds(3600)))
+
+    val fresh = gw.restartedGateway()
+    fresh.pendingRestart = { pendingThisProcess(applied, start) }
+    val r = reconcile(fresh).of()
+    assertEquals(Outcome.LOADED, r.outcome, r.message)
+    assertTrue(fresh.stagedByUs().isEmpty()); assertTrue(applied.pending().isEmpty())
+    assertEquals(hashes["h1"], applied.currentHash(id)); assertNotNull(fresh.loaded(id.pluginId))
+    // The next apply of this session loads live too.
+    writeSource(id, "h2")
+    assertEquals(Outcome.LOADED, runBlocking { pipelineOn(fresh).apply(id) }.outcome)
+  }
+
+  /**
+   * The control of the test above: a mark written in this IDE process (Monet reloaded itself, the JVM stayed) still waits, since
+   * the IDE's startup script still holds its copy command.
+   */
+  @Test fun pendingBuildOfThisProcessStillWaits() {
+    val start = Instant.now().minusSeconds(60)
+    gw.preflight = Preflight.RestartNeeded(emptyList(), "the IDE has a restart pending")
+    assertEquals(Outcome.RESTART_NEEDED, apply("h1").outcome)
+    gw.preflight = Preflight.Clear
+
+    val reloaded = gw.restartedGateway()
+    reloaded.pendingRestart = { pendingThisProcess(applied, start) }
+    val r = reconcile(reloaded).of()
+    assertEquals(Outcome.RESTART_NEEDED, r.outcome, r.message)
+    assertTrue(reloaded.installs().isEmpty()); assertEquals(1, applied.pending().size)
   }
 
   private companion object {

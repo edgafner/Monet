@@ -36,7 +36,9 @@ import kotlinx.coroutines.cancel
 import java.net.URLClassLoader
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.attribute.FileTime
 import java.nio.file.attribute.PosixFilePermissions
+import java.time.Instant
 import java.util.Collections
 import java.util.EnumSet
 import java.util.function.Consumer
@@ -207,6 +209,36 @@ class EngineEndToEndTest : MonetLightTestCase() {
       assertEquals(applied.pending().single { it.first == id }.second, Path.of(ours.single().source))
       // The other plugin's install is still there.
       assertTrue(StartupActionScriptManager.loadActionScript(script).any { other.fileName.toString() in it.toString() })
+    }
+  }
+
+  /**
+   * Final review I1 (spec item #7), through the engine's own wiring and the real gateway: a pending mark of an earlier IDE session
+   * (older than this process) does not make an apply wait; the same mark written in this process does.
+   */
+  fun testOnlyPendingMarksOfThisProcessMakeAnApplyWait() {
+    run {
+      val id = id("e2e-pending-session")
+      val src = engine.create(id, "E2E pending session", compose = false)
+      val otherId = id("e2e-pending-other")
+      val other = TestPluginJars(tmpHome.resolve("jars")).customization(otherId, "1")
+      val paths = service<MonetPathsService>().paths
+      val store = AppliedStore(paths)
+      val otherSrc = engine.create(otherId, "E2E pending other", compose = false)
+      val otherSnapshot = assertIs<SnapshotResult.Ok>(SnapshotCopier().copy(otherSrc, store.newStagingDir(otherId), otherId)).snapshot
+      store.markPending(otherId, store.commit(otherSnapshot, other))
+      val mark = paths.applied.resolve(otherId.hash12).resolve("pending")
+      Files.setLastModifiedTime(mark, FileTime.from(PROCESS_START.minusSeconds(3600)))
+
+      writeAction(src, "monet.e2e.pending", "One")
+      assertLoaded(awaitDone(engine.submitApply(id)))
+
+      // The same mark, written in this process: the next apply waits for the restart.
+      Files.setLastModifiedTime(mark, FileTime.from(Instant.now()))
+      writeAction(src, "monet.e2e.pending", "Two")
+      val r = awaitDone(engine.submitApply(id))
+      assertEquals(r.toString(), Outcome.RESTART_NEEDED, r.outcome)
+      assertContains(r.message, otherId.pluginId)
     }
   }
 

@@ -45,6 +45,12 @@ class FakePlatformGateway(private val pluginsDir: Path, private val log: Mutable
 
   var reasonCannotLoad: String? = null
   var preflight: Preflight = Preflight.Clear
+  /**
+   * When set, [preflight] first does what the real gateway's first check does (spec item #7): anything [stagedByUs] or named by
+   * this (the engine reads the applied store's pending marks here) makes it RestartNeeded. When null, [preflight] answers
+   * [preflight] alone. Read on each call; a [restartedGateway] does not keep it.
+   */
+  var pendingRestart: (() -> List<String>)? = null
   var preflightDelay: Duration = Duration.ZERO
   /** Returned by every [uninstall] while set (NEEDS_RESTART changes nothing). */
   var uninstallResult: UninstallResult? = null
@@ -279,6 +285,10 @@ class FakePlatformGateway(private val pluginsDir: Path, private val log: Mutable
     onPreflight()
     require(replacing != null || id !in loadedPlugins) { "$id is loaded: pass its plugin id as replacing" }
     delay(preflightDelay)
+    pendingRestart?.let { marks ->
+      val waiting = (stagedByUs() + marks()).distinct()
+      if (waiting.isNotEmpty()) return Preflight.RestartNeeded(waiting, "customizations are already waiting for the next restart: ${waiting.joinToString()}")
+    }
     return preflight
   }
 

@@ -41,6 +41,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import org.jetbrains.annotations.TestOnly
 import java.io.IOException
+import java.lang.management.ManagementFactory
 import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.LinkOption
@@ -53,6 +54,19 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
 private val LOG = logger<CustomizationEngine>()
+
+/** When this IDE process (the JVM) started. A Monet reload keeps the JVM, so every Monet instance of one IDE session sees the same. */
+val PROCESS_START: Instant = Instant.ofEpochMilli(ManagementFactory.getRuntimeMXBean().startTime)
+
+/**
+ * The plugin ids of the customizations waiting for a restart that make a live apply wait too (spec item #7): those whose pending
+ * mark was written in this IDE process ([AppliedStore.pendingSince] [processStart]), by this Monet instance or an earlier one that
+ * the IDE unloaded since. The IDE's startup script still holds their copy commands. A mark of an earlier IDE session does not
+ * count: that session's restart ran (and deleted) the script, so nothing of it is pending any more, and the startup check
+ * installs its build.
+ */
+fun pendingThisProcess(applied: AppliedStore, processStart: Instant = PROCESS_START): List<String> =
+  applied.pendingSince(processStart).map { it.first.pluginId }
 
 /**
  * One row of `customization_list` (spec 6.4) and of the tool window.
@@ -100,7 +114,7 @@ class CustomizationEngine(private val cs: CoroutineScope) : Disposable {
   private val tap = CustomizationLogTap()
 
   // The marks are read live on each pre-flight: the store is built from the current paths, as everywhere else in this class.
-  private val gw = Platform263Gateway(errors = tap, pendingRestart = { AppliedStore(paths()).pending().map { it.first.pluginId } })
+  private val gw = Platform263Gateway(errors = tap, pendingRestart = { pendingThisProcess(AppliedStore(paths())) })
 
   /** The engine's own quiescer. Public for Task 23's negative control and the light tests. */
   val uiQuiescer: PlatformUiQuiescer = PlatformUiQuiescer(gw)
