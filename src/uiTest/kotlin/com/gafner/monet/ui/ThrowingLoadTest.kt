@@ -81,7 +81,8 @@ class ThrowingLoadTest {
       /**
        * Throws when the IDE creates it, which it does while it loads the plugin (to send it `pluginLoaded`). First it keeps the
        * IDE's log thread busy for $SLOW_MS ms (a root handler that waits on one record of its own, then goes away), as a busy IDE
-       * does during a load: the error it throws reaches the error pool only that long after the load returned.
+       * does during a load: the error it throws reaches the root log handlers (Monet's log tap) only that long after the load
+       * returned.
        */
       class Boom : DynamicPluginListener {
         init {

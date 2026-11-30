@@ -383,10 +383,10 @@ class ApplyPipeline(
         }
       }
 
-      // Step 6: install and load. Step 7: verify. The errors are read before anything else changes: 263 attributes an error to a
-      // plugin only while it is loaded (at query time), so after a rollback they could no longer be found. They reach the IDE's
-      // error pool asynchronously (the log thread, then the error appender's coroutine), so the read waits for that path first.
-      // Listeners on the extension points the build declares span the load (spec item 12): verify needs each of them changed.
+      // Step 6: install and load. Step 7: verify. The load errors are read right after the load, from the engine's log tap (spec
+      // item 9), which attributes each error to the plugin id at the moment it is logged. They reach the tap asynchronously (the
+      // platform's log thread), so the read waits for that path first. Listeners on the extension points the build declares
+      // span the load (spec item 12): verify needs each of them changed.
       val loadStart = Instant.now()
       val load: Load
       val loadErrors: List<AttributedError>
