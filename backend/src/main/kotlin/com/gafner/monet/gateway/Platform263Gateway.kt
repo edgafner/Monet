@@ -13,6 +13,7 @@ import com.intellij.ide.plugins.PluginManagerCore
 import com.intellij.ide.plugins.PluginModuleDescriptor
 import com.intellij.ide.plugins.PluginModuleId
 import com.intellij.ide.plugins.PluginXmlPathResolver
+import com.intellij.ide.plugins.RepositoryHelper
 import com.intellij.ide.plugins.ResolvedPluginSet
 import com.intellij.ide.plugins.loadDescriptor
 import com.intellij.ide.startup.StartupActionScriptManager
@@ -540,7 +541,9 @@ class Platform263Gateway(
     requireOursOrCustomization(pluginId)
     if (!PluginUpdateSourceService.isFunctionalitySupported()) return false
     val service = PluginUpdateSourceService.getInstance()
-    service.setPluginUpdateSourceId(PluginId.getId(pluginId), service.createCustomRepositoryPluginUpdateSourceId(UPDATE_HOST))
+    // Our own plugin follows the dorka repository the user configured; a customization has no server (spec "Monet: its own update source").
+    val host = if (pluginId == OWN_PLUGIN_ID) ownUpdateRepository(RepositoryHelper.getCustomPluginRepositoryHosts()) else UPDATE_HOST
+    service.setPluginUpdateSourceId(PluginId.getId(pluginId), service.createCustomRepositoryPluginUpdateSourceId(host))
     return true
   }
 
@@ -721,7 +724,10 @@ class Platform263Gateway(
     private val SETTLE_LIMIT = 1.seconds
     private val SETTLE_POLL = 100.milliseconds
 
-    /** A made-up host nothing serves (spec §6.5, `.invalid` is reserved, RFC 2606): no update is ever found there. */
+    /**
+     * A made-up host nothing serves (spec §6.5, `.invalid` is reserved, RFC 2606): no update is ever found there. Customizations
+     * only; our own plugin takes the configured dorka repository ([ownUpdateRepository]).
+     */
     private const val UPDATE_HOST = "updates.monet.invalid"
 
     /** `PluginInstaller.installAndLoadDynamicPlugin(Path, IdeaPluginDescriptorImpl)`, for [onEdtWithoutOurFrames]. */

@@ -14,6 +14,7 @@ import com.intellij.ide.startup.StartupActionScriptManager
 import com.intellij.openapi.application.PathManager
 import com.intellij.openapi.extensions.PluginId
 import com.intellij.openapi.updateSettings.impl.PluginUpdateSourceService
+import com.intellij.openapi.updateSettings.impl.UpdateSettings
 import com.intellij.openapi.util.registry.Registry
 import com.intellij.platform.buildData.productInfo.ProductInfoLayoutItemKind
 import com.intellij.platform.ide.productInfo.IdeProductInfo
@@ -305,6 +306,51 @@ class GatewayQueryTest : MonetLightTestCase() {
     }
   }
 
+  /** Our own plugin's update source is the dorka repository the user configured (a mirror's path), not the made-up host. */
+  fun testOwnSourceIsTheConfiguredRepository() {
+    Registry.get(UPDATE_SOURCE_FEATURE).setValue(true, testRootDisposable)
+    val hosts = UpdateSettings.getInstance().storedPluginHosts
+    hosts += CONFIGURED_REPOSITORY
+    try {
+      assertTrue(gw.assignUpdateSource(OWN))
+      assertEquals("https://example.test/m/plugins/monet/updatePlugins.xml", updateSourceOf(OWN)) // the IDE trims the query
+    }
+    finally {
+      hosts -= CONFIGURED_REPOSITORY
+      // Erased while the feature is still on (the service ignores the call when it is off).
+      PluginUpdateSourceService.getInstance().erasePluginUpdateSourceId(PluginId.getId(OWN))
+    }
+  }
+
+  fun testOwnSourceFallsBackToDorkag() {
+    Registry.get(UPDATE_SOURCE_FEATURE).setValue(true, testRootDisposable)
+    try {
+      assertTrue(gw.assignUpdateSource(OWN))
+      assertEquals("https://dorkag.com/plugins/monet/updatePlugins.xml", updateSourceOf(OWN))
+    }
+    finally {
+      PluginUpdateSourceService.getInstance().erasePluginUpdateSourceId(PluginId.getId(OWN))
+    }
+  }
+
+  /** A customization keeps the made-up host even when the user configured Monet's repository. */
+  fun testCustomizationSourceStaysTheInvalidHost() {
+    run {
+      Registry.get(UPDATE_SOURCE_FEATURE).setValue(true, testRootDisposable)
+      val hosts = UpdateSettings.getInstance().storedPluginHosts
+      hosts += CONFIGURED_REPOSITORY
+      try {
+        assertEquals(InstallResult.Loaded, gw.installAndLoad(v1))
+        assertTrue(gw.assignUpdateSource(ID))
+        assertEquals("updates.monet.invalid", updateSourceOf(ID))
+      }
+      finally {
+        hosts -= CONFIGURED_REPOSITORY
+        PluginUpdateSourceService.getInstance().erasePluginUpdateSourceId(PluginId.getId(ID))
+      }
+    }
+  }
+
   fun testAvailablePluginsExcludeDisabled() {
     run {
       assertEquals(InstallResult.Loaded, gw.installAndLoad(other))
@@ -349,6 +395,8 @@ class GatewayQueryTest : MonetLightTestCase() {
     val OTHER_CID: CustomizationId = CustomizationId.parse("gateway-query-other")!!
     val OTHER: String = OTHER_CID.pluginId
     val GROUP_ID: String = "monet.test.group.${CID.hash12}"
+    const val OWN = "com.gafner.monet"
+    const val CONFIGURED_REPOSITORY = "https://example.test/m/plugins/monet/updatePlugins.xml?channel=eap"
     const val UPDATE_SOURCE_FEATURE = "platform.enable.plugin.update.source.feature"
   }
 }
