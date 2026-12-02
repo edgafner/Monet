@@ -14,8 +14,6 @@ import com.gafner.monet.store.RecordStore
 import com.gafner.monet.testing.MonetLightTestCase
 import com.gafner.monet.testing.TestPluginJars
 import com.gafner.monet.testing.leakReport
-import com.intellij.diagnostic.LogMessage
-import com.intellij.diagnostic.MessagePool
 import com.intellij.ide.plugins.PluginInstaller
 import com.intellij.ide.plugins.PluginXmlPathResolver
 import com.intellij.ide.plugins.loadDescriptor
@@ -38,10 +36,14 @@ import kotlinx.coroutines.cancel
 import java.net.URLClassLoader
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.attribute.FileTime
 import java.nio.file.attribute.PosixFilePermissions
+import java.time.Instant
 import java.util.Collections
 import java.util.EnumSet
 import java.util.function.Consumer
+import java.util.logging.Level
+import java.util.logging.LogRecord
 import kotlin.io.path.ExperimentalPathApi
 import kotlin.io.path.createDirectories
 import kotlin.io.path.deleteRecursively
@@ -158,23 +160,17 @@ class EngineEndToEndTest : MonetLightTestCase() {
       assertLoaded(awaitDone(engine.submitApply(id)))
 
       // v2's listener throws when the platform instantiates it at load (to send it `pluginLoaded`). The IDE logs that as an
-      // error, which in the IDE goes to its error pool; here the processor does what the IDE's log appender does.
+      // error, which in the IDE reaches the root JUL handlers at SEVERE (the engine's log tap among them); here the processor
+      // does what the IDE's logger does.
       writeAction(src, "monet.e2e.throws", "Say Two", throwingListener = true)
-      try {
-        val report = LoggedErrorProcessor.executeWith(ToErrorPool()).use { awaitDone(engine.submitApply(id)) }
-        assertEquals(report.toString(), Outcome.LOAD_FAILED, report.outcome)
-        assertEquals(true, report.oldVersionBack)
-        assertEquals("Say One", action("monet.e2e.throws")!!.templatePresentation.text)
-        assertTrue(report.loadErrors.toString(), report.loadErrors.any { BOOM in it.stack })
-        // v2 is no longer loaded, so the error pool no longer attributes it: the report's load errors still name it.
-        assertTrue(gw.errorsOf(id.pluginId, java.time.Instant.EPOCH).none { BOOM in it.stack })
-        assertTrue(engine.errors(id).toString(), engine.errors(id).any { BOOM in it.stack })
-        // v2 logged before it threw, during its load: the log tap learned its loader from the IDE's "plugin loaded" and kept it.
-        waitUntil(5.seconds) { engine.errors(id).any { LOAD_TIME_MARKER in it.message } }
-      }
-      finally {
-        MessagePool.getInstance().clearErrors()
-      }
+      val report = LoggedErrorProcessor.executeWith(SevereToRootLogger()).use { awaitDone(engine.submitApply(id)) }
+      assertEquals(report.toString(), Outcome.LOAD_FAILED, report.outcome)
+      assertEquals(true, report.oldVersionBack)
+      assertEquals("Say One", action("monet.e2e.throws")!!.templatePresentation.text)
+      assertTrue(report.loadErrors.toString(), report.loadErrors.any { BOOM in it.stack })
+      assertTrue(engine.errors(id).toString(), engine.errors(id).any { BOOM in it.stack })
+      // v2 logged before it threw, during its load: the log tap learned its loader from the IDE's "plugin loaded" and kept it.
+      waitUntil(5.seconds) { engine.errors(id).any { LOAD_TIME_MARKER in it.message } }
     }
   }
 
@@ -187,13 +183,19 @@ class EngineEndToEndTest : MonetLightTestCase() {
     run {
       val id = id("e2e-restart-twice")
       val src = engine.create(id, "E2E restart twice", compose = false)
-      // Someone else's staged install: every apply now waits for the restart.
+      // Someone else's staged install sits in the script (it must survive our staging and pruning). It no longer makes an
+      // apply wait (spec item #7): Monet's own pending mark of an earlier instance does.
       val otherId = id("e2e-restart-other")
       val other = TestPluginJars(tmpHome.resolve("jars")).customization(otherId, "1")
       PluginInstaller.installAfterRestart(loadDescriptor(other, false, PluginXmlPathResolver.DEFAULT_PATH_RESOLVER)!!, other, null, false)
+      val store = AppliedStore(service<MonetPathsService>().paths)
+      val otherSrc = engine.create(otherId, "E2E restart other", compose = false)
+      val otherSnapshot = assertIs<SnapshotResult.Ok>(SnapshotCopier().copy(otherSrc, store.newStagingDir(otherId), otherId)).snapshot
+      store.markPending(otherId, store.commit(otherSnapshot, other))
 
       writeAction(src, "monet.e2e.restart", "One")
-      assertEquals(Outcome.RESTART_NEEDED, awaitDone(engine.submitApply(id)).outcome)
+      val r1 = awaitDone(engine.submitApply(id))
+      assertEquals(r1.toString(), Outcome.RESTART_NEEDED, r1.outcome)
       writeAction(src, "monet.e2e.restart", "Two")
       assertEquals(Outcome.RESTART_NEEDED, awaitDone(engine.submitApply(id)).outcome)
       val applied = AppliedStore(service<MonetPathsService>().paths)
@@ -207,6 +209,36 @@ class EngineEndToEndTest : MonetLightTestCase() {
       assertEquals(applied.pending().single { it.first == id }.second, Path.of(ours.single().source))
       // The other plugin's install is still there.
       assertTrue(StartupActionScriptManager.loadActionScript(script).any { other.fileName.toString() in it.toString() })
+    }
+  }
+
+  /**
+   * Final review I1 (spec item #7), through the engine's own wiring and the real gateway: a pending mark of an earlier IDE session
+   * (older than this process) does not make an apply wait; the same mark written in this process does.
+   */
+  fun testOnlyPendingMarksOfThisProcessMakeAnApplyWait() {
+    run {
+      val id = id("e2e-pending-session")
+      val src = engine.create(id, "E2E pending session", compose = false)
+      val otherId = id("e2e-pending-other")
+      val other = TestPluginJars(tmpHome.resolve("jars")).customization(otherId, "1")
+      val paths = service<MonetPathsService>().paths
+      val store = AppliedStore(paths)
+      val otherSrc = engine.create(otherId, "E2E pending other", compose = false)
+      val otherSnapshot = assertIs<SnapshotResult.Ok>(SnapshotCopier().copy(otherSrc, store.newStagingDir(otherId), otherId)).snapshot
+      store.markPending(otherId, store.commit(otherSnapshot, other))
+      val mark = paths.applied.resolve(otherId.hash12).resolve("pending")
+      Files.setLastModifiedTime(mark, FileTime.from(PROCESS_START.minusSeconds(3600)))
+
+      writeAction(src, "monet.e2e.pending", "One")
+      assertLoaded(awaitDone(engine.submitApply(id)))
+
+      // The same mark, written in this process: the next apply waits for the restart.
+      Files.setLastModifiedTime(mark, FileTime.from(Instant.now()))
+      writeAction(src, "monet.e2e.pending", "Two")
+      val r = awaitDone(engine.submitApply(id))
+      assertEquals(r.toString(), Outcome.RESTART_NEEDED, r.outcome)
+      assertContains(r.message, otherId.pluginId)
     }
   }
 
@@ -486,14 +518,13 @@ class EngineEndToEndTest : MonetLightTestCase() {
     for ((rel, text) in sources) dir.resolve(rel).also { it.parent.createDirectories() }.writeText(text)
   }
 
-  /** Logs what the IDE's log appender would send to the error pool there, and waits until the pool has it; never rethrows. */
-  private class ToErrorPool : LoggedErrorProcessor() {
+  /**
+   * Logs an error with a throwable on the root JUL logger at SEVERE, as the IDE's logger does there (the engine's log tap sees it
+   * during that call); never rethrows.
+   */
+  private class SevereToRootLogger : LoggedErrorProcessor() {
     override fun processError(category: String, message: String, details: Array<out String>, t: Throwable?): Set<Action> {
-      if (t != null) {
-        val added = MessagePool.getInstance().addErrorMessage(LogMessage(t, message, emptyList()))
-        val deadline = System.nanoTime() + 5_000_000_000L
-        while (!added.isCompleted && System.nanoTime() < deadline) Thread.onSpinWait()
-      }
+      if (t != null) java.util.logging.Logger.getLogger("").log(LogRecord(Level.SEVERE, message).apply { thrown = t })
       return EnumSet.of(Action.LOG)
     }
   }

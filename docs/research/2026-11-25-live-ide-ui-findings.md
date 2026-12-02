@@ -1,5 +1,7 @@
 # Live IDE UI from Claude Code: research findings
 
+> **Note (2026-11-30):** the error pool (`MessagePool`, `DialogAppender`) and the zip-cache eviction (`ZipFilePool`, `dropFromClassLoaderPool`) described in §18 are replaced by the root-logger tap with `PluginUtil.findPluginId` and by a unique jar name per build, see docs/superpowers/specs/2026-11-30-internal-api-reduction-design.md
+
 Date: 2026-11-25
 Goal: a **Claude Code plugin** (not a JetBrains plugin) that lets Claude Code users say
 "create a button…", "create a tool window…" and see that UI appear live in their running JetBrains IDE.

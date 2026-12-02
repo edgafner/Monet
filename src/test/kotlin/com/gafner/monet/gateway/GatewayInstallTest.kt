@@ -9,6 +9,7 @@ import com.intellij.ide.plugins.PluginInstaller
 import com.intellij.ide.plugins.PluginManagerCore
 import com.intellij.ide.plugins.PluginXmlPathResolver
 import com.intellij.ide.plugins.loadDescriptor
+import com.intellij.ide.startup.StartupActionScriptManager
 import com.intellij.openapi.application.EDT
 import com.intellij.openapi.application.PathManager
 import com.intellij.openapi.extensions.PluginId
@@ -24,8 +25,9 @@ import kotlin.test.assertIs
 
 /**
  * The proof spec §11 asks for before anything else is built on §6.1: an INSTALLED customization is replaced live (uninstall v1,
- * install v2 with the same jar file name, v2's code runs), also while a v1 class is still held. v1, v2 and v3 all carry the file
- * name `monet-<hash12>.jar`.
+ * install v2, v2's code runs), also while a v1 class is still held. v1, v2 and v3 all carry the store's file name
+ * `monet-<hash12>.jar`; a live install puts each build in the plugins folder under a name of its own,
+ * `monet-<hash12>-<sha12>.jar` ([Platform263Gateway.installedJarName]).
  */
 class GatewayInstallTest : MonetLightTestCase() {
   private lateinit var jars: TestPluginJars
@@ -46,7 +48,6 @@ class GatewayInstallTest : MonetLightTestCase() {
     val info = gw.readDescriptor(v1)!!
     assertEquals(ID, info.id)
     assertEquals("1", info.version)
-    assertContains(info.extensionNames, "com.intellij.notificationGroup")
   }
 
   fun testInstallsAndLoadsFreshJar() {
@@ -134,7 +135,7 @@ class GatewayInstallTest : MonetLightTestCase() {
       val result = withContext(Dispatchers.EDT) { PluginInstaller.installAndLoadDynamicPlugin(jar, descriptor) }
       val loaded = PluginManagerCore.isLoaded(id)
       val disabled = PluginEnabler.HEADLESS.isDisabled(id)
-      val copied = Files.isRegularFile(PathManager.getPluginsDir().resolve(FRESH.jarName))
+      val copied = gw.installedJar(FRESH.pluginId) != null
       assertEquals("result, loaded, disabled, copied", listOf(false, false, false, true), listOf(result, loaded, disabled, copied))
     }
   }
@@ -177,7 +178,127 @@ class GatewayInstallTest : MonetLightTestCase() {
     }
   }
 
+  /**
+   * Characterization pin: a plugin that is loaded but disabled on disk (pending a restart) still counts as loaded for the gateway's
+   * install/delete checks, though `loaded` hides it. Guards the swap to the public `PluginManagerCore.isLoaded(PluginId)`.
+   */
+  fun testLoadedButDisabledOnDiskStillCountsAsLoaded() {
+    run {
+      assertEquals(InstallResult.Loaded, gw.installAndLoad(v1))
+      val id = PluginId.getId(ID)
+      PluginEnabler.HEADLESS.disableById(setOf(id))
+      try {
+        assertTrue(gw.isDisabled(ID))
+        assertNull(gw.loaded(ID))
+        assertEquals(InstallResult.NeedsRestart("an older version is still loaded"), gw.installAndLoad(v2))
+        assertFalse(gw.deleteUnloadedJar(ID))
+        assertNotNull(gw.installedJar(ID))
+      }
+      finally {
+        PluginEnabler.HEADLESS.enableById(setOf(id))
+      }
+    }
+  }
+
+  fun testLiveInstallUsesTheBuildsOwnFileName() {
+    run {
+      assertEquals(InstallResult.Loaded, gw.installAndLoad(v1))
+      val name = gw.installedJar(ID)!!.fileName.toString()
+      assertEquals(Platform263Gateway.installedJarName(CID.hash12, v1), name)
+      assertFalse(name == CID.jarName)
+    }
+  }
+
+  fun testReplacedBuildGetsANewNameAndOnlyOneJarStays() {
+    run {
+      assertEquals(InstallResult.Loaded, gw.installAndLoad(v1))
+      val first = gw.installedJar(ID)!!.fileName.toString()
+      assertEquals(UninstallResult.UNINSTALLED, gw.uninstall(ID))
+      assertEquals(InstallResult.Loaded, gw.installAndLoad(v2))
+      val second = gw.installedJar(ID)!!.fileName.toString()
+      assertFalse("$first == $second", first == second)
+      assertEquals(listOf(second), jarsOfId())
+      assertEquals("2", gw.classLoaderOf(ID)!!.loadClass("t.V").getMethod("v").invoke(null))
+    }
+  }
+
+  fun testReapplyingTheSameBytesGivesTheSameName() {
+    run {
+      assertEquals(InstallResult.Loaded, gw.installAndLoad(v1))
+      val first = gw.installedJar(ID)!!.fileName.toString()
+      assertEquals(UninstallResult.UNINSTALLED, gw.uninstall(ID))
+      assertEquals(InstallResult.Loaded, gw.installAndLoad(v1))
+      assertEquals(first, gw.installedJar(ID)!!.fileName.toString())
+    }
+  }
+
+  fun testDisabledCopyReplacesAnEarlierJar() {
+    run {
+      DisabledPluginsState.setEnabledState(setOf(PluginId.getId(ID)), false)
+      assertEquals(InstallResult.Disabled, gw.installAndLoad(v1))
+      assertEquals(InstallResult.Disabled, gw.installAndLoad(v2))
+      assertEquals(1, jarsOfId().size)
+      assertContentEquals(v2.readBytes(), gw.installedJar(ID)!!.readBytes())
+    }
+  }
+
+  fun testLegacyNamedJarIsStillHandled() {
+    run {
+      val legacy = PathManager.getPluginsDir().resolve(CID.jarName)
+      Files.createDirectories(legacy.parent)
+      Files.copy(v1, legacy)
+      assertEquals(legacy, gw.installedJar(ID))
+      assertEquals(listOf(ID), gw.installedCustomizations().map { it.id })
+      assertEquals(InstallResult.Loaded, gw.installAndLoad(v2))
+      assertEquals(listOf(Platform263Gateway.installedJarName(CID.hash12, v2)), jarsOfId())
+      assertEquals("2", callV())
+      // A fresh run: nothing loaded, only a legacy-named jar (what a restart-staged install leaves).
+      assertEquals(UninstallResult.UNINSTALLED, gw.uninstall(ID))
+      Files.copy(v1, legacy)
+      assertTrue(gw.deleteUnloadedJar(ID))
+      assertFalse(legacy.exists())
+      assertEquals(emptyList<String>(), jarsOfId())
+    }
+  }
+
+  /** Final review T8: an uninstall the platform did also deletes every other jar of the id left in the plugins folder. */
+  fun testUninstallDeletesEveryJarOfTheId() {
+    run {
+      assertEquals(InstallResult.Loaded, gw.installAndLoad(v1))
+      Files.copy(v2, PathManager.getPluginsDir().resolve(CID.jarName))
+      assertEquals(2, jarsOfId().size)
+      assertEquals(UninstallResult.UNINSTALLED, gw.uninstall(ID))
+      assertEquals(emptyList<String>(), jarsOfId())
+    }
+  }
+
+  /**
+   * Final review T8: a restart-staged replace deletes the installed jar at the next start. When the IDE's descriptor names a path
+   * that is no longer a file (its jar went), the jar in the plugins folder is the one to delete.
+   */
+  fun testStagedReplaceDeletesTheJarThatIsThere() {
+    run {
+      assertEquals(InstallResult.Loaded, gw.installAndLoad(v1))
+      val gone = gw.installedJar(ID)!!
+      Files.delete(gone)
+      val legacy = PathManager.getPluginsDir().resolve(CID.jarName)
+      Files.copy(v1, legacy)
+      gw.stageForRestart(v2, ID)
+      val script = PathManager.getStartupScriptDir().resolve(StartupActionScriptManager.ACTION_SCRIPT_FILE)
+      val commands = StartupActionScriptManager.loadActionScript(script).map { it.toString() }
+      assertTrue(commands.toString(), commands.any { it.startsWith("delete[") && legacy.toString() in it })
+      assertFalse(commands.toString(), commands.any { gone.toString() in it })
+    }
+  }
+
   private fun callV(): String = gw.classLoaderOf(ID)!!.loadClass("t.V").getMethod("v").invoke(null) as String
+
+  /** The file names of every `monet-<hash12>*.jar` of [ID] in the plugins folder, sorted. */
+  private fun jarsOfId(): List<String> {
+    val dir = PathManager.getPluginsDir()
+    if (!Files.isDirectory(dir)) return emptyList()
+    return Files.newDirectoryStream(dir, "monet-${CID.hash12}*.jar").use { s -> s.map { it.fileName.toString() }.sorted() }
+  }
 
   private fun copyIntoPluginsDir(jar: Path) {
     Files.copy(jar, PathManager.getPluginsDir().resolve(jar.fileName))

@@ -79,7 +79,7 @@ fun capErrors(errors: List<AttributedError>): List<AttributedError> {
 }
 
 /** [text] when it fits [MAX_ERROR_TEXT]; otherwise its start and its end around a note of how much was cut, [MAX_ERROR_TEXT] in all. */
-private fun headAndTail(text: String): String {
+internal fun headAndTail(text: String): String {
   if (text.length <= MAX_ERROR_TEXT) return text
   val note = "\n\t... ${text.length - MAX_ERROR_TEXT + CUT_NOTE_ROOM} characters cut ...\n"
   val room = MAX_ERROR_TEXT - CUT_NOTE_ROOM

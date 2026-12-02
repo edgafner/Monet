@@ -1,3 +1,5 @@
+import org.jetbrains.kotlin.gradle.dsl.JvmDefaultMode
+
 dependencies {
     intellijPlatform {
         bundledModule("intellij.platform.kernel.backend")
@@ -35,4 +37,11 @@ tasks.test {
 // half serves exactly the tools the connector registers.
 tasks.processResources {
   from(rootProject.layout.projectDirectory.file("claude-plugin/tools.json")) { into("monet") }
+}
+
+// Java default methods (DynamicPluginListener) are inherited as they are: no generated stub per unimplemented listener method.
+kotlin {
+  compilerOptions {
+    jvmDefault.set(JvmDefaultMode.NO_COMPATIBILITY)
+  }
 }

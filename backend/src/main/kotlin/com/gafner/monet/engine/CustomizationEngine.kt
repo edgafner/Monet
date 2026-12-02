@@ -41,6 +41,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import org.jetbrains.annotations.TestOnly
 import java.io.IOException
+import java.lang.management.ManagementFactory
 import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.LinkOption
@@ -53,6 +54,19 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
 private val LOG = logger<CustomizationEngine>()
+
+/** When this IDE process (the JVM) started. A Monet reload keeps the JVM, so every Monet instance of one IDE session sees the same. */
+val PROCESS_START: Instant = Instant.ofEpochMilli(ManagementFactory.getRuntimeMXBean().startTime)
+
+/**
+ * The plugin ids of the customizations waiting for a restart that make a live apply wait too (spec item #7): those whose pending
+ * mark was written in this IDE process ([AppliedStore.pendingSince] [processStart]), by this Monet instance or an earlier one that
+ * the IDE unloaded since. The IDE's startup script still holds their copy commands. A mark of an earlier IDE session does not
+ * count: that session's restart ran (and deleted) the script, so nothing of it is pending any more, and the startup check
+ * installs its build.
+ */
+fun pendingThisProcess(applied: AppliedStore, processStart: Instant = PROCESS_START): List<String> =
+  applied.pendingSince(processStart).map { it.first.pluginId }
 
 /**
  * One row of `customization_list` (spec 6.4) and of the tool window.
@@ -96,12 +110,15 @@ data class CustomizationView(
  */
 @Service(Service.Level.APP)
 class CustomizationEngine(private val cs: CoroutineScope) : Disposable {
-  private val gw = Platform263Gateway()
+  /** Declared before [gw], which reads the customizations' load errors from it. */
+  private val tap = CustomizationLogTap()
+
+  // The marks are read live on each pre-flight: the store is built from the current paths, as everywhere else in this class.
+  private val gw = Platform263Gateway(errors = tap, pendingRestart = { pendingThisProcess(AppliedStore(paths())) })
 
   /** The engine's own quiescer. Public for Task 23's negative control and the light tests. */
   val uiQuiescer: PlatformUiQuiescer = PlatformUiQuiescer(gw)
 
-  private val tap = CustomizationLogTap()
   private val notifier = LoadNotifier(disable = { submitDisable(it) }, snapshotOf = ::appliedSnapshotOf)
 
   /** Located on first use: the compiler folder is under our plugin's folder, which the plugin set knows once we are loaded. */
@@ -218,16 +235,16 @@ class CustomizationEngine(private val cs: CoroutineScope) : Disposable {
 
   /**
    * What the IDE attributes to [id] since its last load: the load errors of its last job's report (read by the pipeline right
-   * after the load: 263 attributes errors only while a build is loaded, so a rolled-back build's errors are found nowhere else),
-   * the IDE's error pool since the record's `lastLoadedAt`, and the log records of its classes since then; without duplicates
-   * (same time and message), cut to the answer size of [capErrors].
+   * after the load), the load errors the log tap attributed to it since the record's `lastLoadedAt`, and the log records of its
+   * classes since then; without duplicates (same time and message), cut to the answer size of [capErrors]. The tap starts with
+   * the engine, so errors logged before that (those of the IDE's loads at startup) are not reported.
    */
   fun errors(id: CustomizationId): List<AttributedError> {
     val since = records().get(id)?.lastLoadedAt ?: 0L
     val fromReport = queue.lastResult(id)?.second?.loadErrors.orEmpty()
-    val fromPool = gw.errorsOf(id.pluginId, Instant.ofEpochMilli(since))
+    val fromLoads = gw.errorsOf(id.pluginId, Instant.ofEpochMilli(since))
     val tapped = tap.recordsOf(id).filter { it.timeMillis >= since }
-    return capErrors((fromReport + fromPool + tapped).distinctBy { it.timeMillis to it.message })
+    return capErrors((fromReport + fromLoads + tapped).distinctBy { it.timeMillis to it.message })
   }
 
   /** Our own plugin's version, as the IDE's plugin set has it ("unknown" when it does not). */

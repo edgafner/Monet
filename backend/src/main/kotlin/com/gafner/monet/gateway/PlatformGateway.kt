@@ -8,8 +8,8 @@ import java.time.Instant
  * Everything the engine asks of the IDE's plugin machinery, in one place. The implementation for branch 263 is
  * [Platform263Gateway], the only code (with `engine/PlatformUiQuiescer.kt`) that touches `@Internal` platform calls.
  *
- * Plugin ids here are customization ids (`com.gafner.monet.c.` + hash12), never our own plugin's, except in [assignUpdateSource]
- * and [updateSourceOf], which also serve our own plugin (`com.gafner.monet`, spec §6.5).
+ * Plugin ids here are customization ids (`com.gafner.monet.c.` + hash12), never our own plugin's, except in [assignUpdateSource],
+ * which also serves our own plugin (`com.gafner.monet`, spec §6.5).
  */
 interface PlatformGateway {
   /** The descriptor in [jar], read with the IDE's own loader, or null when it cannot be read. */
@@ -49,22 +49,25 @@ interface PlatformGateway {
   suspend fun uninstall(pluginId: String): UninstallResult
 
   /**
-   * Copies [jar] into [pluginsDir] (same file name) and loads it. Never touches the platform while an older version of the same
-   * id is still loaded. Callers put a time limit on it: it waits for the EDT.
+   * Copies [jar] into [pluginsDir] under a file name of that build's own, `monet-<hash12>-<sha12>.jar` (`<sha12>`: the first 12 hex
+   * digits of the SHA-256 of its bytes), and loads it; every earlier jar of the id in [pluginsDir] is deleted first. A changed
+   * build so never shares a path with an earlier one (the IDE's class-loader zip cache keys by path). Never touches the platform
+   * while an older version of the same id is still loaded. Callers put a time limit on it: it waits for the EDT.
    *
    * The platform work itself is not cancellable: once it has started on the EDT it runs to the end even when the caller's
    * coroutine is cancelled or times out. After a timeout or a cancellation, callers re-read [loaded] and [installedJar] instead of
    * assuming nothing changed.
    *
    * @throws IllegalArgumentException when the IDE cannot read the descriptor in [jar], its id is not a customization id, or the
-   *   file name is not `monet-<hash12>.jar` of that id.
+   *   file name is not `monet-<hash12>.jar` of that id (the store's name; the installed copy gets its own).
    */
   suspend fun installAndLoad(jar: Path): InstallResult
 
   /**
    * Asks the IDE to install [jar] at the next start, deleting the installed version of plugin id [replacing] first, if given.
-   * The IDE copies [jar] itself at that start and does not delete it (`deleteSourceFile = false`), so [jar] must still exist then:
-   * pass a file that survives until the next start (the applied store's), never a temporary one.
+   * The IDE copies [jar] itself at that start, under [jar]'s file name, and does not delete it (`deleteSourceFile = false`), so
+   * [jar] must still exist then: pass a file that survives until the next start (the applied store's), never a temporary one.
+   * Such an install so comes back as `monet-<hash12>.jar`, a name every lookup here still accepts.
    */
   fun stageForRestart(jar: Path, replacing: String?)
 
@@ -73,7 +76,8 @@ interface PlatformGateway {
 
   /**
    * Takes back every install that the IDE's startup action script would do at the next start for the customization [pluginId]:
-   * the copy (or unzip) commands whose source or target is its `monet-<hash12>.jar`. Every other command (another plugin's,
+   * the copy (or unzip) commands whose source or target file name is one of its jar names (`monet-<hash12>.jar` or
+   * `monet-<hash12>-<sha12>.jar`). Every other command (another plugin's,
    * or a delete) is left as it is. [pluginId] also leaves [stagedByUs]. Returns whether a command was removed.
    *
    * The script is replaced atomically (a new file beside it, then a move over it): a failed write leaves it exactly as it was,
@@ -84,17 +88,21 @@ interface PlatformGateway {
   fun unstage(pluginId: String): Boolean
 
   /**
-   * Deletes `pluginsDir()/monet-<hash12>.jar` of the customization [pluginId] when no version of it is loaded (also one loaded but
-   * disabled on disk). False, deleting nothing, when it is loaded or there is no such file. Nothing else is touched.
+   * Deletes every jar of the customization [pluginId] in [pluginsDir] (`monet-<hash12>.jar` and `monet-<hash12>-<sha12>.jar`) when
+   * no version of it is loaded (also one loaded but disabled on disk). False, deleting nothing, when it is loaded or there is no
+   * such file. Nothing else is touched.
    */
   fun deleteUnloadedJar(pluginId: String): Boolean
 
-  /** `pluginsDir()/monet-<hash12>.jar` for [pluginId] if that file exists, loaded or not. */
+  /**
+   * The jar of [pluginId] in [pluginsDir] (`monet-<hash12>.jar` or `monet-<hash12>-<sha12>.jar`) if one exists, loaded or not.
+   * Should there be several, the newest by modification time (with a warning in the log).
+   */
   fun installedJar(pluginId: String): Path?
 
   /**
    * Every customization descriptor (`com.gafner.monet.c.*`) in [pluginsDir], loaded or not. A jar is listed only when its file
-   * name is `monet-<hash12>.jar` of the id its descriptor declares.
+   * name is a jar name (`monet-<hash12>.jar` or `monet-<hash12>-<sha12>.jar`) of the id its descriptor declares.
    */
   fun installedCustomizations(): List<PluginInfo>
 
@@ -104,7 +112,9 @@ interface PlatformGateway {
   /**
    * Whether swapping in [newJar] (and taking out the installed plugin [replacing], if given) can happen now without a restart,
    * and with nothing else changing (spec §6.3 step 3). [RestartNeeded][Preflight.RestartNeeded] when this gateway staged
-   * something, when the IDE's startup script has pending commands (anyone's), when the IDE already wants a restart, or when the
+   * something or Monet's own applied store marks a customization as waiting for a restart in this IDE process (an earlier
+   * instance's staging; a mark of an earlier IDE session, whose restart ran the script, and another plugin's pending startup
+   * command do not count), when the IDE already wants a restart, or when the
    * IDE's own check says the new plugin set cannot be reached live or would load, unload or change any other plugin. Changes
    * nothing. Not on the EDT.
    *
@@ -130,13 +140,25 @@ interface PlatformGateway {
    */
   fun extensionPoint(qualifiedName: String): ExtensionPointInfo?
 
-  /** The errors in the IDE's error pool that the IDE attributes to [pluginId] and that were reported at or after [since]. */
+  /**
+   * Starts listening for changes on the extension points [names] (spec item 12): with the public `ExtensionPoint.addChangeListener`
+   * on the application-level point when one is registered, otherwise on the point in the default project and in every open project
+   * that has it. Any change marks the name as changed; a name without a point never changes. No extension instance is created.
+   * The caller opens it right before a load and closes it (in a `finally`) once it has read [ExtensionWatch.unchanged].
+   */
+  fun watchExtensionPoints(names: List<String>): ExtensionWatch
+
+  /**
+   * The load errors of [pluginId] logged at or after [since]: the error-level records with a throwable that the IDE attributes to
+   * it (`PluginUtil.findPluginId`), as Monet's log tap kept them since the engine started (errors logged before, such as those of
+   * the IDE's loads at startup, are not reported).
+   */
   fun errorsOf(pluginId: String, since: Instant): List<AttributedError>
 
   /**
-   * [errorsOf] once what was logged before this call has reached the error pool. In the IDE an error takes an asynchronous path
-   * there (the platform's log thread, then the error appender's own coroutine, then the pool), so [errorsOf] right after a load
-   * can miss what the load threw. This waits for that path to drain, at most about a second, then reads. Not on the EDT.
+   * [errorsOf] once what was logged before this call has reached the log tap. In the IDE an error takes an asynchronous path
+   * there (the platform's log thread, which hands it to the root handlers), so [errorsOf] right after a load can miss what the
+   * load threw. This waits for that path to drain, at most about a second, then reads. Not on the EDT.
    */
   suspend fun settledErrorsOf(pluginId: String, since: Instant): List<AttributedError>
 
@@ -151,9 +173,6 @@ interface PlatformGateway {
    * plugin without one. False, doing nothing, when the IDE's update-source feature is off.
    */
   fun assignUpdateSource(pluginId: String): Boolean
-
-  /** The update source the IDE has for [pluginId], by its shown name, or null when it has none (or the feature is off). */
-  fun updateSourceOf(pluginId: String): String?
 
   /**
    * Plugin ids (and plugin aliases such as `com.intellij.modules.platform`) a descriptor may depend on: those of plugins that are
@@ -190,18 +209,24 @@ sealed interface Preflight {
 /** [jars] in classpath order (core first); [unresolved] are declared plugin ids and module names the IDE does not have enabled. */
 data class ClasspathResult(val jars: List<Path>, val unresolved: List<String>)
 
-/**
- * One extension point. [beanOrInterface] is its bean class or interface name; [declaredBy] the id of the plugin that declares it
- * (`com.intellij` for the platform).
- */
-data class ExtensionPointInfo(val name: String, val dynamic: Boolean, val beanOrInterface: String, val declaredBy: String)
+/** One extension point: its qualified [name], and whether plugins can add to it and remove from it without a restart ([dynamic]). */
+data class ExtensionPointInfo(val name: String, val dynamic: Boolean)
 
 /** One error the IDE attributes to a plugin. [timeMillis] is epoch millis (Task 19 serializes it); [stack] the full trace text. */
 @Serializable
 data class AttributedError(val timeMillis: Long, val message: String, val stack: String)
 
-/** What the engine needs to know of one plugin. [extensionNames] are the qualified extension point names it contributes to. */
-data class PluginInfo(val id: String, val version: String, val name: String, val path: Path, val extensionNames: List<String>)
+/** What the engine needs to know of one plugin. */
+data class PluginInfo(val id: String, val version: String, val name: String, val path: Path)
+
+/** Listeners on some extension points, from [PlatformGateway.watchExtensionPoints]. */
+interface ExtensionWatch : AutoCloseable {
+  /** The watched names, in the given order, whose point never changed since the watch opened (also those that have no point). */
+  fun unchanged(): List<String>
+
+  /** Removes every listener. Idempotent. */
+  override fun close()
+}
 
 enum class UninstallResult { UNINSTALLED, NEEDS_RESTART, NOT_INSTALLED }
 

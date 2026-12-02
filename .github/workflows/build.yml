@@ -4,7 +4,8 @@
 #   Tier b (IDE Starter UI tests) is run-ui-tests.yml, on a PR with the `ready` label or by hand; tier c is by hand.
 # Releases are release.yml, started by a GitHub release.
 # No secret other than GITHUB_TOKEN may be used here: fork PRs run this workflow.
-# - Run the 'verifyPlugin' task and upload Plugin Verifier reports.
+# - Run the 'checkInternalApiBaseline' task (verifyPlugin, then the internal API usage count against the baseline in gradle.properties)
+#   and upload Plugin Verifier reports.
 #
 # The workflow is triggered on pushes to the 'main' branch and on pull_request events.
 #
@@ -147,9 +148,9 @@ jobs:
         with:
           cache-read-only: ${{ github.ref != 'refs/heads/main' }}
 
-      # Run Verify Plugin task and IntelliJ Plugin Verifier tool
+      # Run Verify Plugin task and IntelliJ Plugin Verifier tool, then fail on more internal API usages than the baseline
       - name: Run Plugin Verification tasks
-        run: ./gradlew verifyPlugin --no-scan
+        run: ./gradlew checkInternalApiBaseline --no-scan
 
       # Collect Plugin Verifier Result
       - name: Collect Plugin Verifier Result

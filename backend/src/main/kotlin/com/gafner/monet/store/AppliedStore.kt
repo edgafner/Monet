@@ -5,6 +5,8 @@ import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
+import java.time.Instant
+import java.time.temporal.ChronoUnit
 import java.util.UUID
 import kotlin.io.path.ExperimentalPathApi
 import kotlin.io.path.deleteRecursively
@@ -115,6 +117,13 @@ class AppliedStore(private val paths: MonetPaths, private val root: Path = paths
 
   fun pending(): List<Pair<CustomizationId, Path>> = listMarks(PENDING)
 
+  /**
+   * The [pending] marks written at or after [since] (by the mark file's last-modified time, which every [markPending] renews).
+   * [since] is compared by its whole second, cut down: a filesystem that keeps whole seconds must never leave out a mark written
+   * just after [since]. A mark whose time cannot be read is listed.
+   */
+  fun pendingSince(since: Instant): List<Pair<CustomizationId, Path>> = listMarks(PENDING, since.truncatedTo(ChronoUnit.SECONDS))
+
   fun clearPending(id: CustomizationId) {
     Files.deleteIfExists(idDir(id).resolve(PENDING))
   }
@@ -192,13 +201,18 @@ class AppliedStore(private val paths: MonetPaths, private val root: Path = paths
     writeMarker(secureIdDir(id).resolve(name), "$id\n$hash")
   }
 
-  /** The marks named [name], with each jar resolved against this store's root. A mark that is not ours or not readable is skipped. */
-  private fun listMarks(name: String): List<Pair<CustomizationId, Path>> {
+  /**
+   * The marks named [name], with each jar resolved against this store's root. A mark that is not ours or not readable is skipped,
+   * and so is one last modified before [since] (when given).
+   */
+  private fun listMarks(name: String, since: Instant? = null): List<Pair<CustomizationId, Path>> {
     if (!Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)) return emptyList()
     val result = ArrayList<Pair<CustomizationId, Path>>()
     Files.newDirectoryStream(root).use { dirs ->
       for (dir in dirs) {
-        val lines = readMarker(dir.resolve(name))?.lines() ?: continue
+        val file = dir.resolve(name)
+        val lines = readMarker(file)?.lines() ?: continue
+        if (since != null && modifiedBefore(file, since)) continue
         val id = lines.getOrNull(0)?.let { CustomizationId.parse(it) } ?: continue
         // The folder name must be the hash of the id inside, else the mark is not ours.
         if (id.hash12 != dir.fileName.toString()) continue
@@ -207,6 +221,13 @@ class AppliedStore(private val paths: MonetPaths, private val root: Path = paths
       }
     }
     return result.sortedBy { it.first.value }
+  }
+
+  private fun modifiedBefore(file: Path, since: Instant): Boolean = try {
+    Files.getLastModifiedTime(file, LinkOption.NOFOLLOW_LINKS).toInstant().isBefore(since)
+  }
+  catch (_: IOException) {
+    false
   }
 
   private fun readMarker(file: Path): String? = try {

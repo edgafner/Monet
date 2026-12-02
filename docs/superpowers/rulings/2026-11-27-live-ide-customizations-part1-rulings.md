@@ -1,5 +1,7 @@
 # Monet part 1: rulings made during execution
 
+> **Note (2026-11-30):** the error pool (`MessagePool`, `DialogAppender`) and the zip-cache eviction (`ZipFilePool`, `dropFromClassLoaderPool`) these rulings refer to are replaced by the log tap and unique jar names, see docs/superpowers/specs/2026-11-30-internal-api-reduction-design.md
+
 The execution ran subagent-driven: one implementer and one reviewer per plan task, then a whole-branch review and one fix wave. Decisions taken without asking Jonathan were written to a working ledger as `Ruling: <what> — <why> — <cost if wrong>`. The ledger was deleted at the end. This file keeps every ruling verbatim, in the order made, so each one can be checked and reversed.
 
 - Plan: `docs/superpowers/plans/2026-11-27-live-ide-customizations-part1.md`
