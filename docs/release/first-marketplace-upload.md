@@ -51,6 +51,8 @@ plugin that already exists on Marketplace. Every step below is Jonathan's; nothi
    plugin, checks that the tag equals `version`, attaches the zip and opens the changelog PR, and opens a PR on
    `edgafner/dorka` that adds the version to `src/main/resources/plugins/monet.json` → merge that PR and publish dorka's
    release draft. There is no `publishPlugin` and no `PUBLISH_TOKEN` any more.
+   - **Pre-releases** open no dorka PR: the zip stays on the GitHub release for manual testing. Promoting the
+     pre-release to a release opens it.
    - **Secret:** the dorka PR needs the `DORKA_PR_TOKEN` secret in `edgafner/Monet`: a fine-grained token for
      `edgafner/dorka` only, with contents and pull requests: write. Without it the step is skipped with a warning.
    - **Dropping an IDE line by hand:** open a dorka PR that deletes that entry from `src/main/resources/plugins/monet.json`,

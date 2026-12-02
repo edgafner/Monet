@@ -188,8 +188,10 @@ dorka gets a new module, `plugins`, that adds routes only, following dorka's mod
    - **Idempotent** *(my call)*. When dorka's `main` already lists that version for that branch, or a PR from branch
      `monet-<version>` is open, it opens nothing. So a pre-release later promoted to a full release, or a re-run, does
      not open a second PR.
-   - **Pre-releases open PRs too** *(my call)*. The EAP line is released as GitHub pre-releases, and the PR is the only
-     way an EAP build reaches users.
+   - ~~**Pre-releases open PRs too** *(my call)*. The EAP line is released as GitHub pre-releases, and the PR is the only
+     way an EAP build reaches users.~~ *(2026-12-02, Jonathan: pre-releases open no dorka PR. A beta for the same IDE
+     line would replace the stable entry. A pre-release stays on GitHub for manual testing; promoting it fires
+     `released`, which opens the PR.)*
    - **Without the secret** the step is skipped with a warning, the same rule `edgafner.github.io` uses for
      `DORKA_UPLOAD_TOKEN`.
    - **Where the logic lives.** The edit is a script under `.github/scripts/` so it can be tested on its own *(my
@@ -296,7 +298,7 @@ README.
 | Question | Answer |
 |---|---|
 | Does the Monet PR also bump dorka's version and changelog? | Yes (Jonathan, option A). See "Monet: releasing", step 3. |
-| Do GitHub pre-releases open dorka PRs? | Yes, and the script is idempotent *(my call)*. |
+| Do GitHub pre-releases open dorka PRs? | ~~Yes~~ No *(2026-12-02, Jonathan)*: only releases do, including a promoted pre-release. The script is idempotent. |
 | How is a patch for a line that is not `main`'s released? | From `release/<YYYY.M>-fixes`; the changelog PR goes to that branch *(my call)*. |
 | What does dorka serve before the first release? | Nothing; the first entry is 2026.3.2 *(my call)*. |
 | Is reading the configured hosts internal API? | No: `RepositoryHelper.getCustomPluginRepositoryHosts()` is public. |
