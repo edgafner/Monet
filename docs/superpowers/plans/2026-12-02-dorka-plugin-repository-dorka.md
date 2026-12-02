@@ -41,7 +41,8 @@ need `DORKA_LOCAL_DOCS_ZIP` (see dorka's CLAUDE.md; the `combine-dependabot` ski
 - Rule from dorka's CLAUDE.md: application-level plugins are installed only in `common()`; `plugins()` only adds
   routes.
 - Neither route appears in the access log.
-- The first shipped `monet.json` has `"lines": []`.
+- The first shipped `monet.json` has `"lines": []`. Tests of the shipped file must not depend on it staying empty:
+  Monet's release PRs change only that file *(fix wave, 2026-12-02)*.
 
 ## Review Focus
 
@@ -95,10 +96,11 @@ private fun json(vararg lines: PluginLine) =
 @Test fun refusesOverlappingRanges() { /* line("263","a", until="271.*") and line("271","b") */ }
 @Test fun refusesZipOutsideMonetReleases() { /* zipUrl "https://example.com/Monet.zip" and "http://github.com/edgafner/Monet/releases/download/x/y.zip" */ }
 @Test fun emptyLinesAreValid() = assertTrue(parsePluginRepository(json()).lines.isEmpty())
-@Test fun shippedFileIsValidAndEmpty() {
+@Test fun shippedFileIsValid() {
   val text = checkNotNull(javaClass.classLoader.getResource(MONET_RESOURCE)).readText()
   val data = parsePluginRepository(text)
-  assertEquals("com.gafner.monet", data.pluginId); assertEquals("Monet", data.name); assertTrue(data.lines.isEmpty())
+  assertEquals("com.gafner.monet", data.pluginId); assertEquals("Monet", data.name)
+  // each zipUrl == "https://github.com/edgafner/Monet/releases/download/<version>/Monet-<version>.zip" for its own version
 }
 @Test fun buildNumberParsing() {
   assertEquals(listOf(263, 7307, 200), BuildNumber.parse("263.7307.200")!!.parts)
@@ -204,7 +206,8 @@ private val data = PluginRepositoryData("com.gafner.monet", "Monet", "desc", lis
 ```
 
 In `BootTest.bootsAllModulesFromApplicationConf` add: `client.get("/plugins/monet/updatePlugins.xml")` → 200 and a
-body whose root is `plugins` with no `plugin` child (the shipped file is empty).
+body whose root is `plugins` with as many `plugin` children as the shipped file has lines (it starts empty; Monet's
+release PRs fill it).
 
 - [ ] **Step 2: Run and see them fail**
 
