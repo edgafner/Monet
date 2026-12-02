@@ -51,6 +51,11 @@ describe('dorka-pr', () => {
     const r = upsertLine(monet([ln('261', '2026.1.0'), ln('262', '2026.2.9'), ln('263', '2026.3.2')]), lineFor('2027.1.0', '271', '271.*'))
     assert.deepEqual(branches(r.text), ['262', '263', '271']); assert.equal(r.dropped, '261'); assert.equal(r.changed, true)
   })
+  test('an incoming line older than three newer ones is not added', () => {
+    const input = monet([ln('263', '2026.3.2'), ln('271', '2027.1.0'), ln('272', '2027.2.0')])
+    const r = upsertLine(input, lineFor('2026.2.10', '262', '262.*'))
+    assert.equal(r.changed, false); assert.equal(r.dropped, '262'); assert.equal(r.text, input)
+  })
   test('sameVersionIsUnchanged', () => {
     const input = monet([ln('262', '2026.2.9'), ln('263', '2026.3.2')])
     const r = upsertLine(input, lineFor('2026.3.2', '263', '263.*'))

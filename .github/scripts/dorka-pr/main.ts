@@ -29,6 +29,7 @@ const line = lineFor(values.version!, values.since!, values.until!)
 const monet = upsertLine(readFileSync(monetPath, 'utf8'), line)
 if (!monet.changed) {
   console.log('changed=false')
+  if (monet.dropped) console.log(`dropped=${monet.dropped}`)
   process.exit(0)
 }
 

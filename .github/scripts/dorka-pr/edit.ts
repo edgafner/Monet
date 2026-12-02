@@ -26,6 +26,8 @@ export function upsertLine(monetJson: string, line: MonetLine): { text: string; 
   const next = [...lines.filter((l) => l.branch !== line.branch), line].sort((a, b) => Number(a.branch) - Number(b.branch))
   let dropped: string | null = null
   if (next.length > MAX_LINES) dropped = next.shift()!.branch
+  // The incoming line is itself the lowest of four: nothing to write, but the caller is told which branch was left out.
+  if (dropped === line.branch) return { text: monetJson, changed: false, dropped }
   data.lines = next
   return { text: JSON.stringify(data, null, 2) + '\n', changed: true, dropped }
 }
