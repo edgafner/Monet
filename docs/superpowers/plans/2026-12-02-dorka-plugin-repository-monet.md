@@ -267,9 +267,32 @@ git commit -m "feat: script that sets a Monet line in dorka's plugin repository"
 - Modify: `.github/workflows/release.yml`
 - Modify: `build.gradle.kts:176-182` (remove the `publishing { }` block and its comment)
 - Modify: `.github/scripts/check-release-tag.sh` (comment line 2: "the version the release builds", not publishPlugin)
+- Modify: `.github/scripts/dorka-pr/edit.ts`, `.github/scripts/dorka-pr/main.ts`, `connector/tests/dorkaPr.spec.ts`,
+  `docs/testing/test-counts.properties` (`a.build/test-results/connector` +4) — *(added 2026-12-02, ruling: the
+  description)*
 
 **Interfaces:**
-- Consumes: Task 2's CLI contract (arguments and `key=value` output).
+- Consumes: Task 2's CLI contract (arguments and `key=value` output). Since Task 2's fix round, `upsertLine` returns
+  `changed: false, dropped: <incoming branch>` when the incoming line is older than three newer ones; the CLI then
+  prints `changed=false` and `dropped=<branch>` and edits nothing.
+- Produces (`edit.ts`), *(ruling 2026-12-02: `monet.json`'s `description` is the built plugin.xml's, as the spec says)*:
+  - `export function descriptionFromPluginXml(pluginXml: string): string` — the text of the one `<description>`
+    element: the inside of a `<![CDATA[…]]>` when present, else the text with the five XML entities unescaped; trimmed.
+    Throws when there is no `<description>`.
+  - `export function setDescription(monetJson: string, description: string): { text: string; changed: boolean }` —
+    unchanged text (byte for byte) when equal.
+  - CLI: new required option `--plugin-xml <path>`. After `upsertLine`: if it reported the incoming branch as
+    dropped, nothing changes (as now). Otherwise `setDescription` runs on its text, and `changed` is true when either
+    changed.
+
+- [ ] **Step 0: The description (TDD).** Add 4 specs to `dorkaPr.spec.ts`: 'description from CDATA' (a plugin.xml
+  with `<description><![CDATA[<p>Hi &amp; <b>x</b></p>]]></description>` → `<p>Hi &amp; <b>x</b></p>`),
+  'description from escaped text' (`<description>&lt;p&gt;A &amp; B&lt;/p&gt;</description>` → `<p>A & B</p>`),
+  'setDescription changes the field' (other fields and lines kept, output ends with "\n"), 'setDescription is
+  unchanged when equal' (text === input). Watch them fail, implement, run `./gradlew connectorTest connectorTypecheck
+  --no-scan`, raise the connector minimum by 4. Re-run the Task 2 dry run with `--plugin-xml
+  build/tmp/patchPluginXml/plugin.xml` (after `./gradlew buildPlugin --no-scan`): `monet.json`'s description is the
+  HTML of the README's plugin description.
 
 - [ ] **Step 1: Rewrite the header comment** of `release.yml`: on a GitHub release (or pre-release) it checks the tag,
   patches the changelog, builds the plugin, uploads the zip to the release, opens the changelog PR on the tag's
@@ -296,8 +319,10 @@ git commit -m "feat: script that sets a Monet line in dorka's plugin repository"
      --console=plain --no-scan | tail -n 1 | cut -f2- -d ' '` form the tag check uses.
   4. `gh release list -R edgafner/dorka --exclude-drafts --limit 100 --json tagName --jq '.[].tagName' > "$RUNNER_TEMP/released.txt"`.
   5. `git clone --depth 1 "https://x-access-token:${DORKA_PR_TOKEN}@github.com/edgafner/dorka.git" "$RUNNER_TEMP/dorka"`.
-  6. Run the CLI with `--today "$(date -u +%Y.%m.%d)"`, capturing its output to `$RUNNER_TEMP/dorka-pr.out` and
-     appending it to `$GITHUB_OUTPUT`; `changed=false` → notice and `exit 0`.
+  6. Run the CLI with `--today "$(date -u +%Y.%m.%d)"` and `--plugin-xml build/tmp/patchPluginXml/plugin.xml`,
+     capturing its output to `$RUNNER_TEMP/dorka-pr.out` and appending it to `$GITHUB_OUTPUT`. `changed=false` with a
+     non-empty `dropped` → `echo "::warning::IDE line $DROPPED is older than the three lines dorka serves; dorka is
+     not changed"` and `exit 0`; `changed=false` otherwise → notice and `exit 0`.
   7. In the clone: branch `monet-$VERSION`, `git add -A`, commit "Monet $VERSION for IDE $BRANCH" as the
      `GitHub Action` user the changelog step uses, push, then
      `gh pr create -R edgafner/dorka --base main --head "monet-$VERSION" --title "Monet $VERSION for IDE $BRANCH"`
@@ -314,6 +339,8 @@ Expected: BUILD SUCCESSFUL (the build script still configures without `publishin
 - [ ] **Step 7: Commit**
 
 ```bash
+git add .github/scripts/dorka-pr connector/tests docs/testing/test-counts.properties
+git commit -m "feat: dorka's Monet description comes from the built plugin.xml"
 git add .github/workflows/release.yml .github/scripts/check-release-tag.sh build.gradle.kts
 git commit -m "ci: release to dorka instead of Marketplace"
 ```
