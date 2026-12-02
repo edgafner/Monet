@@ -1,6 +1,6 @@
 {
   "name": "monet",
-  "version": "2026.3.1",
+  "version": "2026.3.2",
   "description": "Lets Claude Code build small customizations of the IDE and load them live, with no restart. Talks to the Monet plugin in a running IntelliJ IDE.",
   "author": {
     "name": "edgafner"
