@@ -1,6 +1,6 @@
 import { describe, test } from 'node:test'; import assert from 'node:assert/strict'
 import {
-  lineFor, upsertLine, nextDorkaVersion, setGradleVersion, setConfVersion, addChangelogLine,
+  lineFor, upsertLine, nextDorkaVersion, setGradleVersion, setConfVersion, addChangelogLine, descriptionFromPluginXml, setDescription,
 } from '../../.github/scripts/dorka-pr/edit.ts'
 // One `describe` per spec file: node's JUnit reporter writes a <testsuite tests="N"> only for a suite, and the build's check reads that count.
 
@@ -108,5 +108,24 @@ describe('dorka-pr', () => {
   test('missingVersionLineThrows', () => {
     assert.throws(() => setGradleVersion('a=1\n', '2026.12.02'), /dorkaVersion/)
     assert.throws(() => setConfVersion('app {}\n', '2026.12.02'), /dorkaVersion/)
+  })
+  test('description from CDATA', () => {
+    const xml = '<idea-plugin><name>Monet</name><description><![CDATA[<p>Hi &amp; <b>x</b></p>]]></description></idea-plugin>'
+    assert.equal(descriptionFromPluginXml(xml), '<p>Hi &amp; <b>x</b></p>')
+  })
+  test('description from escaped text', () => {
+    assert.equal(descriptionFromPluginXml('<idea-plugin><description>&lt;p&gt;A &amp; B&lt;/p&gt;</description></idea-plugin>'), '<p>A & B</p>')
+    assert.throws(() => descriptionFromPluginXml('<idea-plugin></idea-plugin>'), /description/)
+  })
+  test('setDescription changes the field', () => {
+    const r = setDescription(monet([ln('263', '2026.3.2')]), '<p>New</p>')
+    assert.equal(r.changed, true); assert.ok(r.text.endsWith('\n'))
+    const data = JSON.parse(r.text)
+    assert.equal(data.description, '<p>New</p>'); assert.equal(data.name, 'Monet'); assert.deepEqual(data.lines, [ln('263', '2026.3.2')])
+  })
+  test('setDescription is unchanged when equal', () => {
+    const input = monet([ln('263', '2026.3.2')])
+    const r = setDescription(input, 'AI in the IDE')
+    assert.equal(r.changed, false); assert.equal(r.text, input)
   })
 })

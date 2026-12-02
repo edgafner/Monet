@@ -3,7 +3,7 @@
 import { parseArgs } from 'node:util'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { addChangelogLine, lineFor, nextDorkaVersion, setConfVersion, setGradleVersion, upsertLine } from './edit.ts'
+import { addChangelogLine, descriptionFromPluginXml, lineFor, nextDorkaVersion, setConfVersion, setDescription, setGradleVersion, upsertLine } from './edit.ts'
 
 const { values } = parseArgs({
   options: {
@@ -13,10 +13,11 @@ const { values } = parseArgs({
     until: { type: 'string' },
     today: { type: 'string' },
     released: { type: 'string' },
+    'plugin-xml': { type: 'string' },
   },
   strict: true,
 })
-for (const key of ['dorka', 'version', 'since', 'until', 'today', 'released'] as const) {
+for (const key of ['dorka', 'version', 'since', 'until', 'today', 'released', 'plugin-xml'] as const) {
   if (!values[key]) throw new Error(`missing --${key}`)
 }
 const dorka = values.dorka!
@@ -26,10 +27,17 @@ const confPath = join(dorka, 'src/main/resources/application.conf')
 const changelogPath = join(dorka, 'CHANGELOG.md')
 
 const line = lineFor(values.version!, values.since!, values.until!)
-const monet = upsertLine(readFileSync(monetPath, 'utf8'), line)
+const upserted = upsertLine(readFileSync(monetPath, 'utf8'), line)
+// An incoming line that dorka does not serve is left out whole: the description changes nothing either.
+if (upserted.dropped === line.branch) {
+  console.log('changed=false')
+  console.log(`dropped=${upserted.dropped}`)
+  process.exit(0)
+}
+const described = setDescription(upserted.text, descriptionFromPluginXml(readFileSync(values['plugin-xml']!, 'utf8')))
+const monet = { text: described.text, changed: upserted.changed || described.changed, dropped: upserted.dropped }
 if (!monet.changed) {
   console.log('changed=false')
-  if (monet.dropped) console.log(`dropped=${monet.dropped}`)
   process.exit(0)
 }
 

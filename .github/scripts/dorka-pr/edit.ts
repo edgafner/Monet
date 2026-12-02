@@ -32,6 +32,25 @@ export function upsertLine(monetJson: string, line: MonetLine): { text: string; 
   return { text: JSON.stringify(data, null, 2) + '\n', changed: true, dropped }
 }
 
+// The text of plugin.xml's <description>: the inside of its CDATA block, or the text with the five XML entities unescaped.
+export function descriptionFromPluginXml(pluginXml: string): string {
+  const m = /<description(?:\s[^>]*)?>([\s\S]*?)<\/description>/.exec(pluginXml)
+  if (!m) throw new Error('plugin.xml has no <description>')
+  const body = m[1].trim()
+  const cdata = /^<!\[CDATA\[([\s\S]*)\]\]>$/.exec(body)
+  if (cdata) return cdata[1].trim()
+  const entities: Record<string, string> = { lt: '<', gt: '>', quot: '"', apos: "'", amp: '&' }
+  return body.replace(/&(lt|gt|quot|apos|amp);/g, (_, name: string) => entities[name]).trim()
+}
+
+// Sets monet.json's description; the text is returned byte for byte when it already has this one.
+export function setDescription(monetJson: string, description: string): { text: string; changed: boolean } {
+  const data = JSON.parse(monetJson) as { description?: string }
+  if (data.description === description) return { text: monetJson, changed: false }
+  data.description = description
+  return { text: JSON.stringify(data, null, 2) + '\n', changed: true }
+}
+
 const DATE = /^(\d{4})\.(\d{1,2})\.(\d{1,2})$/
 const pad = (v: string): string => {
   const m = DATE.exec(v.trim())
