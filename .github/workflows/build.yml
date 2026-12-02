@@ -2,11 +2,11 @@
 # - Build the plugin ZIP with the 'buildPlugin' task and upload it as a workflow artifact.
 # - Run the tier a test gate (verifyTestCounts -Ptier=a: root, backend and connector tests) and upload reports on failure.
 #   Tier b (IDE Starter UI tests) is run-ui-tests.yml, on a PR with the `ready` label or by hand; tier c is by hand.
-# - On main, after the jobs above pass, keep a draft GitHub release for the version in gradle.properties (releaseDraft).
-#   Releases are release.yml, started when that draft is published.
 # No secret other than GITHUB_TOKEN may be used here: fork PRs run this workflow.
 # - Run the 'checkInternalApiBaseline' task (verifyPlugin, then the internal API usage count against the baseline in gradle.properties)
 #   and upload Plugin Verifier reports.
+# - On main, after the jobs above pass, keep a draft GitHub release for the version in gradle.properties (releaseDraft).
+#   Releases are release.yml, started when that draft is published.
 #
 # The workflow is triggered on pushes to the 'main' branch and on pull_request events.
 #
@@ -190,8 +190,8 @@ jobs:
         with:
           cache-read-only: true
 
-      # Replace the old drafts with one for this commit. A version that is already released gets no draft: bump the version
-      # to draft the next one.
+      # Replace the old drafts, hand edits included, with one for this commit: edit the notes in CHANGELOG.md, not in the
+      # draft. A version that is already released gets no draft: bump the version to draft the next one.
       - name: Create Release Draft
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -207,14 +207,17 @@ jobs:
             exit 0
           fi
 
-          DRAFTS="$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '.[] | select(.draft == true) | .id')"
-          for id in $DRAFTS; do gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$id"; done
-
           NOTES="$RUNNER_TEMP/release_note.md"
           ./gradlew getChangelog --unreleased --no-header --quiet --console=plain --no-scan --output-file="$NOTES"
           if ! grep -q '[^[:space:]]' "$NOTES"; then
             echo "::warning::CHANGELOG [Unreleased] is empty; the draft has no notes"
           fi
 
-          gh release create "$VERSION" --draft --title "$VERSION" --target "$GITHUB_SHA" --notes-file "$NOTES"
+          # The new draft first, then the old ones go: a failure here leaves the previous draft in place, and a run cancelled
+          # in between leaves one extra draft that the next run removes.
+          NEW_ID="$(gh api -X POST "repos/$GITHUB_REPOSITORY/releases" -f tag_name="$VERSION" -f name="$VERSION" \
+            -f target_commitish="$GITHUB_SHA" -F draft=true -F body=@"$NOTES" --jq .id)"
+          if [ -z "$NEW_ID" ]; then echo "::error::the draft release was not created"; exit 1; fi
+          OLD="$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq ".[] | select(.draft == true and .id != $NEW_ID) | .id")"
+          for id in $OLD; do gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$id"; done
           echo "::notice::draft release $VERSION for $GITHUB_SHA: review it under Releases and publish it as a full release"
