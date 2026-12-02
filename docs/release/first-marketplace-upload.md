@@ -1,5 +1,9 @@
 # Monet 2026.3.1: the first JetBrains Marketplace upload
 
+*(2026-12-02)* Superseded for distribution by `docs/superpowers/specs/2026-11-30-dorka-plugin-repository-design.md`. The
+Marketplace listing is deleted and the IDE plugin is released through dorka's custom plugin repository. This page stays as
+history; for releases, follow step 5 below.
+
 The first version of a plugin is uploaded by hand: `publishPlugin` (and so `release.yml`) can only add versions to a
 plugin that already exists on Marketplace. Every step below is Jonathan's; nothing here runs on its own.
 
@@ -39,6 +43,15 @@ plugin that already exists on Marketplace. Every step below is Jonathan's; nothi
    `git tag 2026.3.1 <that commit> && git push origin 2026.3.1`.
    - Do **not** create a GitHub release for 2026.3.1. A release starts `release.yml`, and its `publishPlugin` would fail,
      because Marketplace already has that version.
-5. **Later releases.** Bump `version` in `gradle.properties` and `version` in `claude-plugin/.claude-plugin/plugin.json`,
+5. **Later releases** *(2026-12-02: they no longer go to Marketplace)*. Bump `version` in `gradle.properties` and `version` in `claude-plugin/.claude-plugin/plugin.json`,
    and add the version's `CHANGELOG.md` section, in a PR. Merge it, then create the GitHub release `<version>` on `main`.
    `release.yml` checks that the tag equals `version`, publishes, attaches the zip and opens the changelog PR.
+
+   *(2026-12-02)* The flow is now: GitHub release → `release.yml` builds the plugin, checks that the tag equals `version`,
+   attaches the zip and opens the changelog PR, and opens a PR on `edgafner/dorka` that adds the version to
+   `src/main/resources/plugins/monet.json` → merge that PR and publish dorka's release draft. There is no `publishPlugin`
+   and no `PUBLISH_TOKEN` any more.
+   - **Secret:** the dorka PR needs the `DORKA_PR_TOKEN` secret in `edgafner/Monet`: a fine-grained token for
+     `edgafner/dorka` only, with contents and pull requests: write. Without it the step is skipped with a warning.
+   - **Dropping an IDE line by hand:** open a dorka PR that deletes that entry from `src/main/resources/plugins/monet.json`,
+     merge it and publish dorka's release draft.

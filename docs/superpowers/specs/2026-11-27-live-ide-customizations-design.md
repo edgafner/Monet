@@ -197,6 +197,10 @@ code inside the IDE (findings §14).
 **B is the path from 2026.3.1 on (2026-11-29).** The IDE plugin goes on JetBrains Marketplace, so the install link
 works, with no restart (`2026-11-29-marketplace-release-and-ci-design.md`).
 
+*(2026-12-02)* The IDE plugin now comes from dorka's custom plugin repository
+(`https://dorkag.com/plugins/monet/updatePlugins.xml`), not from Marketplace. The user adds that repository once and installs
+Monet from the Marketplace tab; see `2026-11-30-dorka-plugin-repository-design.md`.
+
 ---
 
 ## 5. The pieces
@@ -452,6 +456,10 @@ After each load, and for our own plugin at startup, the gateway assigns a custom
 made-up host name **(my call)**, but only when the IDE says the feature is switched on. Nothing serves that host,
 so no updates are ever found. Whether this silences the warning without starting a different one is tested in step
 0b. If it does not hold, the fallback is to leave the warning and document it.
+
+*(2026-12-02)* Our own plugin's update source is now the configured dorka repository (or the canonical
+`https://dorkag.com/plugins/monet/updatePlugins.xml` when none is configured), so its updates are found. Customizations keep
+the made-up invalid host. See `2026-11-30-dorka-plugin-repository-design.md`, "Monet: its own update source".
 
 ### 6.6 Restart and IDE upgrades
 
@@ -763,6 +771,9 @@ Rules:
 and the IDE installs and updates it itself. See `2026-11-29-marketplace-release-and-ci-design.md`. *(Until
 2026-11-29: "local only for now (decided)". The three choices were a public GitHub repo, a private one, and no
 hosting at all.)*
+
+*(2026-12-02)* Superseded: the IDE plugin is released through dorka's custom plugin repository, not Marketplace (the
+Marketplace listing was deleted). See `2026-11-30-dorka-plugin-repository-design.md`.
 
 **For the day the plugin is published** *(superseded for the IDE plugin on 2026-11-29: the IDE installs Marketplace
 plugins itself, so no download, checksum or unpacking code is needed for it)*, these rules had been settled:

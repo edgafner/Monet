@@ -15,9 +15,14 @@ In Claude Code 2.1.328 or newer:
 
 From a shell, the same in one step: `claude plugin install monet --marketplace edgafner/Monet`.
 
-The Monet IDE plugin is installed separately in this version. Once its JetBrains Marketplace listing is approved, install it
-in the IDE from Settings, Plugins, Marketplace: search for "Monet". Until then, build it with `./gradlew buildPlugin --no-scan`
-and use Settings, Plugins, Install Plugin from Disk.
+The Monet IDE plugin is installed separately, from dorkag.com's plugin repository:
+
+1. In the IDE: Settings → Plugins → ⚙ → Manage Plugin Repositories → add
+   `https://dorkag.com/plugins/monet/updatePlugins.xml`.
+2. On the Marketplace tab, search for "Monet" and install it.
+3. Accept the IDE's notice about third-party plugins.
+
+Updates arrive through the IDE's normal plugin updates.
 
 ## What it gives Claude
 
