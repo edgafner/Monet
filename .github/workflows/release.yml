@@ -5,8 +5,8 @@
 # - patches the changelog from the release notes and builds the plugin;
 # - uploads the zip to the release, which is where dorka's monet.json points;
 # - opens the changelog PR on the branch the release was cut from (main, or a release/<YYYY.M>-fixes branch);
-# - opens a PR on edgafner/dorka that sets this release's IDE line (.github/scripts/dorka-pr). It needs the secret
-#   DORKA_PR_TOKEN; without it the step is skipped with a warning.
+# - for a release, not a pre-release, opens a PR on edgafner/dorka that sets its IDE line (.github/scripts/dorka-pr).
+#   It needs the secret DORKA_PR_TOKEN; without it the step is skipped with a warning.
 
 name: Release
 on:
@@ -122,14 +122,18 @@ jobs:
             --label "$LABEL" \
             --head "$BRANCH"
 
+      # The dorka steps run for releases only. A pre-release stays on GitHub for manual testing; promoting it to a release
+      # fires `released`, and that run opens the dorka PR.
       # The connector's script runs on Node
       - name: Setup Node
+        if: ${{ !github.event.release.prerelease }}
         uses: actions/setup-node@v7.1.0
         with:
           node-version: 24
 
       # Read here, without the dorka secret: Gradle build logic and its plugins must not see the token.
       - name: Read IDE Range
+        if: ${{ !github.event.release.prerelease }}
         id: ide_range
         run: |
           SINCE="$(./gradlew properties --property pluginSinceBuild --quiet --console=plain --no-scan | tail -n 1 | cut -f2- -d ' ')"
@@ -139,6 +143,7 @@ jobs:
 
       # Sets this release's IDE line in dorka's plugin repository and opens a PR for it (dorka's release draft is published by hand).
       - name: Open dorka PR
+        if: ${{ !github.event.release.prerelease }}
         env:
           DORKA_PR_TOKEN: ${{ secrets.DORKA_PR_TOKEN }}
           VERSION: ${{ github.event.release.tag_name }}
