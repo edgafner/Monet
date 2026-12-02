@@ -6,6 +6,11 @@ here after his approval. The items marked "my call" were not in what he approved
 **Main spec:** `2026-11-27-live-ide-customizations-design.md`. This document changes one decision in it (see
 "What changes in the main spec").
 
+*(2026-12-02)* Superseded for distribution by `2026-11-30-dorka-plugin-repository-design.md`: the IDE plugin is no longer
+published on JetBrains Marketplace. It is installed and updated from dorka's custom plugin repository, and `release.yml`
+builds the zip, attaches it to the GitHub release and opens a PR on `edgafner/dorka`. What this document says about
+Marketplace, `publishPlugin` and `PUBLISH_TOKEN` is history.
+
 ## Intent
 
 Jonathan wants the end user to install only the Monet Claude Code plugin. One "Install and connect" step then brings

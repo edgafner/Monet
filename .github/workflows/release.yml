@@ -1,9 +1,12 @@
-# Publishes Monet to JetBrains Marketplace when a GitHub release is created (adapted from GBrowser's release.yml).
-# - The release tag must equal gradle.properties `version` (.github/scripts/check-release-tag.sh); nothing is published otherwise.
-# - publishPlugin reads the Marketplace token from the PUBLISH_TOKEN secret. The plugin is not signed.
-# - The version's channel comes from its suffix (build.gradle.kts `publishing`): 2026.3.1 goes to `default`.
-# The FIRST version (2026.3.1) was uploaded by hand and gets a git tag only, never a GitHub release: a release would start this
-# workflow and publishPlugin would fail on a version Marketplace already has (docs/release/first-marketplace-upload.md).
+# Releases Monet when a GitHub release (or pre-release) is created. Monet is no longer on JetBrains Marketplace: IDEs get it
+# from dorka's plugin repository (docs/superpowers/specs/2026-11-30-dorka-plugin-repository-design.md, "Monet: releasing").
+# The workflow:
+# - checks that the release tag equals gradle.properties `version` (.github/scripts/check-release-tag.sh);
+# - patches the changelog from the release notes and builds the plugin;
+# - uploads the zip to the release, which is where dorka's monet.json points;
+# - opens the changelog PR on the branch the release was cut from (main, or a release/<YYYY.M>-fixes branch);
+# - opens a PR on edgafner/dorka that sets this release's IDE line (.github/scripts/dorka-pr). It needs the secret
+#   DORKA_PR_TOKEN; without it the step is skipped with a warning.
 
 name: Release
 on:
@@ -13,7 +16,7 @@ on:
 jobs:
 
   release:
-    name: Publish Plugin
+    name: Release Plugin
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -36,7 +39,7 @@ jobs:
         with:
           cache-read-only: true
 
-      # Before anything is built or published: publishPlugin publishes whatever `version` says, whatever the tag is.
+      # Before anything is built or published: the zip is named after `version`, and dorka's line points at the tag's download.
       - name: Check Release Tag
         env:
           TAG: ${{ github.event.release.tag_name }}
@@ -63,25 +66,41 @@ jobs:
             echo "has_changes=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Publish Plugin
-        env:
-          PUBLISH_TOKEN: ${{ secrets.PUBLISH_TOKEN }}
-        run: ./gradlew publishPlugin --no-scan
+      - name: Build Plugin
+        run: ./gradlew buildPlugin --no-scan
 
       - name: Upload Release Asset
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.event.release.tag_name }}
-        run: gh release upload "$TAG" ./build/distributions/*
+        run: gh release upload "$TAG" ./build/distributions/* --clobber
 
       - name: Create Pull Request
         if: ${{ steps.changelog_changes.outputs.has_changes == 'true' }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ github.event.release.tag_name }}
+          TARGET: ${{ github.event.release.target_commitish }}
         run: |
           BRANCH="changelog-update-$VERSION"
           LABEL="release changelog"
+
+          # A re-run, or a pre-release promoted to a release, finds the PR or the branch of the first run: skip, never push over it.
+          # Assigned on their own lines: a failing gh or git fails the step instead of looking like "nothing exists".
+          EXISTING_PRS="$(gh pr list --head "$BRANCH" --state all --json number --jq length)"
+          EXISTING_BRANCH="$(git ls-remote --heads origin "refs/heads/$BRANCH")"
+          if [ "$EXISTING_PRS" != "0" ] || [ -n "$EXISTING_BRANCH" ]; then
+            echo "::notice::the changelog PR or branch $BRANCH already exists; nothing to do"
+            exit 0
+          fi
+
+          # The changelog PR goes to the branch the release was cut from; a target that is not a branch (a commit) goes to main.
+          if git ls-remote --exit-code --heads origin "$TARGET" > /dev/null; then
+            BASE="$TARGET"
+          else
+            BASE="main"
+            echo "::warning::release target '$TARGET' is not a branch; changelog PR goes to main"
+          fi
 
           git config user.email "action@github.com"
           git config user.name "GitHub Action"
@@ -97,8 +116,122 @@ jobs:
             || true
 
           gh pr create \
-            --base main \
+            --base "$BASE" \
             --title "Changelog update - \`$VERSION\`" \
             --body "Current pull request contains patched \`CHANGELOG.md\` file for the \`$VERSION\` version." \
             --label "$LABEL" \
             --head "$BRANCH"
+
+      # The connector's script runs on Node
+      - name: Setup Node
+        uses: actions/setup-node@v7.1.0
+        with:
+          node-version: 24
+
+      # Read here, without the dorka secret: Gradle build logic and its plugins must not see the token.
+      - name: Read IDE Range
+        id: ide_range
+        run: |
+          SINCE="$(./gradlew properties --property pluginSinceBuild --quiet --console=plain --no-scan | tail -n 1 | cut -f2- -d ' ')"
+          UNTIL="$(./gradlew properties --property pluginUntilBuild --quiet --console=plain --no-scan | tail -n 1 | cut -f2- -d ' ')"
+          echo "since=$SINCE" >> "$GITHUB_OUTPUT"
+          echo "until=$UNTIL" >> "$GITHUB_OUTPUT"
+
+      # Sets this release's IDE line in dorka's plugin repository and opens a PR for it (dorka's release draft is published by hand).
+      - name: Open dorka PR
+        env:
+          DORKA_PR_TOKEN: ${{ secrets.DORKA_PR_TOKEN }}
+          VERSION: ${{ github.event.release.tag_name }}
+          SINCE: ${{ steps.ide_range.outputs.since }}
+          UNTIL: ${{ steps.ide_range.outputs.until }}
+        run: |
+          if [ -z "$DORKA_PR_TOKEN" ]; then
+            echo "::warning::DORKA_PR_TOKEN is not set; dorka is not updated"
+            exit 0
+          fi
+          export GH_TOKEN="$DORKA_PR_TOKEN"
+
+          # Assigned on its own line: a failing gh (token, access, API) fails the step instead of looking like an open PR.
+          OPEN_PRS="$(gh pr list -R edgafner/dorka --head "monet-$VERSION" --state open --json number --jq length)"
+          if [ "$OPEN_PRS" != "0" ]; then
+            echo "::notice::dorka already has an open PR from monet-$VERSION; nothing to do"
+            exit 0
+          fi
+
+          if [ -z "$SINCE" ] || [ -z "$UNTIL" ]; then
+            echo "::error::could not read pluginSinceBuild/pluginUntilBuild from gradle.properties"
+            exit 1
+          fi
+
+          gh release list -R edgafner/dorka --exclude-drafts --limit 100 --json tagName --jq '.[].tagName' > "$RUNNER_TEMP/released.txt"
+
+          # The URL carries the token: it is not echoed, and this step does not run with `set -x`.
+          git clone --quiet --depth 1 "https://x-access-token:${DORKA_PR_TOKEN}@github.com/edgafner/dorka.git" "$RUNNER_TEMP/dorka"
+
+          TODAY="$(date -u +%Y.%m.%d)"
+          node .github/scripts/dorka-pr/main.ts \
+            --dorka "$RUNNER_TEMP/dorka" \
+            --version "$VERSION" \
+            --since "$SINCE" \
+            --until "$UNTIL" \
+            --today "$TODAY" \
+            --released "$RUNNER_TEMP/released.txt" \
+            --plugin-xml build/tmp/patchPluginXml/plugin.xml > "$RUNNER_TEMP/dorka-pr.out"
+          cat "$RUNNER_TEMP/dorka-pr.out" >> "$GITHUB_OUTPUT"
+
+          CHANGED="$(sed -n 's/^changed=//p' "$RUNNER_TEMP/dorka-pr.out")"
+          BRANCH="$(sed -n 's/^branch=//p' "$RUNNER_TEMP/dorka-pr.out")"
+          DORKA_VERSION="$(sed -n 's/^dorka_version=//p' "$RUNNER_TEMP/dorka-pr.out")"
+          DROPPED="$(sed -n 's/^dropped=//p' "$RUNNER_TEMP/dorka-pr.out")"
+
+          if [ "$CHANGED" != "true" ] && [ "$CHANGED" != "false" ]; then
+            echo "::error::the dorka script printed no changed=true/false"
+            exit 1
+          fi
+          if [ "$CHANGED" != "true" ]; then
+            if [ -n "$DROPPED" ]; then
+              echo "::warning::IDE line $DROPPED is older than the three lines dorka serves; dorka is not changed"
+            else
+              echo "::notice::dorka already lists $VERSION for this IDE line; nothing to do"
+            fi
+            exit 0
+          fi
+
+          if [ -z "$BRANCH" ] || [ -z "$DORKA_VERSION" ]; then
+            echo "::error::the dorka script reported a change without branch or dorka_version"
+            exit 1
+          fi
+
+          cd "$RUNNER_TEMP/dorka"
+          git config user.email "action@github.com"
+          git config user.name "GitHub Action"
+          git checkout -b "monet-$VERSION"
+          git add -A
+          git commit -m "Monet $VERSION for IDE $BRANCH"
+
+          # No open PR exists (checked above). A branch that is already on dorka is this workflow's own, left by a half-finished run
+          # or a closed PR: replace it, so the PR can be opened. Assigned on its own line: a failing git fails the step.
+          DORKA_BRANCH="$(git ls-remote --heads origin "refs/heads/monet-$VERSION")"
+          if [ -n "$DORKA_BRANCH" ]; then
+            echo "::notice::dorka already has the branch monet-$VERSION without an open PR; replacing it"
+            git push --quiet --force --set-upstream origin "monet-$VERSION"
+          else
+            git push --quiet --set-upstream origin "monet-$VERSION"
+          fi
+
+          {
+            echo "Sets the IDE line \`$BRANCH\` of Monet's plugin repository to Monet \`$VERSION\` ($SINCE to $UNTIL)."
+            echo
+            echo "- dorka's version becomes \`$DORKA_VERSION\`."
+            if [ -n "$DROPPED" ]; then
+              echo "- The IDE line \`$DROPPED\` is dropped: dorka serves three lines."
+            fi
+            echo
+            echo "Merge, then publish dorka's release draft to make it live."
+          } > "$RUNNER_TEMP/dorka-pr-body.md"
+
+          gh pr create -R edgafner/dorka \
+            --base main \
+            --head "monet-$VERSION" \
+            --title "Monet $VERSION for IDE $BRANCH" \
+            --body-file "$RUNNER_TEMP/dorka-pr-body.md"

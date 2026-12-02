@@ -1,5 +1,5 @@
 #!/bin/sh
-# Fails a release whose tag differs from the version publishPlugin would publish (gradle.properties `version`).
+# Fails a release whose tag differs from the version the release builds (gradle.properties `version`).
 # Usage: check-release-tag.sh <release tag> <version>
 set -eu
 

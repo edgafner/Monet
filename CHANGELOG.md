@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- 📦 The IDE plugin installs and updates from dorkag.com's plugin repository (Settings → Plugins → Manage Plugin Repositories)
+
 ## [2026.3.1] - 2026-11-29
 
 ### Added

@@ -173,15 +173,6 @@ intellijPlatform {
     // Part 1 has no settings page, so there is nothing to index.
     buildSearchableOptions = false
 
-    // release.yml runs publishPlugin with the Marketplace token in PUBLISH_TOKEN. The channel is the version's suffix
-    // (2026.3.2-beta.1 -> beta), or `default` when there is none, as in GBrowser.
-    publishing {
-        token = providers.environmentVariable("PUBLISH_TOKEN")
-        channels = providers.gradleProperty("version").map {
-            listOf(it.substringAfter('-', "").substringBefore('.').ifEmpty { "default" })
-        }
-    }
-
     pluginVerification {
         // Explicit builds only: recommended() and select {} re-resolve on every run and can pick a build that is not published
         // to the IDE download repository (GBrowser's lesson).
@@ -340,6 +331,7 @@ val connectorTest = tasks.register<Exec>("connectorTest") {
     workingDir = connectorDir.asFile
     inputs.dir(connectorDir.dir("tests"))
     inputs.dir(layout.projectDirectory.dir("claude-plugin/hooks"))
+    inputs.dir(layout.projectDirectory.dir(".github/scripts/dorka-pr"))
     inputs.file(connectorDir.file("tsconfig.json"))
     // The specs replay the contract files and check them against tools.json (Task 20).
     inputs.dir(connectorDir.dir("contract"))
@@ -369,6 +361,7 @@ val connectorTypecheck = tasks.register<Exec>("connectorTypecheck") {
     workingDir = connectorDir.asFile
     inputs.dir(connectorDir.dir("tests"))
     inputs.dir(layout.projectDirectory.dir("claude-plugin/hooks"))
+    inputs.dir(layout.projectDirectory.dir(".github/scripts/dorka-pr"))
     inputs.file(connectorDir.file("tsconfig.json"))
     // The mod (register.tsx and its test) is checked against the committed mods API types.
     inputs.dir(layout.projectDirectory.dir("claude-plugin/.claude-plugin/types"))

@@ -18,6 +18,15 @@ after a restart.
   machine, and the IDE asks you to allow that link before anything runs.
 <!-- Plugin description end -->
 
+## Install the IDE plugin
+
+1. In the IDE: Settings → Plugins → ⚙ → Manage Plugin Repositories → add
+   `https://dorkag.com/plugins/monet/updatePlugins.xml`.
+2. On the Marketplace tab, search for "Monet" and install it.
+3. Accept the IDE's notice about third-party plugins.
+
+Updates arrive through the IDE's normal plugin updates. The Claude Code half is installed as described above.
+
 ## About this repository
 Monet lets Claude Code build small customizations of a running IntelliJ IDEA or RustRover 2026.3 (a tool window, an action,
 a status bar widget, a settings page, Compose UI) and load them live, with no restart. Claude writes the Kotlin source and a

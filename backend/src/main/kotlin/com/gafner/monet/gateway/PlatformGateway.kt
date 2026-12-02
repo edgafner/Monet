@@ -169,8 +169,12 @@ interface PlatformGateway {
   fun ownVersion(): String
 
   /**
-   * Gives [pluginId] a custom-repository update source on a host nothing serves (spec §6.5), so the IDE does not warn about a
-   * plugin without one. False, doing nothing, when the IDE's update-source feature is off.
+   * Gives [pluginId] a custom-repository update source, so the IDE does not warn about a plugin without one. A customization gets
+   * a made-up host nothing serves (spec §6.5), so no update is ever found for it. Our own plugin gets the dorka plugin repository
+   * the user configured (the first configured repository whose path ends in `/plugins/monet/updatePlugins.xml`, else the
+   * canonical `https://dorkag.com/plugins/monet/updatePlugins.xml`), because the IDE only offers an update when the plugin's
+   * update source equals a configured repository (spec "Monet: its own update source"). False, doing nothing, when the IDE's
+   * update-source feature is off.
    */
   fun assignUpdateSource(pluginId: String): Boolean
 
