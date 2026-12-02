@@ -73,7 +73,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.event.release.tag_name }}
-        run: gh release upload "$TAG" ./build/distributions/*
+        run: gh release upload "$TAG" ./build/distributions/* --clobber
 
       - name: Create Pull Request
         if: ${{ steps.changelog_changes.outputs.has_changes == 'true' }}
@@ -84,6 +84,15 @@ jobs:
         run: |
           BRANCH="changelog-update-$VERSION"
           LABEL="release changelog"
+
+          # A re-run, or a pre-release promoted to a release, finds the PR or the branch of the first run: skip, never push over it.
+          # Assigned on their own lines: a failing gh or git fails the step instead of looking like "nothing exists".
+          EXISTING_PRS="$(gh pr list --head "$BRANCH" --state all --json number --jq length)"
+          EXISTING_BRANCH="$(git ls-remote --heads origin "refs/heads/$BRANCH")"
+          if [ "$EXISTING_PRS" != "0" ] || [ -n "$EXISTING_BRANCH" ]; then
+            echo "::notice::the changelog PR or branch $BRANCH already exists; nothing to do"
+            exit 0
+          fi
 
           # The changelog PR goes to the branch the release was cut from; a target that is not a branch (a commit) goes to main.
           if git ls-remote --exit-code --heads origin "$TARGET" > /dev/null; then
@@ -119,11 +128,22 @@ jobs:
         with:
           node-version: 24
 
+      # Read here, without the dorka secret: Gradle build logic and its plugins must not see the token.
+      - name: Read IDE Range
+        id: ide_range
+        run: |
+          SINCE="$(./gradlew properties --property pluginSinceBuild --quiet --console=plain --no-scan | tail -n 1 | cut -f2- -d ' ')"
+          UNTIL="$(./gradlew properties --property pluginUntilBuild --quiet --console=plain --no-scan | tail -n 1 | cut -f2- -d ' ')"
+          echo "since=$SINCE" >> "$GITHUB_OUTPUT"
+          echo "until=$UNTIL" >> "$GITHUB_OUTPUT"
+
       # Sets this release's IDE line in dorka's plugin repository and opens a PR for it (dorka's release draft is published by hand).
       - name: Open dorka PR
         env:
           DORKA_PR_TOKEN: ${{ secrets.DORKA_PR_TOKEN }}
           VERSION: ${{ github.event.release.tag_name }}
+          SINCE: ${{ steps.ide_range.outputs.since }}
+          UNTIL: ${{ steps.ide_range.outputs.until }}
         run: |
           if [ -z "$DORKA_PR_TOKEN" ]; then
             echo "::warning::DORKA_PR_TOKEN is not set; dorka is not updated"
@@ -138,8 +158,6 @@ jobs:
             exit 0
           fi
 
-          SINCE="$(./gradlew properties --property pluginSinceBuild --quiet --console=plain --no-scan | tail -n 1 | cut -f2- -d ' ')"
-          UNTIL="$(./gradlew properties --property pluginUntilBuild --quiet --console=plain --no-scan | tail -n 1 | cut -f2- -d ' ')"
           if [ -z "$SINCE" ] || [ -z "$UNTIL" ]; then
             echo "::error::could not read pluginSinceBuild/pluginUntilBuild from gradle.properties"
             exit 1
@@ -190,7 +208,16 @@ jobs:
           git checkout -b "monet-$VERSION"
           git add -A
           git commit -m "Monet $VERSION for IDE $BRANCH"
-          git push --quiet --set-upstream origin "monet-$VERSION"
+
+          # No open PR exists (checked above). A branch that is already on dorka is this workflow's own, left by a half-finished run
+          # or a closed PR: replace it, so the PR can be opened. Assigned on its own line: a failing git fails the step.
+          DORKA_BRANCH="$(git ls-remote --heads origin "refs/heads/monet-$VERSION")"
+          if [ -n "$DORKA_BRANCH" ]; then
+            echo "::notice::dorka already has the branch monet-$VERSION without an open PR; replacing it"
+            git push --quiet --force --set-upstream origin "monet-$VERSION"
+          else
+            git push --quiet --set-upstream origin "monet-$VERSION"
+          fi
 
           {
             echo "Sets the IDE line \`$BRANCH\` of Monet's plugin repository to Monet \`$VERSION\` ($SINCE to $UNTIL)."

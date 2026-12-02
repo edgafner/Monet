@@ -43,15 +43,18 @@ plugin that already exists on Marketplace. Every step below is Jonathan's; nothi
    `git tag 2026.3.1 <that commit> && git push origin 2026.3.1`.
    - Do **not** create a GitHub release for 2026.3.1. A release starts `release.yml`, and its `publishPlugin` would fail,
      because Marketplace already has that version.
-5. **Later releases** *(2026-12-02: they no longer go to Marketplace)*. Bump `version` in `gradle.properties` and `version` in `claude-plugin/.claude-plugin/plugin.json`,
+5. **Later releases.** Bump `version` in `gradle.properties` and `version` in `claude-plugin/.claude-plugin/plugin.json`,
    and add the version's `CHANGELOG.md` section, in a PR. Merge it, then create the GitHub release `<version>` on `main`.
    `release.yml` checks that the tag equals `version`, publishes, attaches the zip and opens the changelog PR.
 
-   *(2026-12-02)* The flow is now: GitHub release → `release.yml` builds the plugin, checks that the tag equals `version`,
-   attaches the zip and opens the changelog PR, and opens a PR on `edgafner/dorka` that adds the version to
-   `src/main/resources/plugins/monet.json` → merge that PR and publish dorka's release draft. There is no `publishPlugin`
-   and no `PUBLISH_TOKEN` any more.
+   *(2026-12-02)* Later releases no longer go to Marketplace. The flow is now: GitHub release → `release.yml` builds the
+   plugin, checks that the tag equals `version`, attaches the zip and opens the changelog PR, and opens a PR on
+   `edgafner/dorka` that adds the version to `src/main/resources/plugins/monet.json` → merge that PR and publish dorka's
+   release draft. There is no `publishPlugin` and no `PUBLISH_TOKEN` any more.
    - **Secret:** the dorka PR needs the `DORKA_PR_TOKEN` secret in `edgafner/Monet`: a fine-grained token for
      `edgafner/dorka` only, with contents and pull requests: write. Without it the step is skipped with a warning.
    - **Dropping an IDE line by hand:** open a dorka PR that deletes that entry from `src/main/resources/plugins/monet.json`,
      merge it and publish dorka's release draft.
+   - **If a release run fails:** fix the cause (for example add `DORKA_PR_TOKEN`), then use "Re-run all jobs" on the release
+     run. Each step skips what already exists: the zip is replaced, an existing changelog PR or branch is left alone, and
+     an open dorka PR is left alone. The same holds when a pre-release is promoted to a release.
