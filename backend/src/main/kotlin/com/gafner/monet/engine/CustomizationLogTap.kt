@@ -1,12 +1,15 @@
 package com.gafner.monet.engine
 
 import com.gafner.monet.gateway.AttributedError
+import com.gafner.monet.gateway.LoadErrorSource
 import com.gafner.monet.store.CustomizationId
+import com.intellij.ide.plugins.PluginUtil
 import com.intellij.openapi.progress.ProcessCanceledException
 import java.lang.ref.WeakReference
 import java.text.MessageFormat
 import java.util.concurrent.ConcurrentHashMap
 import java.util.logging.Handler
+import java.util.logging.Level
 import java.util.logging.LogRecord
 import java.util.logging.Logger
 import kotlin.coroutines.cancellation.CancellationException
@@ -26,10 +29,22 @@ import kotlin.coroutines.cancellation.CancellationException
  * records. Outside a job no unowned record is kept, and a record is dropped before any name check or formatting when there are
  * no owners: the handler sees every record the IDE logs.
  *
+ * It also keeps each customization's load errors ([loadErrorsOf], spec item #9), apart from the records above: a record at
+ * `SEVERE` or above that carries a throwable which [findPluginId] (the IDE's `PluginUtil.findPluginId`, from the throwable's
+ * frames) attributes to a customization's plugin id. Those are kept by plugin id, whether or not owners or a job exist, as
+ * strings only (each cut to [MAX_ERROR_TEXT] characters, keeping its start and its end), the last [KEEP] of each id. Records
+ * logged before [install] (the IDE's own loads at startup) are not seen.
+ *
  * In 263 the platform's `JulLogger` hands records to the root handlers on its own log thread (`AsyncLogKt.log`), in order: a
  * record shows up here shortly after the `warn` call returned, not during it.
  */
-class CustomizationLogTap : Handler() {
+class CustomizationLogTap(
+  /**
+   * The plugin id the IDE attributes a throwable to, or null. A parameter so that unit tests (which have no application) can pass
+   * their own.
+   */
+  private val findPluginId: (Throwable) -> String? = { PluginUtil.getInstance().findPluginId(it)?.idString },
+) : Handler(), LoadErrorSource {
   private class Owner(val id: String, val loader: WeakReference<ClassLoader>)
 
   /** A record nobody owned when it came, by its logger name without `#`. */
@@ -41,6 +56,8 @@ class CustomizationLogTap : Handler() {
   /** Logger name (without `#`) to the customization id that owns its class, or "" for none. */
   private val ownerOfName = ConcurrentHashMap<String, String>()
   private val kept = ConcurrentHashMap<String, ArrayDeque<AttributedError>>()
+  /** The load errors, by plugin id (`com.gafner.monet.c.<hash12>`). */
+  private val loadErrors = ConcurrentHashMap<String, ArrayDeque<AttributedError>>()
   /** Guarded by itself. */
   private val recent = ArrayDeque<Unowned>()
   private val looking = ThreadLocal.withInitial { false }
@@ -58,18 +75,20 @@ class CustomizationLogTap : Handler() {
     owners = emptyList()
     ownerOfName.clear()
     kept.clear()
+    loadErrors.clear()
     synchronized(recent) { recent.clear() }
   }
 
   /**
-   * The class loaders of the customizations that are loaded now, by customization id; the kept records of every id not in
-   * [known] (the customizations this IDE still has) are dropped.
+   * The class loaders of the customizations that are loaded now, by customization id; the kept records and load errors of every
+   * id not in [known] (the customizations this IDE still has) are dropped.
    */
   fun setOwners(loaders: Map<CustomizationId, ClassLoader>, known: Set<CustomizationId>) {
     owners = loaders.map { (id, loader) -> Owner(id.value, WeakReference(loader)) }
     ownerOfName.clear()
     val keep = known.mapTo(HashSet()) { it.value }
     kept.keys.retainAll(keep)
+    loadErrors.keys.retainAll(known.mapTo(HashSet()) { it.pluginId })
   }
 
   /**
@@ -87,7 +106,7 @@ class CustomizationLogTap : Handler() {
       recent.removeAll { it.name in ours }
       taken
     }
-    for (record in moved) keep(id.value, record.error)
+    for (record in moved) keep(kept, id.value, record.error)
   }
 
   /**
@@ -110,8 +129,14 @@ class CustomizationLogTap : Handler() {
     return synchronized(queue) { queue.toList() }
   }
 
+  override fun loadErrorsOf(pluginId: String, sinceMillis: Long): List<AttributedError> {
+    val queue = loadErrors[pluginId] ?: return emptyList()
+    return synchronized(queue) { queue.filter { it.timeMillis >= sinceMillis } }
+  }
+
   override fun publish(record: LogRecord?) {
     if (record == null || looking.get()) return
+    keepIfLoadError(record)
     val current = owners
     val collecting = collectingRecent
     // Nothing could keep it: no name check, no formatting (this runs for every record the IDE logs).
@@ -119,13 +144,9 @@ class CustomizationLogTap : Handler() {
     val name = record.loggerName?.removePrefix("#")?.takeIf { CLASS_NAME.matches(it) } ?: return
     val owner = if (current.isEmpty()) "" else ownerOfName[name] ?: lookUp(name, current)
     if (owner.isEmpty() && !collecting) return
-    val error = AttributedError(
-      record.instant.toEpochMilli(),
-      messageOf(record).take(MAX_TEXT),
-      (record.thrown?.stackTraceToString() ?: "").take(MAX_TEXT),
-    )
+    val error = AttributedError(record.instant.toEpochMilli(), readMessage(record).take(MAX_TEXT), readStack(record.thrown).take(MAX_TEXT))
     if (owner.isNotEmpty()) {
-      keep(owner, error)
+      keep(kept, owner, error)
       return
     }
     synchronized(recent) {
@@ -138,8 +159,65 @@ class CustomizationLogTap : Handler() {
 
   override fun close() {}
 
-  private fun keep(owner: String, error: AttributedError) {
-    val queue = kept.computeIfAbsent(owner) { ArrayDeque() }
+  /**
+   * Keeps [record] as a load error of the customization the IDE attributes its throwable to. Only an error-level record with a
+   * throwable gets as far as the lookup, so the records the IDE logs all the time cost a level check.
+   */
+  private fun keepIfLoadError(record: LogRecord) {
+    if (record.level.intValue() < Level.SEVERE.intValue()) return
+    val thrown = record.thrown ?: return
+    val pluginId = attribute(thrown)?.takeIf { it.startsWith(CustomizationId.PLUGIN_ID_PREFIX) } ?: return
+    keep(loadErrors, pluginId, loadErrorOf(record, thrown))
+  }
+
+  /**
+   * [record] as strings. The throwable's `getMessage` / `toString` (and a parameter's `toString`) are often a customization's
+   * code: one that fails gives a load error of the class name alone, since a handler must not throw and the load did fail.
+   */
+  private fun loadErrorOf(record: LogRecord, thrown: Throwable): AttributedError {
+    val time = record.instant.toEpochMilli()
+    return try {
+      val message = record.message?.takeIf { it.isNotEmpty() }?.let { messageOf(record) } ?: thrown.message ?: thrown.javaClass.name
+      // Cut keeping start and end: a load error's root cause (the last "Caused by:") is at the end of its stack.
+      AttributedError(time, headAndTail(message), headAndTail(thrown.stackTraceToString()))
+    }
+    catch (e: RuntimeException) {
+      if (e is ProcessCanceledException || e is CancellationException) throw e
+      unreadable(time, thrown, e)
+    }
+    catch (e: LinkageError) {
+      unreadable(time, thrown, e)
+    }
+  }
+
+  private fun unreadable(time: Long, thrown: Throwable, failure: Throwable): AttributedError =
+    AttributedError(time, thrown.javaClass.name, unreadableStack(thrown, failure))
+
+  private fun unreadableStack(thrown: Throwable, failure: Throwable): String =
+    "${thrown.javaClass.name} (its text could not be read: ${failure.javaClass.name})"
+
+  /**
+   * [findPluginId] of [thrown], with logging during the lookup ignored. A handler must not throw: a lookup that fails is "no".
+   */
+  private fun attribute(thrown: Throwable): String? {
+    looking.set(true)
+    try {
+      return findPluginId(thrown)
+    }
+    catch (e: RuntimeException) {
+      if (e is ProcessCanceledException || e is CancellationException) throw e
+      return null
+    }
+    catch (_: LinkageError) {
+      return null
+    }
+    finally {
+      looking.set(false)
+    }
+  }
+
+  private fun keep(into: ConcurrentHashMap<String, ArrayDeque<AttributedError>>, owner: String, error: AttributedError) {
+    val queue = into.computeIfAbsent(owner) { ArrayDeque() }
     synchronized(queue) {
       queue.addLast(error)
       while (queue.size > KEEP) queue.removeFirst()
@@ -177,6 +255,36 @@ class CustomizationLogTap : Handler() {
     catch (e: RuntimeException) {
       if (e is ProcessCanceledException || e is CancellationException) throw e
       false
+    }
+  }
+
+  /**
+   * [messageOf], or the raw message when a parameter's `toString` (often a customization's code) fails: a handler must not throw.
+   */
+  private fun readMessage(record: LogRecord): String =
+    try {
+      messageOf(record)
+    }
+    catch (e: RuntimeException) {
+      if (e is ProcessCanceledException || e is CancellationException) throw e
+      record.message ?: ""
+    }
+    catch (_: LinkageError) {
+      record.message ?: ""
+    }
+
+  /** [thrown]'s stack text, or its class name when its `toString` or `getMessage` (often a customization's code) fails. */
+  private fun readStack(thrown: Throwable?): String {
+    if (thrown == null) return ""
+    return try {
+      thrown.stackTraceToString()
+    }
+    catch (e: RuntimeException) {
+      if (e is ProcessCanceledException || e is CancellationException) throw e
+      unreadableStack(thrown, e)
+    }
+    catch (e: LinkageError) {
+      unreadableStack(thrown, e)
     }
   }
 

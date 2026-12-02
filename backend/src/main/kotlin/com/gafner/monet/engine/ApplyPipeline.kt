@@ -383,18 +383,29 @@ class ApplyPipeline(
         }
       }
 
-      // Step 6: install and load. Step 7: verify. The errors are read before anything else changes: 263 attributes an error to a
-      // plugin only while it is loaded (at query time), so after a rollback they could no longer be found. They reach the IDE's
-      // error pool asynchronously (the log thread, then the error appender's coroutine), so the read waits for that path first.
+      // Step 6: install and load. Step 7: verify. The load errors are read right after the load, from the engine's log tap (spec
+      // item 9), which attributes each error to the plugin id at the moment it is logged. They reach the tap asynchronously (the
+      // platform's log thread), so the read waits for that path first. Listeners on the extension points the build declares
+      // span the load (spec item 12): verify needs each of them changed.
       val loadStart = Instant.now()
-      val load = install(jar)
-      val loadErrors = gw.settledErrorsOf(pluginId, loadStart)
+      val load: Load
+      val loadErrors: List<AttributedError>
+      val unchanged: List<String>
+      val watch = gw.watchExtensionPoints(plan.extensionNames)
+      try {
+        load = install(jar)
+        loadErrors = gw.settledErrorsOf(pluginId, loadStart)
+        unchanged = watch.unchanged()
+      }
+      finally {
+        watch.close()
+      }
       val failure = when (load) {
         is Load.Threw -> "the install failed: ${load.message}"
         is Load.Answered -> when (val r = load.result) {
           // 263 catches and logs what a plugin throws while it loads (its listeners, its extensions' instances) and still loads
           // it: an error attributed to it during the load is a failed load too (spec 6.7), and the last good build goes back.
-          InstallResult.Loaded -> verify(pluginId, plan) ?: loadErrors.firstOrNull()?.let { "it threw while loading: ${it.message}" }
+          InstallResult.Loaded -> verify(pluginId, unchanged) ?: loadErrors.firstOrNull()?.let { "it threw while loading: ${it.message}" }
           InstallResult.Disabled -> return switchedOffAfterInstall(id, hash, plan, token, oldLoader, loadErrors)
           // The pre-flight said Clear and any old jar is already gone: this is a load failure, not "restart needed".
           is InstallResult.NeedsRestart -> "the IDE did not load it (${r.reason})"
@@ -545,11 +556,13 @@ class ApplyPipeline(
     return Report(Outcome.RESTART_NEEDED, id.value, message, plan.name, plan.contributions, waitingPlugins = others)
   }
 
-  /** Null when the plugin is really loaded and registers the extensions its descriptor declares; otherwise why not. */
-  private fun verify(pluginId: String, plan: Plan): String? {
-    val info = gw.loaded(pluginId) ?: return "the IDE said it loaded it, but it is not loaded"
-    val missing = plan.extensionNames - info.extensionNames.toSet()
-    return if (missing.isEmpty()) null else "its extensions are not registered: ${missing.joinToString()}"
+  /**
+   * Null when the plugin is really loaded and every extension point its descriptor declares changed during the load; otherwise
+   * why not. [unchanged] are the declared points the load's [PlatformGateway.watchExtensionPoints] saw no change on.
+   */
+  private fun verify(pluginId: String, unchanged: List<String>): String? {
+    if (gw.loaded(pluginId) == null) return "the IDE said it loaded it, but it is not loaded"
+    return if (unchanged.isEmpty()) null else "its extensions are not registered: ${unchanged.joinToString()}"
   }
 
   /**

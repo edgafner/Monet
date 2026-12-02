@@ -1,10 +1,9 @@
 package com.gafner.monet.gateway
 
+import com.gafner.monet.engine.CustomizationLogTap
 import com.gafner.monet.store.CustomizationId
 import com.gafner.monet.testing.MonetLightTestCase
 import com.gafner.monet.testing.TestPluginJars
-import com.intellij.diagnostic.LogMessage
-import com.intellij.diagnostic.MessagePool
 import com.intellij.ide.plugins.DisabledPluginsState
 import com.intellij.ide.plugins.InstalledPluginsState
 import com.intellij.ide.plugins.PluginInstaller
@@ -16,11 +15,15 @@ import com.intellij.openapi.application.PathManager
 import com.intellij.openapi.extensions.PluginId
 import com.intellij.openapi.updateSettings.impl.PluginUpdateSourceService
 import com.intellij.openapi.util.registry.Registry
+import com.intellij.platform.buildData.productInfo.ProductInfoLayoutItemKind
+import com.intellij.platform.ide.productInfo.IdeProductInfo
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.attribute.PosixFilePermissions
 import java.time.Instant
+import java.util.logging.Level
+import java.util.logging.LogRecord
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 
@@ -86,12 +89,35 @@ class GatewayQueryTest : MonetLightTestCase() {
     }
   }
 
-  fun testPreflightRestartWhenAnyoneStagedAnInstall() {
+  /**
+   * Spec item #7, accepted trade-off: another plugin's pending startup command (not Monet's) no longer blocks a live apply,
+   * because the gateway no longer reads the IDE's internal startup action script.
+   */
+  fun testAnotherPluginsStagedInstallDoesNotBlock() {
     run {
       val otherDescriptor = loadDescriptor(other, false, PluginXmlPathResolver.DEFAULT_PATH_RESOLVER)!!
       PluginInstaller.installAfterRestart(otherDescriptor, other, null, false) // not through our gateway
       assertTrue(gw.stagedByUs().isEmpty())
-      assertIs<Preflight.RestartNeeded>(gw.preflight(v1, null))
+      assertEquals(Preflight.Clear, gw.preflight(v1, null))
+    }
+  }
+
+  fun testPreflightRestartWhenAnEarlierInstanceStaged() {
+    run {
+      val earlier = Platform263Gateway(pendingRestart = { listOf(OTHER) })
+      assertTrue(earlier.stagedByUs().isEmpty())
+      val p = earlier.preflight(v1, null) as Preflight.RestartNeeded
+      assertEquals(p.toString(), listOf(OTHER), p.otherPlugins)
+    }
+  }
+
+  fun testPreflightClearOnceThePendingMarkIsGone() {
+    run {
+      val marks = mutableListOf(OTHER)
+      val live = Platform263Gateway(pendingRestart = { marks.toList() })
+      assertIs<Preflight.RestartNeeded>(live.preflight(v1, null))
+      marks.clear()
+      assertEquals(Preflight.Clear, live.preflight(v1, null))
     }
   }
 
@@ -190,6 +216,29 @@ class GatewayQueryTest : MonetLightTestCase() {
     assertEquals("263", gw.ideBranch())
   }
 
+  /** Our own `product-info.json` parser reads the same layout as the IDE's internal one (test code may use the internal API). */
+  fun testBundledLayoutMatchesTheIdesOwnReading() {
+    val info = IdeProductInfo.getInstance().currentProductInfo
+    val home = Path.of(PathManager.getHomePath())
+    val core = info.launch.firstOrNull()?.bootClassPathJarNames.orEmpty().map { home.resolve("lib").resolve(it) }
+    val plugins = HashMap<String, List<Path>>()
+    val modules = HashMap<String, List<Path>>()
+    for (item in info.layout) {
+      if (item.classPath.isEmpty()) continue
+      val paths = item.classPath.map { home.resolve(it) }
+      when (item.kind) {
+        ProductInfoLayoutItemKind.plugin -> plugins[item.name] = paths
+        ProductInfoLayoutItemKind.moduleV2, ProductInfoLayoutItemKind.productModuleV2 -> modules[item.name] = paths
+        ProductInfoLayoutItemKind.pluginAlias -> {}
+      }
+    }
+    val ours = BundledLayout.read()
+    assertTrue(ours.coreJars.isNotEmpty())
+    assertEquals(core, ours.coreJars)
+    assertEquals(plugins, ours.pluginJars)
+    assertEquals(modules, ours.moduleJars)
+  }
+
   /** A customization may not depend on Monet (DescriptorRules refuses it); the classpath never carries Monet's jars either. */
   fun testClasspathNeverHasMonetItself() {
     val cp = gw.compileClasspath(listOf("com.gafner.monet"), emptyList())
@@ -205,7 +254,6 @@ class GatewayQueryTest : MonetLightTestCase() {
   fun testExtensionPointDynamicFlag() {
     val ep = gw.extensionPoint("com.intellij.toolWindow")!!
     assertTrue(ep.dynamic)
-    assertEquals("com.intellij.openapi.wm.ToolWindowEP", ep.beanOrInterface)
     assertNull(gw.extensionPoint("com.intellij.noSuchThing"))
     // A project-level one (area IDEA_PROJECT) is found too.
     assertTrue(gw.extensionPoint("com.intellij.projectViewNodeDecorator")!!.dynamic)
@@ -213,14 +261,16 @@ class GatewayQueryTest : MonetLightTestCase() {
     assertFalse(gw.extensionPoint("com.intellij.projectIndexesWarmupSupport")!!.dynamic)
   }
 
+  /** Spec item #9: a SEVERE record whose throwable the IDE attributes to the customization reaches the gateway through the tap. */
   fun testErrorsAttributedToPlugin() {
     run {
+      val tap = CustomizationLogTap().also { it.install() }
+      val gw = Platform263Gateway(errors = tap)
       try {
         assertEquals(InstallResult.Loaded, gw.installAndLoad(v1))
         val t = gw.classLoaderOf(ID)!!.loadClass("t.V").getMethod("boom").invoke(null) as Throwable // its top frame is in t.V
         assertEquals("t.V", t.stackTrace.first().className)
-        MessagePool.getInstance().addErrorMessage(LogMessage(t, null, emptyList()))
-        MessagePool.getInstance().awaitPendingJobs()
+        java.util.logging.Logger.getLogger("").log(LogRecord(Level.SEVERE, "boom").apply { thrown = t })
         val errors = gw.errorsOf(ID, Instant.EPOCH)
         assertEquals(errors.toString(), 1, errors.size)
         assertTrue(errors.single().stack, errors.single().stack.contains("boom from t.V"))
@@ -228,7 +278,7 @@ class GatewayQueryTest : MonetLightTestCase() {
         assertTrue(gw.errorsOf(ID, Instant.now().plusSeconds(60)).isEmpty())
       }
       finally {
-        MessagePool.getInstance().clearErrors()
+        tap.uninstall()
       }
     }
   }
@@ -237,7 +287,7 @@ class GatewayQueryTest : MonetLightTestCase() {
     // Switched off explicitly: in 263.8311.100 the registry flag is on by default (the light test IDE reports the feature on).
     Registry.get(UPDATE_SOURCE_FEATURE).setValue(false, testRootDisposable)
     assertFalse(gw.assignUpdateSource(ID))
-    assertNull(gw.updateSourceOf(ID))
+    assertNull(updateSourceOf(ID))
   }
 
   fun testUpdateSourceIsStoredWhenFeatureOn() {
@@ -246,7 +296,7 @@ class GatewayQueryTest : MonetLightTestCase() {
       try {
         assertEquals(InstallResult.Loaded, gw.installAndLoad(v1))
         assertTrue(gw.assignUpdateSource(ID))
-        assertNotNull(gw.updateSourceOf(ID))
+        assertNotNull(updateSourceOf(ID))
       }
       finally {
         // Erased while the feature is still on (the service ignores the call when it is off).
@@ -289,6 +339,9 @@ class GatewayQueryTest : MonetLightTestCase() {
       assertEquals(listOf(GROUP_ID), gw.collidingIds(listOf(GROUP_ID), emptyList(), OTHER))
     }
   }
+
+  private fun updateSourceOf(pluginId: String): String? =
+    PluginUpdateSourceService.getInstance().getPluginUpdateSourceId(PluginId.getId(pluginId))?.presentableName
 
   private companion object {
     val CID: CustomizationId = CustomizationId.parse("gateway-query")!!

@@ -142,6 +142,36 @@ class AppliedStoreTest {
     assertTrue(store.pending().isEmpty())
   }
 
+  /** Final review I1 (spec item #7): [AppliedStore.pendingSince] lists only the pending marks written at or after an instant. */
+  @Test
+  fun pendingSinceSkipsAMarkWrittenBefore() {
+    val jar = store.commit(snap(1), jar(1))
+    store.markPending(id, jar)
+    val mark = root.resolve(id.hash12).resolve("pending")
+    val start = Instant.parse("2026-11-30T10:00:00.700Z")
+    Files.setLastModifiedTime(mark, FileTime.from(start.minusSeconds(3600)))
+    assertTrue(store.pendingSince(start).isEmpty())
+    // Every mark is still pending: only the "since" view leaves it out.
+    assertEquals(listOf(id to jar), store.pending())
+    Files.setLastModifiedTime(mark, FileTime.from(start.plusMillis(1)))
+    assertEquals(listOf(id to jar), store.pendingSince(start))
+  }
+
+  /**
+   * Some filesystems keep whole seconds: a mark written 100 ms after [start] may read back as the second before it. The instant
+   * is compared by its whole second, so that mark is never left out.
+   */
+  @Test
+  fun pendingSinceKeepsAMarkOfTheSameSecond() {
+    store.markPending(id, store.commit(snap(1), jar(1)))
+    val mark = root.resolve(id.hash12).resolve("pending")
+    val start = Instant.parse("2026-11-30T10:00:00.700Z")
+    Files.setLastModifiedTime(mark, FileTime.from(Instant.parse("2026-11-30T10:00:00Z")))
+    assertEquals(1, store.pendingSince(start).size)
+    Files.setLastModifiedTime(mark, FileTime.from(Instant.parse("2026-11-30T09:59:59Z")))
+    assertTrue(store.pendingSince(start).isEmpty())
+  }
+
   @Test
   fun aMarkNamesTheBuildByHashNotByPath() {
     val jar = store.commit(snap(1), jar(1))
