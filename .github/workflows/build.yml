@@ -164,6 +164,7 @@ jobs:
   # After a green build on main, keep one draft GitHub release for the version in gradle.properties, with the CHANGELOG's
   # [Unreleased] section as its notes. Publishing the draft (by hand, as a full release) starts release.yml: a release
   # made with GITHUB_TOKEN would not start other workflows, so the draft is never published here.
+  # Two runs never overlap: the workflow's concurrency group (per ref, cancel-in-progress) cancels the older run on main.
   releaseDraft:
     name: Release draft
     if: github.event_name == 'push'
@@ -219,5 +220,7 @@ jobs:
             -f target_commitish="$GITHUB_SHA" -F draft=true -F body=@"$NOTES" --jq .id)"
           if [ -z "$NEW_ID" ]; then echo "::error::the draft release was not created"; exit 1; fi
           OLD="$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq ".[] | select(.draft == true and .id != $NEW_ID) | .id")"
-          for id in $OLD; do gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$id"; done
+          for id in $OLD; do
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$id" || echo "::warning::could not delete old draft $id; the next run removes it"
+          done
           echo "::notice::draft release $VERSION for $GITHUB_SHA: review it under Releases and publish it as a full release"
