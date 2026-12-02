@@ -340,6 +340,7 @@ val connectorTest = tasks.register<Exec>("connectorTest") {
     workingDir = connectorDir.asFile
     inputs.dir(connectorDir.dir("tests"))
     inputs.dir(layout.projectDirectory.dir("claude-plugin/hooks"))
+    inputs.dir(layout.projectDirectory.dir(".github/scripts/dorka-pr"))
     inputs.file(connectorDir.file("tsconfig.json"))
     // The specs replay the contract files and check them against tools.json (Task 20).
     inputs.dir(connectorDir.dir("contract"))
@@ -369,6 +370,7 @@ val connectorTypecheck = tasks.register<Exec>("connectorTypecheck") {
     workingDir = connectorDir.asFile
     inputs.dir(connectorDir.dir("tests"))
     inputs.dir(layout.projectDirectory.dir("claude-plugin/hooks"))
+    inputs.dir(layout.projectDirectory.dir(".github/scripts/dorka-pr"))
     inputs.file(connectorDir.file("tsconfig.json"))
     // The mod (register.tsx and its test) is checked against the committed mods API types.
     inputs.dir(layout.projectDirectory.dir("claude-plugin/.claude-plugin/types"))
