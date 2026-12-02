@@ -96,7 +96,7 @@
     },
     {
       "name": "customization_errors",
-      "description": "Returns the exceptions the IDE attributes to a customization since its last load, and the log records written by that customization's own classes. Never log lines of other plugins. Call it after an Apply that loaded but does not behave, or after LOAD_FAILED.",
+      "description": "Returns the exceptions the IDE attributes to a customization since its last load, and the log records written by that customization's own classes. It never returns log lines of other plugins. Call it after an Apply that loaded but does not behave, or after LOAD_FAILED.",
       "inputSchema": {
         "type": "object",
         "properties": {
