@@ -1,6 +1,6 @@
 # Shipped icons for customizations: design (short)
 
-Date: 2026-12-02. Status: approved by Jonathan on 2026-12-03.
+Date: 2026-12-02. Status: approved by Jonathan on 2026-12-03; revised the same day after the platform, plan and agy reviews.
 
 ## Intent
 
@@ -42,10 +42,13 @@ customization a tool window, an action, a group or another icon. It says:
   sets; each icon has `name`, `section`, `sizes`, `dark` and `java`). Download it once with `curl` and search it with a
   short script; never read it whole. Prefer the `AllIcons` set; another set only when its plugin is declared in
   `<dependencies>`. Many sets belong to other IDEs (Rider, MPS, PhpStorm…).
-- Reference icons by code, never by copying files: `icon="AllIcons.Toolwindows.Changes"` in `plugin.xml`,
-  `AllIcons.Vcs.Branch` in Kotlin. A tool window takes an icon from `AllIcons.Toolwindows` (the New UI swaps in its 20×20
-  outlined form by itself); an action or button takes a 16×16 icon. The site's `java` value with `@20x20` is a file
-  variant, not a reference: drop the suffix.
+- Reference icons by code, never by copying files: `icon="AllIcons.Toolwindows.ToolWindowChanges"` in `plugin.xml`,
+  `AllIcons.Vcs.Branch` in Kotlin. An icon class outside `AllIcons` is written with its full class name
+  (`com.intellij.vcs.git.icons.GitIcons.Branch`); the short `FooIcons.X` form works only for classes in the package `icons`.
+  A tool window takes a tool window icon (in `AllIcons.Toolwindows`, the `ToolWindow*` fields); an action or button takes a
+  16×16 icon. In the New UI the stripe uses an icon's `@20x20` variant where one ships (every `AllIcons.Toolwindows` icon
+  checked has one) and scales the icon otherwise. The site's `java` value with `@20x20` is a file variant, not a reference:
+  drop the suffix.
 - Placeholders: tool window `AllIcons.Toolwindows.ToolWindowPalette` (a palette: fits Monet); action or button
   `AllIcons.Nodes.Plugin`.
 - Apply reports an icon this IDE cannot load; fix the reference and apply again.
@@ -53,13 +56,19 @@ customization a tool window, an action, a group or another icon. It says:
 ### The check on Apply (IDE plugin)
 
 - `DescriptorRules.apply` collects every `icon` attribute of `<toolWindow>` (and any other extension element), `<action>`
-  and `<group>` and checks each with a new `DescriptorContext` member, `iconExists: (String) -> Boolean`.
+  and `<group>` and checks each with a new `DescriptorContext` member, `iconExists`, which the apply pipeline answers.
 - A reference that does not load is refused: `refused: icon "<ref>" on <element id> is not an icon of this IDE; use an
   AllIcons reference from https://intellij-icons.jetbrains.design/`. Apply returns INVALID, as for every descriptor problem.
-- The gateway answers `iconExists` in the running IDE:
-  - a reflective reference (`AllIcons.X.Y`, or `<Class>.X.Y` of a declared plugin) resolves through the IDE's reflective icon
-    lookup, with the core class loader and the class loaders of the declared plugins;
-  - a path (`/icons/x.svg`) must be a file of the customization's own `resources/` in the snapshot.
+- The two kinds of reference are told apart with the platform's own rule (`isReflectivePath` in 263's
+  `ImageDataByPathLoader.kt`): reflective when it does not start with `/`, does not end with `.svg`, and contains `Icons.` or
+  starts with `AllIcons.` or `Badge.`. Everything else is a path, with or without a leading `/`.
+  - A reflective reference must load through the public `IconLoader.findIcon` with the core class loader or the class loader
+    of a declared plugin or declared module (the gateway finds those as `compileClasspath` does). A missing class or field
+    gives null there, never a placeholder.
+  - A path must be, exactly (case-sensitive), the jar name of a file of the customization's own `resources/` (`resources/<p>`
+    is packed as `<p>`). A platform resource path such as `/toolwindows/x.svg` is refused on purpose: use its `AllIcons` name.
+- Only a new Apply checks icons (the builder's call). Rechecking a stored build and rebuilding it after an IDE update do not:
+  a vanished icon then shows as the IDE's generic one instead of taking a working customization out.
 - Kotlin references such as `AllIcons.Vcs.Branch` need no check: the compiler already refuses one that does not exist.
 
 ### Tool description
@@ -77,5 +86,5 @@ audit's rule holds: no rule repeated in two places.
 
 ## Left to the builder
 
-- The exact reflective lookup call in 263 (`IconLoader`), and how a plugin icon class is reached through its class loader.
+- Which plugin or module icon class the gateway test uses (one enabled in the test IDE but not on the core class loader).
 - The skill's wording, within the points above.
