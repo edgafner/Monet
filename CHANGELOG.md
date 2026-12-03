@@ -4,7 +4,7 @@
 
 ## [Unreleased]
 
-### Changed
+## [2026.3.2] - 2026-12-02
 
 - 📦 The IDE plugin installs and updates from dorkag.com's plugin repository (Settings → Plugins → Manage Plugin Repositories)
 
@@ -17,3 +17,7 @@
 - 💾 Customizations come back after the IDE restarts
 - 🔒 Claude Code and the IDE talk over a signed link on 127.0.0.1, and the IDE asks you to allow it first
 - 🧩 Works in IntelliJ IDEA and RustRover 2026.3
+
+[Unreleased]: https://github.com/edgafner/Monet/compare/v2026.3.2...HEAD
+[2026.3.2]: https://github.com/edgafner/Monet/compare/v2026.3.1...v2026.3.2
+[2026.3.1]: https://github.com/edgafner/Monet/commits/v2026.3.1
