@@ -127,6 +127,50 @@ class ApplyPipelineTest {
     assertEquals(Outcome.INVALID, r.outcome); assertEquals(0, compiler.calls); assertTrue(gw.swapCalls.isEmpty())
   }
 
+  // ---- icons (a new Apply checks them; a rebuild does not) ----
+
+  private fun withIcon(icon: String) = Xml(HEALTH.text.replace("""anchor="right"""", """anchor="right" icon="$icon""""))
+
+  private fun writeIconFile() {
+    sourceDir.resolve("resources/icons").createDirectories().resolve("x.svg").writeText("""<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"/>""")
+  }
+
+  private fun refusal(ref: String) =
+    """refused: icon "$ref" on <toolWindow> Health is not an icon of this IDE; use an AllIcons reference from https://intellij-icons.jetbrains.design/"""
+
+  @Test fun unknownIconIsInvalidBeforeCompile() {
+    val r = apply(withIcon("AllIcons.Nope.Nope"))
+    assertEquals(Outcome.INVALID, r.outcome); assertEquals(listOf(refusal("AllIcons.Nope.Nope")), r.problems)
+    assertEquals(0, compiler.calls); assertTrue(gw.swapCalls.isEmpty())
+  }
+
+  @Test fun placeholderIconLoads() { assertEquals(Outcome.LOADED, apply(withIcon("AllIcons.Toolwindows.ToolWindowPalette")).outcome) }
+
+  @Test fun ownResourceIconLoads() {
+    writeIconFile()
+    assertEquals(Outcome.LOADED, apply(withIcon("/icons/x.svg")).outcome)
+    assertEquals(Outcome.LOADED, apply(withIcon("icons/x.svg"), "h2").outcome)
+  }
+
+  @Test fun pathsThatNameNothingPackedAreInvalid() {
+    writeIconFile()
+    listOf("/icons/none.svg", "/../plugin.xml", "/icons/../icons/x.svg", "//icons/x.svg", "/icons/X.svg", "/x.svg", "resources/icons/x.svg")
+      .forEachIndexed { i, path ->
+        val r = apply(withIcon(path), "p$i")
+        assertEquals(Outcome.INVALID, r.outcome, path); assertEquals(listOf(refusal(path)), r.problems, path)
+      }
+    // A NUL cannot even be written in XML: the parser refuses it before any icon is looked at.
+    assertEquals(Outcome.INVALID, apply(withIcon("/icons/x\u0000.svg"), "nul").outcome)
+    assertEquals(0, compiler.calls)
+  }
+
+  @Test fun rebuildDoesNotCheckIcons() {
+    assertEquals(Outcome.LOADED, apply(withIcon("AllIcons.Nodes.Plugin")).outcome)
+    gw.knownIcons.clear()
+    val hash = records.get(id)!!.appliedHash!!
+    assertEquals(Outcome.LOADED, runBlocking { pipeline.rebuild(id, hash) }.outcome)
+  }
+
   @Test fun unknownExtensionPointIsInvalid() { gw.extensionPoints -= "com.intellij.toolWindow"; assertContains(apply().problems.single(), "com.intellij.toolWindow") }
 
   @Test fun nonDynamicExtensionPointIsInvalidBeforeCompile() {

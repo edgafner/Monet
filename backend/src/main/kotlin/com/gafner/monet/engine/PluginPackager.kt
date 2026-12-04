@@ -126,7 +126,7 @@ class PluginPackager(private val gw: PlatformGateway) {
     class File(val path: Path) : Source
   }
 
-  private companion object {
+  internal companion object {
     const val PLUGIN_XML = "META-INF/plugin.xml"
 
     /** 2000-01-01T00:00:00Z: a jar entry time inside the DOS date range. */

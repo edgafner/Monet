@@ -236,7 +236,8 @@ class ApplyPipeline(
     }
     // The counter goes up on each apply; the record that gets written later carries the same number (nextVersion writes none).
     val version = records.nextVersion(id)
-    val ok = when (val d = DescriptorRules.apply(raw, context(id, version))) {
+    // Only a new Apply checks icons: a stored build rebuilt for this IDE keeps loading when one of its icons is gone.
+    val ok = when (val d = DescriptorRules.apply(raw, context(id, version, snapshot.takeUnless { rebuilding }))) {
       is DescriptorResult.Invalid -> return invalid(id, d.problems)
       is DescriptorResult.Ok -> d
     }
@@ -635,8 +636,18 @@ class ApplyPipeline(
     return Report(Outcome.BLOCKED, id.value, "blocked: the IDE is busy ($what did not answer within $quietWait); $state", plan.name)
   }
 
-  private fun context(id: CustomizationId, version: Int) =
-    DescriptorContext(id, version, gw.ideBranch(), gw.availablePluginIds(), gw.availableModuleNames(), gw.composeEnabled())
+  /**
+   * With [snapshot] (a new Apply), icons are checked: a reflective reference by the gateway, a path against the jar names of the
+   * snapshot's `resources/` files, exactly as packed (case-sensitive; no `..` or `//` is resolved). Without it, every icon passes.
+   */
+  private fun context(id: CustomizationId, version: Int, snapshot: Snapshot? = null): DescriptorContext {
+    val base = DescriptorContext(id, version, gw.ideBranch(), gw.availablePluginIds(), gw.availableModuleNames(), gw.composeEnabled())
+    if (snapshot == null) return base
+    val packed = snapshot.files.mapNotNull(PluginPackager::resourceName).toSet()
+    return base.copy(iconExists = { ref, plugins, modules ->
+      if (DescriptorRules.isReflectiveIcon(ref)) gw.iconExists(ref, plugins, modules) else ref.removePrefix("/") in packed
+    })
+  }
 
   private fun plan(ok: DescriptorResult.Ok, version: Int) = Plan(
     name = ok.name,
