@@ -27,6 +27,8 @@ import json, sys
 words = [w.lower() for w in sys.argv[2:]]
 for s in sorted(json.load(open(sys.argv[1])), key=lambda s: s["set"] != "AllIcons"):
     for i in s["icons"]:
+        if i["section"].startswith("expui"):
+            continue  # New UI variants: the IDE swaps them in for the classic icon by itself
         if all(w in f'{i["name"]} {i["section"]}'.lower() for w in words):
             print(s["set"], i["name"], i["section"], i["sizes"], i.get("java") or "-")
 PY
@@ -41,7 +43,9 @@ Never copy icon files. Write the reference:
 
 - In `plugin.xml`: `icon="AllIcons.Toolwindows.ToolWindowChanges"`. In Kotlin: `AllIcons.Vcs.Branch`.
 - An `AllIcons` icon's reference is its `java` value. The site's `java` value with a suffix such as `@20x20` names a file
-  variant, not a reference: drop the suffix.
+  variant, not a reference: drop the suffix. When Apply refuses the name without it, try the underscore form
+  (`AllIcons.Diff.AddComment@14x14` is `AllIcons.Diff.AddComment_14x14`). Skip the `expui` sections (the search does): many
+  of their `java` values name no field, and the New UI uses those icons in place of the classic ones by itself.
 - Other sets have no `java` value. Their reference is the icon class's full name, a dot, and the `name` with a capital first
   letter: Git's `worktree` is `com.intellij.vcs.git.icons.GitIcons.Worktree` (with `<plugin id="Git4Idea"/>` declared). The
   short `FooIcons.X` form works only for classes in the package `icons`. When you do not know the class's package, use an

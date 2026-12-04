@@ -439,10 +439,13 @@ class Platform263Gateway(
 
   override fun iconExists(reference: String, declaredPlugins: List<String>, declaredModules: List<String>): Boolean {
     if (!DescriptorRules.isReflectiveIcon(reference)) return false
-    if (iconLoads(reference, AllIcons::class.java.classLoader)) return true
-    if (declaredPlugins.isEmpty() && declaredModules.isEmpty()) return false
-    // The declared plugins and modules as the compile step finds them, so no second lookup of the IDE's plugin set is needed.
-    return compileClasspath(declaredPlugins, declaredModules).loaders.any { iconLoads(reference, it) }
+    val core = AllIcons::class.java.classLoader
+    if (reference.startsWith("AllIcons.") || (declaredPlugins.isEmpty() && declaredModules.isEmpty())) return iconLoads(reference, core)
+    // The platform logs a WARN with a stack trace for each loader that lacks the class, so the core loader is not asked first:
+    // every plugin and module class loader also sees the core classes. The declared plugins and modules come as the compile
+    // step finds them, so there is no second lookup of the IDE's plugin set.
+    val declared = compileClasspath(declaredPlugins, declaredModules).loaders.filter { it !== core }
+    return if (declared.isEmpty()) iconLoads(reference, core) else declared.any { iconLoads(reference, it) }
   }
 
   /** The public lookup: a missing class or field gives null (and a WARN in the log), never a placeholder icon. */

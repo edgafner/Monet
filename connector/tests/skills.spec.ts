@@ -21,6 +21,9 @@ describe('skills', () => {
     ]) {
       assert.ok(skill.includes(s), s)
     }
+    // About 350 expui entries and some suffixed values name no AllIcons field in 263: the search skips the first, the text explains the second.
+    assert.ok(skill.includes('i["section"].startswith("expui")'), 'the search skips expui sections')
+    assert.match(skill, /@\d+x\d+` is `AllIcons\.[A-Za-z.]+_\d+x\d+`/)
   })
 
   test('the README lists the skill', () => {

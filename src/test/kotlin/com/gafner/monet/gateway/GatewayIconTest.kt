@@ -8,6 +8,7 @@ import com.intellij.ide.plugins.PluginXmlPathResolver
 import com.intellij.ide.plugins.loadDescriptor
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.extensions.PluginId
+import com.intellij.testFramework.LoggedErrorProcessor
 
 /** Whether a reflective icon reference loads in this IDE (spec "The check on Apply"), as `Platform263Gateway.iconExists` answers it. */
 class GatewayIconTest : MonetLightTestCase() {
@@ -39,6 +40,26 @@ class GatewayIconTest : MonetLightTestCase() {
     loadProbePlugin()
     assertFalse(gw.iconExists(PROBE_ICON, emptyList(), emptyList()))
     assertTrue(gw.iconExists(PROBE_ICON, listOf(PROBE_ID), emptyList()))
+  }
+
+  /**
+   * The platform logs a WARN with a stack trace for every class loader that lacks the icon class. A plugin icon found through
+   * its declared plugin (with the platform, which every descriptor declares) must not leave one in idea.log.
+   */
+  fun testDeclaredPluginIconLogsNoWarning() {
+    loadProbePlugin()
+    val warnings = mutableListOf<String>()
+    var exists = false
+    LoggedErrorProcessor.executeWith<Throwable>(object : LoggedErrorProcessor() {
+      override fun processWarn(category: String, message: String, t: Throwable?): Boolean {
+        warnings += message
+        return super.processWarn(category, message, t)
+      }
+    }) {
+      exists = gw.iconExists(PROBE_ICON, listOf("com.intellij.modules.platform", PROBE_ID), emptyList())
+    }
+    assertTrue(exists)
+    assertEquals(emptyList<String>(), warnings.filter { "ProbeIcons" in it })
   }
 
   fun testPathIsNotAskedHere() {
