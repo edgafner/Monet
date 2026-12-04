@@ -30,6 +30,9 @@ Updates arrive through the IDE's normal plugin updates.
   `customization_apply`, `customization_set_enabled`, `customization_remove` and `customization_errors`. They are registered
   with their schema in the prompt (`isDeferred: false`) and answered only in `tool.run`, after Claude Code's own permission
   check, so your allow, ask and deny rules hold for every call.
+- **The `customization-icons` skill**: when a customization gets a tool window, an action or another icon, Claude picks one
+  of the icons IntelliJ ships (with https://intellij-icons.jetbrains.design/) instead of drawing one, and asks once whether a
+  tool window with no stated purpose is a placeholder or for a specific job.
 - **`/monet`**: the link's state, the IDEs it found (best first, and why), and `/monet <number>` to use another IDE when
   several are running.
 

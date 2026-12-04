@@ -44,7 +44,7 @@ customization a tool window, an action, a group or another icon. It says:
   `<dependencies>`. Many sets belong to other IDEs (Rider, MPS, PhpStorm…).
 - Reference icons by code, never by copying files: `icon="AllIcons.Toolwindows.ToolWindowChanges"` in `plugin.xml`,
   `AllIcons.Vcs.Branch` in Kotlin. An icon class outside `AllIcons` is written with its full class name
-  (`com.intellij.vcs.git.icons.GitIcons.Branch`); the short `FooIcons.X` form works only for classes in the package `icons`.
+  (`com.intellij.vcs.git.icons.GitIcons.Worktree`); the short `FooIcons.X` form works only for classes in the package `icons`.
   A tool window takes a tool window icon (in `AllIcons.Toolwindows`, the `ToolWindow*` fields); an action or button takes a
   16×16 icon. In the New UI the stripe uses an icon's `@20x20` variant where one ships (every `AllIcons.Toolwindows` icon
   checked has one) and scales the icon otherwise. The site's `java` value with `@20x20` is a file variant, not a reference:

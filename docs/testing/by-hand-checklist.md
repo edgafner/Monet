@@ -1,7 +1,7 @@
 # Monet part 1: by-hand checklist (tier c)
 
 Tiers a and b (`./gradlew check verifyTestCounts -Ptier=a ...` and `./gradlew uiTest uiTestRustRover verifyTestCounts -Ptier=b ...`)
-run without a person. These seven checks need one: they click **Allow** in an IDE and talk to a real Claude Code session.
+run without a person. These eight checks need one: they click **Allow** in an IDE and talk to a real Claude Code session.
 Run them on the branch `feature/live-customizations-part1`, in a sandbox IDE, never in the IDE you work in.
 
 **Status of every step: PENDING (by hand, Jonathan).** Write the result and the date into the "Result" line of each step.
@@ -86,6 +86,13 @@ the "Mods API calls" and "Hosts" sections of `claude-plugin/README.md`.
 **Expect:** the lists are identical, and validate reports no errors. (`./gradlew connectorTest` also checks this against
 `connector/validate-snapshot.txt`; this step checks the live CLI.)
 **Result:** PENDING (by hand, Jonathan) - the automatic part is recorded in `.superpowers/sdd/2026-11-27-live-ide-customizations-part1/task-24-report.md`.
+
+## H. A tool window with no stated purpose gets a shipped icon
+
+**Do:** tell Claude: "create a tool window". Answer its question "a placeholder, or for a specific job?" with "a placeholder".
+**Expect:** the new tool window's stripe button shows the palette icon (`AllIcons.Toolwindows.ToolWindowPalette`), not the
+generic one. Ask Claude to make it a tool window for Git branches: it picks a fitting shipped icon, and the stripe shows it.
+**Result:** PENDING (by hand, Jonathan)
 
 ## Cleanup
 

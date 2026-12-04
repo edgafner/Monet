@@ -12,7 +12,7 @@
     },
     {
       "name": "customization_create",
-      "description": "Creates the source folder of a new customization with a starter plugin.xml (shown name: the given name) and an empty src/ folder, and returns the folder's path. Write the Kotlin code under src/ and the extensions in plugin.xml with your own file tools, then call customization_apply. Set compose to true for UI drawn with Compose/Jewel: it adds the fixed Compose and Jewel dependency block.",
+      "description": "Creates the source folder of a new customization with a starter plugin.xml (shown name: the given name) and an empty src/ folder, and returns the folder's path. Write the Kotlin code under src/ and the extensions in plugin.xml with your own file tools, then call customization_apply. Set compose to true for UI drawn with Compose/Jewel: it adds the fixed Compose and Jewel dependency block. Icons come from the IDE's shipped icons: see the customization-icons skill.",
       "inputSchema": {
         "type": "object",
         "properties": {

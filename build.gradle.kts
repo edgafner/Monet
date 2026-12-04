@@ -331,6 +331,8 @@ val connectorTest = tasks.register<Exec>("connectorTest") {
     workingDir = connectorDir.asFile
     inputs.dir(connectorDir.dir("tests"))
     inputs.dir(layout.projectDirectory.dir("claude-plugin/hooks"))
+    // skills.spec.ts checks the skills the plugin ships.
+    inputs.dir(layout.projectDirectory.dir("claude-plugin/skills"))
     inputs.dir(layout.projectDirectory.dir(".github/scripts/dorka-pr"))
     inputs.file(connectorDir.file("tsconfig.json"))
     // The specs replay the contract files and check them against tools.json (Task 20).

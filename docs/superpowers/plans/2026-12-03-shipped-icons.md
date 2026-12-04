@@ -94,7 +94,7 @@ private val iconCtx = ctx.copy(iconExists = { ref, p, m -> seen += Triple(ref, p
 }
 @Test fun defaultContextAcceptsAnyIcon() { assertIs<Ok>(apply(withExtension("""<toolWindow id="H" factoryClass="a.F" icon="AllIcons.Nope.Nope"/>"""))) }
 @Test fun reflectiveRule() {
-  assertTrue(DescriptorRules.isReflectiveIcon("AllIcons.Nodes.Plugin")); assertTrue(DescriptorRules.isReflectiveIcon("com.intellij.vcs.git.icons.GitIcons.Branch"))
+  assertTrue(DescriptorRules.isReflectiveIcon("AllIcons.Nodes.Plugin")); assertTrue(DescriptorRules.isReflectiveIcon("com.intellij.vcs.git.icons.GitIcons.Worktree"))
   assertFalse(DescriptorRules.isReflectiveIcon("/icons/x.svg")); assertFalse(DescriptorRules.isReflectiveIcon("icons/x.svg"))
   assertFalse(DescriptorRules.isReflectiveIcon("x.svg")); assertFalse(DescriptorRules.isReflectiveIcon("AllIcons.X.svg")); assertFalse(DescriptorRules.isReflectiveIcon("Nope"))
 }
