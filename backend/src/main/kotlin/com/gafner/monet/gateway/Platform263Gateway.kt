@@ -1,6 +1,8 @@
 package com.gafner.monet.gateway
 
+import com.gafner.monet.descriptor.DescriptorRules
 import com.gafner.monet.store.CustomizationId
+import com.intellij.icons.AllIcons
 import com.intellij.ide.plugins.ContentModuleDescriptor
 import com.intellij.ide.plugins.DynamicPlugins
 import com.intellij.ide.plugins.IdeaPluginDescriptorImpl
@@ -33,6 +35,7 @@ import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.project.ProjectManager
 import com.intellij.openapi.updateSettings.impl.PluginUpdateSourceService
 import com.intellij.openapi.util.Disposer
+import com.intellij.openapi.util.IconLoader
 import com.intellij.openapi.wm.ToolWindowEP
 import com.intellij.openapi.wm.ToolWindowManager
 import kotlinx.coroutines.CompletableDeferred
@@ -425,6 +428,41 @@ class Platform263Gateway(
     if (missing.isNotEmpty()) LOG.warn("compile classpath: ${missing.size} jar(s) named by the IDE do not exist: ${missing.joinToString()}")
     return ClasspathResult(present, unresolved.distinct())
   }
+
+  override fun iconExists(reference: String, declaredPlugins: List<String>, declaredModules: List<String>): Boolean {
+    if (!DescriptorRules.isReflectiveIcon(reference)) return false
+    val pluginSet = PluginManagerCore.getPluginSet()
+    val loaders = LinkedHashSet<ClassLoader>()
+    loaders += AllIcons::class.java.classLoader
+    for (id in declaredPlugins) {
+      // An alias (com.intellij.modules.xml and the like) resolves to the content module that declares it.
+      val descriptor = pluginSet.findEnabledPlugin(PluginId.getId(id)) ?: continue
+      if (isDisabled(descriptor.pluginId.idString) || isOurs(descriptor.pluginId.idString)) continue
+      descriptor.pluginClassLoader?.let { loaders += it }
+    }
+    for (name in declaredModules) {
+      val module = pluginSet.findEnabledModule(PluginModuleId.getId(name, PluginModuleId.JETBRAINS_NAMESPACE)) ?: continue
+      if (isDisabled(module.pluginId.idString)) continue
+      module.pluginClassLoader?.let { loaders += it }
+    }
+    return loaders.any { iconLoads(reference, it) }
+  }
+
+  /** The public lookup: a missing class or field gives null (and a WARN in the log), never a placeholder icon. */
+  private fun iconLoads(reference: String, loader: ClassLoader): Boolean =
+    try {
+      IconLoader.findIcon(reference, loader) != null
+    } catch (e: ProcessCanceledException) {
+      throw e
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      LOG.debug("icon $reference did not load", e)
+      false
+    } catch (e: LinkageError) {
+      LOG.debug("icon $reference did not load", e)
+      false
+    }
 
   override fun extensionPoint(qualifiedName: String): ExtensionPointInfo? {
     // Application-level first, then project-level (the default project carries every project-level extension point).

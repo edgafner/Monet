@@ -135,6 +135,14 @@ interface PlatformGateway {
   fun compileClasspath(declaredPlugins: List<String>, declaredModules: List<String>): ClasspathResult
 
   /**
+   * Whether the reflective icon [reference] (`AllIcons.Nodes.Plugin`, `com.intellij.vcs.git.icons.GitIcons.Worktree`) loads in
+   * this IDE, from the core class loader or the class loader of one of [declaredPlugins] or [declaredModules] (found as
+   * [compileClasspath] finds them: enabled only, never ours, aliases resolved). False for a resource path and for an empty
+   * string: those are not asked here. Never throws, except cancellation.
+   */
+  fun iconExists(reference: String, declaredPlugins: List<String>, declaredModules: List<String>): Boolean
+
+  /**
    * The extension point [qualifiedName] (`com.intellij.toolWindow`): application-level, else project-level (looked up in the
    * default project), or null when the IDE has none by that name.
    */

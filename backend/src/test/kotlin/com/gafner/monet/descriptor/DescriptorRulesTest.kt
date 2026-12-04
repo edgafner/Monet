@@ -329,7 +329,7 @@ class DescriptorRulesTest {
   @Test
   fun reflectiveRule() {
     assertTrue(DescriptorRules.isReflectiveIcon("AllIcons.Nodes.Plugin"))
-    assertTrue(DescriptorRules.isReflectiveIcon("com.intellij.vcs.git.icons.GitIcons.Branch"))
+    assertTrue(DescriptorRules.isReflectiveIcon("com.intellij.vcs.git.icons.GitIcons.Worktree"))
     assertTrue(DescriptorRules.isReflectiveIcon("Badge.Foo"))
     assertFalse(DescriptorRules.isReflectiveIcon("/icons/x.svg"))
     assertFalse(DescriptorRules.isReflectiveIcon("icons/x.svg"))

@@ -1,0 +1,80 @@
+package com.gafner.monet.gateway
+
+import com.gafner.monet.testing.MonetLightTestCase
+import com.gafner.monet.testing.TestPluginJars
+import com.intellij.ide.plugins.PluginInstaller
+import com.intellij.ide.plugins.PluginManagerCore
+import com.intellij.ide.plugins.PluginXmlPathResolver
+import com.intellij.ide.plugins.loadDescriptor
+import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.extensions.PluginId
+
+/** Whether a reflective icon reference loads in this IDE (spec "The check on Apply"), as `Platform263Gateway.iconExists` answers it. */
+class GatewayIconTest : MonetLightTestCase() {
+  fun testPlaceholdersExist() {
+    assertTrue(gw.iconExists("AllIcons.Toolwindows.ToolWindowPalette", emptyList(), emptyList()))
+    assertTrue(gw.iconExists("AllIcons.Nodes.Plugin", emptyList(), emptyList()))
+  }
+
+  fun testSiteSuffixIsNotAReference() {
+    assertTrue(gw.iconExists("AllIcons.Toolwindows.ToolWindowChanges", emptyList(), emptyList()))
+    assertFalse(gw.iconExists("AllIcons.Toolwindows.ToolWindowChanges@20x20", emptyList(), emptyList()))
+  }
+
+  fun testUnknownIconDoesNotExist() {
+    assertFalse(gw.iconExists("AllIcons.Nope.Nope", emptyList(), emptyList()))
+    assertFalse(gw.iconExists("AllIcons.Nodes.Nope", emptyList(), emptyList()))
+  }
+
+  /** The skill's example of an icon class outside AllIcons, written with its full class name. */
+  fun testGitIconLoadsWithItsPlugin() {
+    assertTrue(gw.iconExists("com.intellij.vcs.git.icons.GitIcons.Worktree", listOf("Git4Idea"), emptyList()))
+  }
+
+  /**
+   * A light test puts the bundled plugins' jars on the core class path, so none of them can show the lookup going through the
+   * declared plugin's own class loader. A plugin loaded from a jar outside the class path, as in the real IDE, can.
+   */
+  fun testPluginIconNeedsItsDeclaration() {
+    loadProbePlugin()
+    assertFalse(gw.iconExists(PROBE_ICON, emptyList(), emptyList()))
+    assertTrue(gw.iconExists(PROBE_ICON, listOf(PROBE_ID), emptyList()))
+  }
+
+  fun testPathIsNotAskedHere() {
+    assertFalse(gw.iconExists("/icons/x.svg", emptyList(), emptyList()))
+    assertFalse(gw.iconExists("", emptyList(), emptyList()))
+  }
+
+  private fun loadProbePlugin() {
+    // monet-*.jar: tearDown deletes the installed copy from the plugins folder; testPluginIds makes it unload the plugin.
+    val jar = TestPluginJars(tmpHome.resolve("jars")).jar(
+      "monet-probe-icons.jar",
+      """
+        <idea-plugin>
+          <id>$PROBE_ID</id>
+          <name>Probe icons</name>
+          <version>1</version>
+          <vendor>Monet</vendor>
+          <idea-version since-build="263" until-build="263.*"/>
+          <dependencies><plugin id="com.intellij.modules.platform"/></dependencies>
+        </idea-plugin>
+      """.trimIndent(),
+      mapOf(
+        "com/example/probe/ProbeIcons.java" to
+          "package com.example.probe; public final class ProbeIcons { public static final javax.swing.Icon Probe = " +
+          "new javax.swing.ImageIcon(new java.awt.image.BufferedImage(16, 16, java.awt.image.BufferedImage.TYPE_INT_ARGB)); }",
+      ),
+    )
+    val descriptor = loadDescriptor(jar, false, PluginXmlPathResolver.DEFAULT_PATH_RESOLVER)!!
+    testPluginIds += PROBE_ID
+    var loaded = false
+    ApplicationManager.getApplication().invokeAndWait { loaded = PluginInstaller.installAndLoadDynamicPlugin(jar, descriptor) }
+    assertTrue("the probe plugin loads", loaded && PluginManagerCore.isLoaded(PluginId.getId(PROBE_ID)))
+  }
+
+  private companion object {
+    const val PROBE_ID = "com.example.probe"
+    const val PROBE_ICON = "com.example.probe.ProbeIcons.Probe"
+  }
+}
