@@ -218,8 +218,11 @@ sealed interface Preflight {
   data class RestartNeeded(val otherPlugins: List<String>, val reason: String) : Preflight
 }
 
-/** [jars] in classpath order (core first); [unresolved] are declared plugin ids and module names the IDE does not have enabled. */
-data class ClasspathResult(val jars: List<Path>, val unresolved: List<String>)
+/**
+ * [jars] in classpath order (core first); [unresolved] are declared plugin ids and module names the IDE does not have enabled;
+ * [loaders] are the class loaders of the declared plugins and modules it does have (aliases resolved), for icon lookups.
+ */
+data class ClasspathResult(val jars: List<Path>, val unresolved: List<String>, val loaders: List<ClassLoader> = emptyList())
 
 /** One extension point: its qualified [name], and whether plugins can add to it and remove from it without a restart ([dynamic]). */
 data class ExtensionPointInfo(val name: String, val dynamic: Boolean)

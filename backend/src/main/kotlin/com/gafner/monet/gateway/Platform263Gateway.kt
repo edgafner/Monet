@@ -368,6 +368,7 @@ class Platform263Gateway(
     val layout = BundledLayout.read()
     val jars = LinkedHashSet<Path>(layout.coreJars)
     val unresolved = ArrayList<String>()
+    val loaders = LinkedHashSet<ClassLoader>()
     // Identity: descriptors do not override equals.
     val visited = HashSet<IdeaPluginDescriptorImpl>()
 
@@ -418,34 +419,30 @@ class Platform263Gateway(
     for (id in declaredPlugins) {
       val descriptor = pluginSet.findEnabledPlugin(PluginId.getId(id))
       if (descriptor == null || isDisabled(descriptor.pluginId.idString) || isOurs(descriptor.pluginId.idString)) unresolved += id
-      else addPlugin(descriptor)
+      else {
+        addPlugin(descriptor)
+        descriptor.pluginClassLoader?.let { loaders += it }
+      }
     }
     for (name in declaredModules) {
       val module = pluginSet.findEnabledModule(PluginModuleId.getId(name, PluginModuleId.JETBRAINS_NAMESPACE))
-      if (module == null || isDisabled(module.pluginId.idString)) unresolved += name else addModule(module)
+      if (module == null || isDisabled(module.pluginId.idString)) unresolved += name
+      else {
+        addModule(module)
+        module.pluginClassLoader?.let { loaders += it }
+      }
     }
     val (present, missing) = jars.partition { Files.exists(it) }
     if (missing.isNotEmpty()) LOG.warn("compile classpath: ${missing.size} jar(s) named by the IDE do not exist: ${missing.joinToString()}")
-    return ClasspathResult(present, unresolved.distinct())
+    return ClasspathResult(present, unresolved.distinct(), loaders.toList())
   }
 
   override fun iconExists(reference: String, declaredPlugins: List<String>, declaredModules: List<String>): Boolean {
     if (!DescriptorRules.isReflectiveIcon(reference)) return false
-    val pluginSet = PluginManagerCore.getPluginSet()
-    val loaders = LinkedHashSet<ClassLoader>()
-    loaders += AllIcons::class.java.classLoader
-    for (id in declaredPlugins) {
-      // An alias (com.intellij.modules.xml and the like) resolves to the content module that declares it.
-      val descriptor = pluginSet.findEnabledPlugin(PluginId.getId(id)) ?: continue
-      if (isDisabled(descriptor.pluginId.idString) || isOurs(descriptor.pluginId.idString)) continue
-      descriptor.pluginClassLoader?.let { loaders += it }
-    }
-    for (name in declaredModules) {
-      val module = pluginSet.findEnabledModule(PluginModuleId.getId(name, PluginModuleId.JETBRAINS_NAMESPACE)) ?: continue
-      if (isDisabled(module.pluginId.idString)) continue
-      module.pluginClassLoader?.let { loaders += it }
-    }
-    return loaders.any { iconLoads(reference, it) }
+    if (iconLoads(reference, AllIcons::class.java.classLoader)) return true
+    if (declaredPlugins.isEmpty() && declaredModules.isEmpty()) return false
+    // The declared plugins and modules as the compile step finds them, so no second lookup of the IDE's plugin set is needed.
+    return compileClasspath(declaredPlugins, declaredModules).loaders.any { iconLoads(reference, it) }
   }
 
   /** The public lookup: a missing class or field gives null (and a WARN in the log), never a placeholder icon. */
