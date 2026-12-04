@@ -47,6 +47,11 @@ data class DescriptorContext(
   val availablePlugins: Set<String>,
   val availableModules: Set<String>,
   val composeEnabled: Boolean,
+  /**
+   * Whether this IDE can load the reflective icon reference or packed path `ref`, given the plugins and modules the descriptor
+   * declares. The default accepts every icon: only a new Apply checks icons (a vanished icon then shows as the generic one).
+   */
+  val iconExists: (ref: String, plugins: List<String>, modules: List<String>) -> Boolean = { _, _, _ -> true },
 )
 
 /** One extension the descriptor registers. [runsOnItsOwn]: it does work without the user asking (startup activities, preloaded services). */
@@ -95,6 +100,17 @@ object DescriptorRules {
   private val RUNS_ON_ITS_OWN = setOf("com.intellij.postStartupActivity", "com.intellij.backgroundPostStartupActivity")
   private val SERVICES = setOf("com.intellij.applicationService", "com.intellij.projectService")
 
+  /** Where Claude finds the icons this IDE ships. */
+  const val ICONS_SITE = "https://intellij-icons.jetbrains.design/"
+
+  /**
+   * The platform's own rule (263 `ImageDataByPathLoader.isReflectivePath`): a reference such as `AllIcons.Nodes.Plugin` is
+   * read from an icon class's field; everything else is a resource path, with or without a leading `/`.
+   */
+  fun isReflectiveIcon(ref: String): Boolean =
+    !ref.startsWith("/") && !ref.endsWith(".svg") &&
+      (ref.contains("Icons.") || ref.startsWith("AllIcons.") || ref.startsWith("Badge."))
+
   fun apply(rawXml: String, ctx: DescriptorContext): DescriptorResult {
     val doc = try {
       parse(rawXml)
@@ -132,6 +148,7 @@ object DescriptorRules {
     val listeners = mutableListOf<String>()
     val toolWindowIds = mutableListOf<String>()
     val actionIds = mutableListOf<String>()
+    val icons = mutableListOf<IconUse>()
 
     for (el in root.childElements()) {
       if (isXInclude(el)) continue // already reported by checkEverywhere
@@ -139,8 +156,8 @@ object DescriptorRules {
         in ENGINE_OWNED -> Unit
         "name" -> if (name == null) name = el.textContent.trim()
         "description", "resource-bundle" -> kept += el
-        "extensions" -> { kept += el; readExtensions(el, extensions, toolWindowIds, problems) }
-        "actions" -> { kept += el; readActions(el, actionIds, problems) }
+        "extensions" -> { kept += el; readExtensions(el, extensions, toolWindowIds, icons, problems) }
+        "actions" -> { kept += el; readActions(el, actionIds, icons, problems) }
         "applicationListeners", "projectListeners" -> { kept += el; readListeners(el, listeners, problems) }
         "dependencies" -> readDependencies(el, plugins, modules, problems)
         "depends" ->
@@ -169,6 +186,15 @@ object DescriptorRules {
     for (m in modules) {
       if (m in COMPOSE_MODULES && !ctx.composeEnabled) continue // reported once above
       if (m !in ctx.availableModules) problems += "refused: this customization needs the module $m, which this IDE does not have"
+    }
+
+    // icons last, and even when there are other problems, so Claude gets every refusal in one round
+    val pluginList = plugins.toList()
+    val moduleList = modules.toList()
+    for (icon in icons) {
+      if (!ctx.iconExists(icon.ref, pluginList, moduleList)) {
+        problems += "refused: icon \"${icon.ref}\" on ${icon.element} is not an icon of this IDE; use an AllIcons reference from $ICONS_SITE"
+      }
     }
 
     if (problems.isNotEmpty()) return DescriptorResult.Invalid(problems.distinct())
@@ -297,6 +323,7 @@ object DescriptorRules {
     el: Element,
     out: MutableList<ExtensionUse>,
     toolWindowIds: MutableList<String>,
+    icons: MutableList<IconUse>,
     problems: MutableList<String>,
   ) {
     val ns = el.getAttribute("defaultExtensionNs").trim()
@@ -325,6 +352,7 @@ object DescriptorRules {
       val own = qn in RUNS_ON_ITS_OWN || (qn in SERVICES && attrs["preload"]?.equals("false", ignoreCase = true) == false)
       out += ExtensionUse(qn, impl, attrs, own)
       if (qn == "com.intellij.toolWindow") attrs["id"]?.takeIf { it.isNotBlank() }?.let { toolWindowIds += it }
+      iconOf(e)?.let { icons += it }
     }
   }
 
@@ -341,7 +369,17 @@ object DescriptorRules {
    */
   private val TOP_REFERENCE_CHILDREN = setOf("add-to-group")
 
-  private fun readActions(el: Element, actionIds: MutableList<String>, problems: MutableList<String>) {
+  /** An `icon` attribute to check, and the element it sits on as `<tag> id` (or `<tag>` when there is no id). */
+  private data class IconUse(val ref: String, val element: String)
+
+  private fun iconOf(e: Element): IconUse? {
+    val ref = e.getAttribute("icon")
+    if (ref.isBlank()) return null
+    val id = e.getAttribute("id").trim()
+    return IconUse(ref, if (id.isEmpty()) "<${e.localName}>" else "<${e.localName}> $id")
+  }
+
+  private fun readActions(el: Element, actionIds: MutableList<String>, icons: MutableList<IconUse>, problems: MutableList<String>) {
     fun walk(e: Element, allowed: Set<String>, topLevel: Boolean) {
       if (isXInclude(e)) return
       val n = e.localName
@@ -357,6 +395,7 @@ object DescriptorRules {
         n == "action" || n == "group" -> {
           val aid = e.getAttribute("id").trim()
           if (aid.isEmpty()) problems += "refused: $n without id (every <action> and <group> needs an id)" else actionIds += aid
+          iconOf(e)?.let { icons += it }
           e.childElements().forEach { walk(it, ACTION_CHILDREN, topLevel = false) }
         }
         n == "reference" && topLevel -> e.childElements().forEach { walk(it, TOP_REFERENCE_CHILDREN, topLevel = false) }

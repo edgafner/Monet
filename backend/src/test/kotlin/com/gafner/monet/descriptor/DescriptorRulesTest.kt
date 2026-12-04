@@ -257,4 +257,85 @@ class DescriptorRulesTest {
     assertEquals(null, DescriptorRules.nameOf("<idea-plugin><name>X</name>"))
     assertEquals(null, DescriptorRules.nameOf("""<!DOCTYPE idea-plugin [<!ENTITY x "X">]><idea-plugin><name>&x;</name></idea-plugin>"""))
   }
+
+  // ---- icons ----
+
+  private val seen = mutableListOf<Triple<String, List<String>, List<String>>>()
+  private val iconCtx = ctx.copy(iconExists = { ref, p, m -> seen += Triple(ref, p, m); ref == "AllIcons.Nodes.Plugin" })
+
+  private fun refusal(ref: String, element: String) =
+    """refused: icon "$ref" on $element is not an icon of this IDE; use an AllIcons reference from https://intellij-icons.jetbrains.design/"""
+
+  @Test
+  fun knownIconPasses() {
+    assertIs<Ok>(apply(withExtension("""<toolWindow id="Health" factoryClass="a.F" icon="AllIcons.Nodes.Plugin"/>"""), iconCtx))
+  }
+
+  @Test
+  fun unknownToolWindowIconIsRefused() {
+    val r = apply(withExtension("""<toolWindow id="Health" factoryClass="a.F" icon="AllIcons.Nope.Nope"/>"""), iconCtx) as Invalid
+    assertEquals(listOf(refusal("AllIcons.Nope.Nope", "<toolWindow> Health")), r.problems)
+  }
+
+  @Test
+  fun actionGroupAndNestedActionIconsAreChecked() {
+    val xml = withChild(
+      """<actions><group id="g" icon="X.G"><action id="a" class="a.A" icon="X.A"/></group>""" +
+        """<action id="b" class="a.B" icon="AllIcons.Nodes.Plugin"/></actions>""",
+    )
+    val r = apply(xml, iconCtx) as Invalid
+    assertEquals(listOf(refusal("X.G", "<group> g"), refusal("X.A", "<action> a")), r.problems)
+  }
+
+  @Test
+  fun elementWithoutIdIsNamedByTag() {
+    val r = apply(withExtension("""<typeIcon className="a.T" icon="X.T"/>"""), iconCtx) as Invalid
+    assertEquals(listOf(refusal("X.T", "<typeIcon>")), r.problems)
+  }
+
+  @Test
+  fun blankIconIsNotChecked() {
+    assertIs<Ok>(apply(withExtension("""<toolWindow id="Health" factoryClass="a.F" icon=" "/>"""), iconCtx))
+    assertTrue(seen.isEmpty())
+  }
+
+  @Test
+  fun iconProblemsComeAfterTheOthers() {
+    val xml = withChild("""<extensions defaultExtensionNs="com.intellij"><toolWindow id="H" factoryClass="a.F" icon="X.H"/></extensions><depends>x</depends>""")
+    val r = apply(xml, iconCtx) as Invalid
+    assertEquals(2, r.problems.size)
+    assertContains(r.problems[0], "<depends>")
+    assertEquals(refusal("X.H", "<toolWindow> H"), r.problems[1])
+  }
+
+  @Test
+  fun declaredPluginsAndModulesReachTheCheck() {
+    val c = iconCtx.copy(availablePlugins = ctx.availablePlugins + "Git4Idea", availableModules = ctx.availableModules + "intellij.platform.vcs.dvcs")
+    val xml = depOn("Git4Idea")
+      .replace("</dependencies>", """<module name="intellij.platform.vcs.dvcs"/></dependencies>""")
+      .replace("</idea-plugin>", """<actions><action id="b" class="a.B" icon="AllIcons.Nodes.Plugin"/></actions></idea-plugin>""")
+    assertIs<Ok>(apply(xml, c))
+    assertEquals(
+      Triple("AllIcons.Nodes.Plugin", listOf("com.intellij.modules.platform", "Git4Idea"), listOf("intellij.platform.vcs.dvcs")),
+      seen.single(),
+    )
+  }
+
+  @Test
+  fun defaultContextAcceptsAnyIcon() {
+    assertIs<Ok>(apply(withExtension("""<toolWindow id="H" factoryClass="a.F" icon="AllIcons.Nope.Nope"/>""")))
+  }
+
+  @Test
+  fun reflectiveRule() {
+    assertTrue(DescriptorRules.isReflectiveIcon("AllIcons.Nodes.Plugin"))
+    assertTrue(DescriptorRules.isReflectiveIcon("com.intellij.vcs.git.icons.GitIcons.Branch"))
+    assertTrue(DescriptorRules.isReflectiveIcon("Badge.Foo"))
+    assertFalse(DescriptorRules.isReflectiveIcon("/icons/x.svg"))
+    assertFalse(DescriptorRules.isReflectiveIcon("icons/x.svg"))
+    assertFalse(DescriptorRules.isReflectiveIcon("x.svg"))
+    assertFalse(DescriptorRules.isReflectiveIcon("AllIcons.X.svg"))
+    assertFalse(DescriptorRules.isReflectiveIcon("/AllIcons.Nodes.Plugin"))
+    assertFalse(DescriptorRules.isReflectiveIcon("Nope"))
+  }
 }
