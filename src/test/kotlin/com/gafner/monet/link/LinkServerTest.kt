@@ -387,7 +387,8 @@ class LinkServerTest : MonetLightTestCase() {
       val request = "POST $target HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nContent-Length: $contentLength\r\n${extra}Connection: close\r\n\r\n"
       socket.getOutputStream().apply { write(request.toByteArray(Charsets.US_ASCII)); flush() }
       val reader = socket.getInputStream().bufferedReader(Charsets.US_ASCII)
-      val status = reader.readLine().split(' ')[1].toInt()
+      val statusLine = reader.readLine() ?: error("the server closed the connection without a reply")
+      val status = statusLine.split(' ')[1].toInt()
       val replyHeaders = generateSequence { reader.readLine()?.takeIf { it.isNotEmpty() } }
         .associate { it.substringBefore(':').trim().lowercase() to it.substringAfter(':').trim() }
       status to replyHeaders

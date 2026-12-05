@@ -645,6 +645,7 @@ class ApplyPipeline(
     if (snapshot == null) return base
     val packed = snapshot.files.mapNotNull(::packedResourceName).toSet()
     // One lookup per set of declarations (one descriptor has one): the gateway finds the class loaders once for all its icons.
+    // A plain map: DescriptorRules.apply asks its icons one after another on the Apply's own thread.
     val lookups = HashMap<Pair<List<String>, List<String>>, (String) -> Boolean>()
     return base.copy(iconExists = { ref, plugins, modules ->
       if (DescriptorRules.isReflectiveIcon(ref)) lookups.getOrPut(plugins to modules) { gw.iconLookup(plugins, modules) }(ref)

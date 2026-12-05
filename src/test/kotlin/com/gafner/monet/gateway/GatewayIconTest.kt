@@ -10,6 +10,7 @@ import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.extensions.PluginId
 import com.intellij.openapi.util.IconLoader
 import com.intellij.testFramework.LoggedErrorProcessor
+import java.awt.GraphicsEnvironment
 
 /** Whether a reflective icon reference loads in this IDE (spec "The check on Apply"), as `Platform263Gateway.iconExists` answers it. */
 class GatewayIconTest : MonetLightTestCase() {
@@ -96,7 +97,12 @@ class GatewayIconTest : MonetLightTestCase() {
    */
   fun testPlatformLoadsAPluginPathWithOrWithoutTheLeadingSlash() {
     val loader = loadProbePlugin(resources = mapOf("icons/probe.svg" to SVG))
-    // findIcon answers a path with a lazy icon even for a missing file: only drawing it shows whether the file loads.
+    // The platform strips the leading / before it asks the plugin's class loader, so both forms name the jar entry.
+    assertNotNull(loader.getResource("icons/probe.svg"))
+    // A headless IDE (CI) loads no icons at all: every path gives a 1x1 stand-in, so drawing proves something only with a
+    // display, as in the local gate. findIcon answers a path with a lazy icon even for a missing file: only drawing it shows
+    // whether the file loads.
+    if (GraphicsEnvironment.isHeadless()) return
     fun draws(path: String) = IconLoader.findIcon(path, loader)?.let { IconLoader.toImage(it, null) } != null
     assertTrue(draws("/icons/probe.svg"))
     assertTrue(draws("icons/probe.svg"))
