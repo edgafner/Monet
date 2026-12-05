@@ -295,8 +295,10 @@ class FakePlatformGateway(private val pluginsDir: Path, private val log: Mutable
   /** The reflective icon references this fake IDE has. */
   val knownIcons: MutableSet<String> = mutableSetOf("AllIcons.Toolwindows.ToolWindowPalette", "AllIcons.Nodes.Plugin")
 
-  override fun iconExists(reference: String, declaredPlugins: List<String>, declaredModules: List<String>): Boolean =
-    reference in knownIcons
+  override fun iconLookup(declaredPlugins: List<String>, declaredModules: List<String>): (String) -> Boolean {
+    record("iconLookup", (declaredPlugins + declaredModules).joinToString(","))
+    return { it in knownIcons }
+  }
 
   override fun compileClasspath(declaredPlugins: List<String>, declaredModules: List<String>): ClasspathResult {
     record("compileClasspath", (declaredPlugins + declaredModules).joinToString(","))

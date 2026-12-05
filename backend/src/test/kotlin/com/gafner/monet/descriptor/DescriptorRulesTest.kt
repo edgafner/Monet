@@ -313,6 +313,16 @@ class DescriptorRulesTest {
     assertEquals(listOf(refusal("AllIcons.X.T", "<typeIcon>")), r.problems)
   }
 
+  /**
+   * Spec "The check on Apply": the `icon` attribute of any extension element is checked, not only a tool window's, so an icon
+   * Claude puts on a settings page or a file type is held to the same rule.
+   */
+  @Test
+  fun iconOfAnyExtensionIsChecked() {
+    val r = apply(withExtension("""<applicationConfigurable id="c" instance="a.C" displayName="C" icon="AllIcons.X.C"/>"""), iconCtx) as Invalid
+    assertEquals(listOf(refusal("AllIcons.X.C", "<applicationConfigurable> c")), r.problems)
+  }
+
   @Test
   fun blankIconIsNotChecked() {
     assertIs<Ok>(apply(withExtension("""<toolWindow id="Health" factoryClass="a.F" icon=" "/>"""), iconCtx))

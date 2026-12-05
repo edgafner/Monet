@@ -39,7 +39,7 @@ class TestPluginJars(private val root: Path) {
     )
 
   /** A jar with the given descriptor and Java sources (relative path → source text). */
-  fun jar(fileName: String, pluginXml: String, javaSources: Map<String, String> = emptyMap()): Path {
+  fun jar(fileName: String, pluginXml: String, javaSources: Map<String, String> = emptyMap(), resources: Map<String, String> = emptyMap()): Path {
     val dir = root.resolve("jar-${counter++}").createDirectories()
     val classes = compile(dir.resolve("src"), dir.resolve("classes"), javaSources)
     val jar = dir.resolve(fileName)
@@ -54,6 +54,11 @@ class TestPluginJars(private val root: Path) {
           out.write(file.readBytes())
           out.closeEntry()
         }
+      }
+      for ((name, text) in resources) {
+        out.putNextEntry(JarEntry(name))
+        out.write(text.toByteArray(Charsets.UTF_8))
+        out.closeEntry()
       }
     }
     return jar

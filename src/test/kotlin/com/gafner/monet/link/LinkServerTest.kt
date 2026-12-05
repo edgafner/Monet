@@ -292,10 +292,12 @@ class LinkServerTest : MonetLightTestCase() {
       for (path in listOf("/v1/./state", "/v1/jobs/../state", "/v1/st%61te", "/v1//state/..", "/v1/a b")) {
         assertEquals(path, 400, rawStatus(path.replace(" ", "%20")))
       }
-      // A signed request whose body is just over the limit is refused the same way, and unsigned.
-      val big = call("/v1/state", body = ByteArray((1 shl 20) + 1) { ' '.code.toByte() })
-      assertEquals(413, big.status)
-      assertNull(big.header("x-monet-signature"))
+      // A signed request whose body is just over the limit is refused the same way, and unsigned. The body is never sent: the
+      // server answers from Content-Length and closes, and a client still writing then sees a reset instead of the answer.
+      val bigBody = ByteArray((1 shl 20) + 1) { ' '.code.toByte() }
+      val big = rawReply("/v1/state", bigBody.size.toLong(), signedHeaders("/v1/state", bigBody))
+      assertEquals(413, big.first)
+      assertNull(big.second["x-monet-signature"])
     }
   }
 
@@ -375,14 +377,35 @@ class LinkServerTest : MonetLightTestCase() {
   }
 
   /** The status code of a raw, unsigned HTTP/1.1 request ([target] as sent on the request line, [contentLength] declared, no body). */
-  private fun rawStatus(target: String, contentLength: Long = 0): Int =
+  private fun rawStatus(target: String, contentLength: Long = 0): Int = rawReply(target, contentLength).first
+
+  /** The status and lower-cased headers of a raw HTTP/1.1 request with [headers], [contentLength] declared and no body sent. */
+  private fun rawReply(target: String, contentLength: Long = 0, headers: Map<String, String> = emptyMap()): Pair<Int, Map<String, String>> =
     Socket("127.0.0.1", port).use { socket ->
       socket.soTimeout = 10_000
-      val request = "POST $target HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nContent-Length: $contentLength\r\nConnection: close\r\n\r\n"
+      val extra = headers.entries.joinToString("") { (k, v) -> "$k: $v\r\n" }
+      val request = "POST $target HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nContent-Length: $contentLength\r\n${extra}Connection: close\r\n\r\n"
       socket.getOutputStream().apply { write(request.toByteArray(Charsets.US_ASCII)); flush() }
-      val statusLine = socket.getInputStream().bufferedReader(Charsets.US_ASCII).readLine()
-      statusLine.split(' ')[1].toInt()
+      val reader = socket.getInputStream().bufferedReader(Charsets.US_ASCII)
+      val statusLine = reader.readLine() ?: error("the server closed the connection without a reply")
+      val status = statusLine.split(' ')[1].toInt()
+      val replyHeaders = generateSequence { reader.readLine()?.takeIf { it.isNotEmpty() } }
+        .associate { it.substringBefore(':').trim().lowercase() to it.substringAfter(':').trim() }
+      status to replyHeaders
     }
+
+  /** The headers [call] signs a POST of [body] to [path] with. */
+  private fun signedHeaders(path: String, body: ByteArray): Map<String, String> {
+    val nonce = HexFormat.of().formatHex(ByteArray(16).also(random::nextBytes))
+    val time = System.currentTimeMillis()
+    return mapOf(
+      "X-Monet-Nonce" to nonce,
+      "X-Monet-Time" to time.toString(),
+      "X-Monet-Session" to "test-session",
+      "X-Monet-Signature" to Signing.requestMac(token, "POST", path, nonce, time, body),
+      "Content-Type" to "application/json",
+    )
+  }
 
   private fun assertSigned(r: Reply) {
     assertEquals(r.sentNonce, r.header("x-monet-nonce"))
