@@ -51,6 +51,12 @@ plugin that already exists on Marketplace. Every step below is Jonathan's; nothi
    plugin, checks that the tag equals `version`, attaches the zip and opens the changelog PR, and opens a PR on
    `edgafner/dorka` that adds the version to `src/main/resources/plugins/monet.json` → merge that PR and publish dorka's
    release draft. There is no `publishPlugin` and no `PUBLISH_TOKEN` any more.
+   - **The release draft** *(2026-12-02)*: after each green `build.yml` run on `main`, a draft GitHub release waits for the
+     version in `gradle.properties`, with the `[Unreleased]` section as its notes and the tested commit as its target. So a
+     release is: merge the version-bump PR (changes under `[Unreleased]`, not a version section), wait for the build, open
+     the draft under Releases and publish it as a full release. A version that is already released gets no draft. Each
+     green build replaces every draft release, hand-made ones included, so change the notes in `CHANGELOG.md`, not in
+     the draft.
    - **Pre-releases** open no dorka PR: the zip stays on the GitHub release for manual testing. Promoting the
      pre-release to a release opens it.
    - **Secret:** the dorka PR needs the `DORKA_PR_TOKEN` secret in `edgafner/Monet`: a fine-grained token for
