@@ -1,6 +1,8 @@
 package com.gafner.monet.gateway
 
+import com.gafner.monet.descriptor.DescriptorRules
 import com.gafner.monet.store.CustomizationId
+import com.intellij.icons.AllIcons
 import com.intellij.ide.plugins.ContentModuleDescriptor
 import com.intellij.ide.plugins.DynamicPlugins
 import com.intellij.ide.plugins.IdeaPluginDescriptorImpl
@@ -33,6 +35,7 @@ import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.project.ProjectManager
 import com.intellij.openapi.updateSettings.impl.PluginUpdateSourceService
 import com.intellij.openapi.util.Disposer
+import com.intellij.openapi.util.IconLoader
 import com.intellij.openapi.wm.ToolWindowEP
 import com.intellij.openapi.wm.ToolWindowManager
 import kotlinx.coroutines.CompletableDeferred
@@ -365,6 +368,7 @@ class Platform263Gateway(
     val layout = BundledLayout.read()
     val jars = LinkedHashSet<Path>(layout.coreJars)
     val unresolved = ArrayList<String>()
+    val loaders = LinkedHashSet<ClassLoader>()
     // Identity: descriptors do not override equals.
     val visited = HashSet<IdeaPluginDescriptorImpl>()
 
@@ -415,16 +419,68 @@ class Platform263Gateway(
     for (id in declaredPlugins) {
       val descriptor = pluginSet.findEnabledPlugin(PluginId.getId(id))
       if (descriptor == null || isDisabled(descriptor.pluginId.idString) || isOurs(descriptor.pluginId.idString)) unresolved += id
-      else addPlugin(descriptor)
+      else {
+        addPlugin(descriptor)
+        descriptor.pluginClassLoader?.let { loaders += it }
+      }
     }
     for (name in declaredModules) {
       val module = pluginSet.findEnabledModule(PluginModuleId.getId(name, PluginModuleId.JETBRAINS_NAMESPACE))
-      if (module == null || isDisabled(module.pluginId.idString)) unresolved += name else addModule(module)
+      if (module == null || isDisabled(module.pluginId.idString)) unresolved += name
+      else {
+        addModule(module)
+        module.pluginClassLoader?.let { loaders += it }
+      }
     }
     val (present, missing) = jars.partition { Files.exists(it) }
     if (missing.isNotEmpty()) LOG.warn("compile classpath: ${missing.size} jar(s) named by the IDE do not exist: ${missing.joinToString()}")
-    return ClasspathResult(present, unresolved.distinct())
+    return ClasspathResult(present, unresolved.distinct(), loaders.toList())
   }
+
+  override fun iconExists(reference: String, declaredPlugins: List<String>, declaredModules: List<String>): Boolean {
+    if (!DescriptorRules.isReflectiveIcon(reference)) return false
+    val core = AllIcons::class.java.classLoader
+    if (reference.startsWith("AllIcons.") || (declaredPlugins.isEmpty() && declaredModules.isEmpty())) return iconLoads(reference, core)
+    // The platform logs a WARN with a stack trace for each loader that lacks the class, so the core loader is not asked first:
+    // every plugin and module class loader also sees the core classes. The declared plugins and modules come as the compile
+    // step finds them, so there is no second lookup of the IDE's plugin set.
+    val declared = compileClasspath(declaredPlugins, declaredModules).loaders.filter { it !== core }
+    if (declared.isEmpty()) return iconLoads(reference, core)
+    // A declared plugin's loader does not see another declared plugin's classes: ask only the loaders that have the class file,
+    // or all of them when none has it (a missing icon may log; a present one does not).
+    return declared.filter { hasIconClass(reference, it) }.ifEmpty { declared }.any { iconLoads(reference, it) }
+  }
+
+  /**
+   * Whether [loader] has a class file the platform could read [reference]'s field from: the part before the field, with each
+   * trailing `.` turned into `$` in turn for nested classes, as the platform tries them. A resource lookup logs nothing.
+   */
+  private fun hasIconClass(reference: String, loader: ClassLoader): Boolean {
+    var name = reference.substringBeforeLast('.', "")
+    while (name.isNotEmpty()) {
+      if (loader.getResource(name.replace('.', '/') + ".class") != null) return true
+      val dot = name.lastIndexOf('.')
+      if (dot < 0) return false
+      name = name.substring(0, dot) + '$' + name.substring(dot + 1)
+    }
+    return false
+  }
+
+  /** The public lookup: a missing class or field gives null (and a WARN in the log), never a placeholder icon. */
+  private fun iconLoads(reference: String, loader: ClassLoader): Boolean =
+    try {
+      IconLoader.findIcon(reference, loader) != null
+    } catch (e: ProcessCanceledException) {
+      throw e
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      LOG.debug("icon $reference did not load", e)
+      false
+    } catch (e: LinkageError) {
+      LOG.debug("icon $reference did not load", e)
+      false
+    }
 
   override fun extensionPoint(qualifiedName: String): ExtensionPointInfo? {
     // Application-level first, then project-level (the default project carries every project-level extension point).

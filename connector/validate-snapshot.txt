@@ -8,6 +8,8 @@ Validating hooks: <repo>/claude-plugin/hooks/hooks.json
   ❯ ./register.tsx gating hook with .catch: tool.run{tool=/"^mcp__monet__"/}
   ❯ ./register.tsx gating hook with .catch: classic.DirectoryAdded
   ❯ ./register.tsx calls: $.clock.now (via ioOf), $.clock.sleep (via ioOf), $.command.register, $.command.run, $.env.get (via knownOf), $.fs.exists (via ioOf), $.fs.list (via ioOf), $.fs.read, $.fs.stat (via ioOf), $.http.fetch (via ioOf), $.process.run (via knownOf), $.session.cwd, $.session.id (via linkFor), $.session.machine (via knownOf), $.session.version, $.tool.check (via workFolderAllowed), $.tool.register, $.ui.toast
+  ❯ ./register.tsx spelled at $.command.register: monet
+  ❯ ./register.tsx may register what it does not spell at: $.tool.register
   ❯ ./register.tsx env writes: nothing
   ❯ ./register.tsx env reads: APPDATA, HOME, USERPROFILE, XDG_DATA_HOME
 
@@ -62,9 +64,10 @@ Validating hooks: <repo>/claude-plugin/hooks/register.tsx
 Provides:
 
   ❯ modules: hooks/register.tsx
+  ❯ skills: monet:customization-icons
 
 Hosts: 127.0.0.1 (declared)
-Hosts not read for: modules (1)
+Hosts not read for: modules (1), skills (1)
 
 Plugin directory checks for <repo>/claude-plugin. The plugin directory is the catalog that plugins are submitted to; this is a subset of what it runs.
 

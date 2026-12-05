@@ -257,4 +257,107 @@ class DescriptorRulesTest {
     assertEquals(null, DescriptorRules.nameOf("<idea-plugin><name>X</name>"))
     assertEquals(null, DescriptorRules.nameOf("""<!DOCTYPE idea-plugin [<!ENTITY x "X">]><idea-plugin><name>&x;</name></idea-plugin>"""))
   }
+
+  // ---- icons ----
+
+  private val seen = mutableListOf<Triple<String, List<String>, List<String>>>()
+  private val iconCtx = ctx.copy(iconExists = { ref, p, m -> seen += Triple(ref, p, m); ref == "AllIcons.Nodes.Plugin" })
+
+  private fun refusal(ref: String, element: String) =
+    """refused: icon "$ref" on $element is not an icon of this IDE; use an AllIcons reference from https://intellij-icons.jetbrains.design/"""
+
+  private fun pathRefusal(ref: String, element: String) =
+    """refused: icon "$ref" on $element names no file of this customization's resources/ folder (resources/icons/x.svg is """ +
+      """written icon="/icons/x.svg"); or use an AllIcons reference from https://intellij-icons.jetbrains.design/"""
+
+  @Test
+  fun pathIconIsRefusedNamingTheResourcesFolder() {
+    val r = apply(withExtension("""<toolWindow id="H" factoryClass="a.F" icon="/icons/none.svg"/>"""), iconCtx) as Invalid
+    assertEquals(listOf(pathRefusal("/icons/none.svg", "<toolWindow> H")), r.problems)
+  }
+
+  /** The IDE reads `icons/MyIcons.png` as a class field (it contains "Icons."), so Claude is told how a file is written. */
+  @Test
+  fun reflectiveReferenceWithASlashIsToldAboutTheLeadingSlash() {
+    val r = apply(withExtension("""<toolWindow id="H" factoryClass="a.F" icon="icons/MyIcons.png"/>"""), iconCtx) as Invalid
+    assertEquals(
+      listOf(refusal("icons/MyIcons.png", "<toolWindow> H") + """; the IDE reads it as an icon class field: a file of your own is written with a leading / (icon="/icons/x.svg")"""),
+      r.problems,
+    )
+  }
+
+  @Test
+  fun knownIconPasses() {
+    assertIs<Ok>(apply(withExtension("""<toolWindow id="Health" factoryClass="a.F" icon="AllIcons.Nodes.Plugin"/>"""), iconCtx))
+  }
+
+  @Test
+  fun unknownToolWindowIconIsRefused() {
+    val r = apply(withExtension("""<toolWindow id="Health" factoryClass="a.F" icon="AllIcons.Nope.Nope"/>"""), iconCtx) as Invalid
+    assertEquals(listOf(refusal("AllIcons.Nope.Nope", "<toolWindow> Health")), r.problems)
+  }
+
+  @Test
+  fun actionGroupAndNestedActionIconsAreChecked() {
+    val xml = withChild(
+      """<actions><group id="g" icon="AllIcons.X.G"><action id="a" class="a.A" icon="AllIcons.X.A"/></group>""" +
+        """<action id="b" class="a.B" icon="AllIcons.Nodes.Plugin"/></actions>""",
+    )
+    val r = apply(xml, iconCtx) as Invalid
+    assertEquals(listOf(refusal("AllIcons.X.G", "<group> g"), refusal("AllIcons.X.A", "<action> a")), r.problems)
+  }
+
+  @Test
+  fun elementWithoutIdIsNamedByTag() {
+    val r = apply(withExtension("""<typeIcon className="a.T" icon="AllIcons.X.T"/>"""), iconCtx) as Invalid
+    assertEquals(listOf(refusal("AllIcons.X.T", "<typeIcon>")), r.problems)
+  }
+
+  @Test
+  fun blankIconIsNotChecked() {
+    assertIs<Ok>(apply(withExtension("""<toolWindow id="Health" factoryClass="a.F" icon=" "/>"""), iconCtx))
+    assertTrue(seen.isEmpty())
+  }
+
+  @Test
+  fun iconProblemsComeAfterTheOthers() {
+    val xml = withChild("""<extensions defaultExtensionNs="com.intellij"><toolWindow id="H" factoryClass="a.F" icon="AllIcons.X.H"/></extensions><depends>x</depends>""")
+    val r = apply(xml, iconCtx) as Invalid
+    assertEquals(2, r.problems.size)
+    assertContains(r.problems[0], "<depends>")
+    assertEquals(refusal("AllIcons.X.H", "<toolWindow> H"), r.problems[1])
+  }
+
+  @Test
+  fun declaredPluginsAndModulesReachTheCheck() {
+    val c = iconCtx.copy(availablePlugins = ctx.availablePlugins + "Git4Idea", availableModules = ctx.availableModules + "intellij.platform.vcs.dvcs")
+    val xml = depOn("Git4Idea")
+      .replace("</dependencies>", """<module name="intellij.platform.vcs.dvcs"/></dependencies>""")
+      .replace("</idea-plugin>", """<actions><action id="b" class="a.B" icon="AllIcons.Nodes.Plugin"/></actions></idea-plugin>""")
+    assertIs<Ok>(apply(xml, c))
+    assertEquals(
+      Triple("AllIcons.Nodes.Plugin", listOf("com.intellij.modules.platform", "Git4Idea"), listOf("intellij.platform.vcs.dvcs")),
+      seen.single(),
+    )
+  }
+
+  @Test
+  fun defaultContextAcceptsAnyIcon() {
+    assertIs<Ok>(apply(withExtension("""<toolWindow id="H" factoryClass="a.F" icon="AllIcons.Nope.Nope"/>""")))
+  }
+
+  @Test
+  fun reflectiveRule() {
+    assertTrue(DescriptorRules.isReflectiveIcon("AllIcons.Nodes.Plugin"))
+    assertTrue(DescriptorRules.isReflectiveIcon("com.intellij.vcs.git.icons.GitIcons.Worktree"))
+    assertTrue(DescriptorRules.isReflectiveIcon("Badge.Foo"))
+    assertFalse(DescriptorRules.isReflectiveIcon("/icons/x.svg"))
+    assertFalse(DescriptorRules.isReflectiveIcon("icons/x.svg"))
+    assertFalse(DescriptorRules.isReflectiveIcon("x.svg"))
+    assertFalse(DescriptorRules.isReflectiveIcon("AllIcons.X.svg"))
+    assertFalse(DescriptorRules.isReflectiveIcon("/AllIcons.Nodes.Plugin"))
+    assertFalse(DescriptorRules.isReflectiveIcon("Nope"))
+    // as the platform rule has it: "Icons." and no leading / make a class field reference, even with a file extension
+    assertTrue(DescriptorRules.isReflectiveIcon("icons/MyIcons.png"))
+  }
 }

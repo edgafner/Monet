@@ -135,6 +135,17 @@ interface PlatformGateway {
   fun compileClasspath(declaredPlugins: List<String>, declaredModules: List<String>): ClasspathResult
 
   /**
+   * Whether the reflective icon [reference] (`AllIcons.Nodes.Plugin`, `com.intellij.vcs.git.icons.GitIcons.Worktree`) loads in
+   * this IDE, from the core class loader or the class loader of one of [declaredPlugins] or [declaredModules] (found as
+   * [compileClasspath] finds them: enabled only, never ours, aliases resolved). False for a resource path and for an empty
+   * string: those are not asked here. A reference that does not load gives false; reading the declared plugins and modules
+   * can throw, as [compileClasspath] can.
+   *
+   * @throws java.io.IOException when the IDE's plugin layout cannot be read, as [compileClasspath] throws it
+   */
+  fun iconExists(reference: String, declaredPlugins: List<String>, declaredModules: List<String>): Boolean
+
+  /**
    * The extension point [qualifiedName] (`com.intellij.toolWindow`): application-level, else project-level (looked up in the
    * default project), or null when the IDE has none by that name.
    */
@@ -210,8 +221,11 @@ sealed interface Preflight {
   data class RestartNeeded(val otherPlugins: List<String>, val reason: String) : Preflight
 }
 
-/** [jars] in classpath order (core first); [unresolved] are declared plugin ids and module names the IDE does not have enabled. */
-data class ClasspathResult(val jars: List<Path>, val unresolved: List<String>)
+/**
+ * [jars] in classpath order (core first); [unresolved] are declared plugin ids and module names the IDE does not have enabled;
+ * [loaders] are the class loaders of the declared plugins and modules it does have (aliases resolved), for icon lookups.
+ */
+data class ClasspathResult(val jars: List<Path>, val unresolved: List<String>, val loaders: List<ClassLoader> = emptyList())
 
 /** One extension point: its qualified [name], and whether plugins can add to it and remove from it without a restart ([dynamic]). */
 data class ExtensionPointInfo(val name: String, val dynamic: Boolean)

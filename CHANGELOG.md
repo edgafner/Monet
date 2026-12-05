@@ -4,7 +4,13 @@
 
 ## [Unreleased]
 
+### Added
+
+- 🎨 Claude gives tool windows and actions a shipped IntelliJ icon, and Apply refuses an icon the IDE does not have
+
 ## [2026.3.2] - 2026-12-02
+
+### Changed
 
 - 📦 The IDE plugin installs and updates from dorkag.com's plugin repository (Settings → Plugins → Manage Plugin Repositories)
 

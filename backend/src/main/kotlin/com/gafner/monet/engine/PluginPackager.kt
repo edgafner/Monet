@@ -45,7 +45,7 @@ class PluginPackager(private val gw: PlatformGateway) {
       if (entries.put(name, Source.File(file)) != null) return PackResult.Mismatch("duplicate entry $name: the compiler output has a file at the descriptor's path")
     }
     for (rel in snapshot.files) {
-      val name = resourceName(rel) ?: continue
+      val name = packedResourceName(rel) ?: continue
       val file = snapshot.dir.resolve(rel)
       if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) return PackResult.Mismatch("the snapshot's $rel is not a plain file")
       if (entries.put(name, Source.File(file)) != null) {
@@ -132,20 +132,21 @@ class PluginPackager(private val gw: PlatformGateway) {
     /** 2000-01-01T00:00:00Z: a jar entry time inside the DOS date range. */
     const val FIXED_TIME = 946_684_800_000L
 
-    /**
-     * The jar path of snapshot file [rel] when it is a resource (`resources/<path>` → `<path>`), else null. The first segment is
-     * compared case-insensitively, as the copier's resource rules compare it, so every file those rules checked is packed.
-     */
-    fun resourceName(rel: String): String? {
-      val slash = rel.indexOf('/')
-      if (slash <= 0 || !rel.substring(0, slash).equals("resources", ignoreCase = true)) return null
-      return rel.substring(slash + 1).takeIf { it.isNotEmpty() }
-    }
-
     fun privateFile(): Array<FileAttribute<*>> =
       if ("posix" in FileSystems.getDefault().supportedFileAttributeViews()) {
         arrayOf(PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")))
       }
       else emptyArray()
   }
+}
+
+/**
+ * The jar path of snapshot file [rel] when it is a resource (`resources/<path>` → `<path>`), else null. The first segment is
+ * compared case-insensitively, as the copier's resource rules compare it, so every file those rules checked is packed. The
+ * Apply's icon check asks the same question.
+ */
+internal fun packedResourceName(rel: String): String? {
+  val slash = rel.indexOf('/')
+  if (slash <= 0 || !rel.substring(0, slash).equals("resources", ignoreCase = true)) return null
+  return rel.substring(slash + 1).takeIf { it.isNotEmpty() }
 }
