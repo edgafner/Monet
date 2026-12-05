@@ -2,10 +2,11 @@
 # - Build the plugin ZIP with the 'buildPlugin' task and upload it as a workflow artifact.
 # - Run the tier a test gate (verifyTestCounts -Ptier=a: root, backend and connector tests) and upload reports on failure.
 #   Tier b (IDE Starter UI tests) is run-ui-tests.yml, on a PR with the `ready` label or by hand; tier c is by hand.
-# Releases are release.yml, started by a GitHub release.
 # No secret other than GITHUB_TOKEN may be used here: fork PRs run this workflow.
 # - Run the 'checkInternalApiBaseline' task (verifyPlugin, then the internal API usage count against the baseline in gradle.properties)
 #   and upload Plugin Verifier reports.
+# - On main, after the jobs above pass, keep a draft GitHub release for the version in gradle.properties (releaseDraft).
+#   Releases are release.yml, started when that draft is published.
 #
 # The workflow is triggered on pushes to the 'main' branch and on pull_request events.
 #
@@ -159,3 +160,67 @@ jobs:
         with:
           name: pluginVerifier-result
           path: ${{ github.workspace }}/build/reports/pluginVerifier
+
+  # After a green build on main, keep one draft GitHub release for the version in gradle.properties, with the CHANGELOG's
+  # [Unreleased] section as its notes. Publishing the draft (by hand, as a full release) starts release.yml: a release
+  # made with GITHUB_TOKEN would not start other workflows, so the draft is never published here.
+  # Two runs never overlap: the workflow's concurrency group (per ref, cancel-in-progress) cancels the older run on main.
+  releaseDraft:
+    name: Release draft
+    if: github.event_name == 'push'
+    needs: [ build, test, verify ]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+
+      # Check out the current repository
+      - name: Fetch Sources
+        uses: actions/checkout@v7
+
+      # Set up the Java environment for the next steps
+      - name: Setup Java
+        uses: actions/setup-java@v6.3.0
+        with:
+          distribution: zulu
+          java-version: 25
+
+      # Setup Gradle
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-read-only: true
+
+      # Replace the old drafts, hand edits included, with one for this commit: edit the notes in CHANGELOG.md, not in the
+      # draft. A version that is already released gets no draft: bump the version to draft the next one.
+      - name: Create Release Draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -o pipefail
+          VERSION="$(./gradlew properties --property version --quiet --console=plain --no-scan | tail -n 1 | cut -f2- -d ' ')"
+          if [ -z "$VERSION" ]; then echo "::error::could not read the version from gradle.properties"; exit 1; fi
+
+          # Assigned on its own line: a failing gh fails the step instead of looking like "no release".
+          RELEASED="$(gh release list --exclude-drafts --limit 100 --json tagName --jq '.[].tagName')"
+          if printf '%s\n' "$RELEASED" | grep -qxF "$VERSION" || git ls-remote --exit-code --tags origin "refs/tags/$VERSION" >/dev/null; then
+            echo "::notice::$VERSION is already released; bump the version in gradle.properties and plugin.json to draft the next release"
+            exit 0
+          fi
+
+          NOTES="$RUNNER_TEMP/release_note.md"
+          ./gradlew getChangelog --unreleased --no-header --quiet --console=plain --no-scan --output-file="$NOTES"
+          if ! grep -q '[^[:space:]]' "$NOTES"; then
+            echo "::warning::CHANGELOG [Unreleased] is empty; the draft has no notes"
+          fi
+
+          # The new draft first, then the old ones go: a failure here leaves the previous draft in place, and a run cancelled
+          # in between leaves one extra draft that the next run removes.
+          NEW_ID="$(gh api -X POST "repos/$GITHUB_REPOSITORY/releases" -f tag_name="$VERSION" -f name="$VERSION" \
+            -f target_commitish="$GITHUB_SHA" -F draft=true -F body=@"$NOTES" --jq .id)"
+          if [ -z "$NEW_ID" ]; then echo "::error::the draft release was not created"; exit 1; fi
+          OLD="$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq ".[] | select(.draft == true and .id != $NEW_ID) | .id")"
+          for id in $OLD; do
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$id" || echo "::warning::could not delete old draft $id; the next run removes it"
+          done
+          echo "::notice::draft release $VERSION for $GITHUB_SHA: review it under Releases and publish it as a full release"
