@@ -168,6 +168,19 @@ class ApplyPipelineTest {
     assertEquals(0, compiler.calls)
   }
 
+  /** The gateway finds the declared plugins' class loaders once per Apply, not once per icon (each find reads the IDE layout). */
+  @Test fun iconsShareOneLookupPerApply() {
+    val xml = Xml(
+      withIcon("AllIcons.Nodes.Plugin").text.replace(
+        "</idea-plugin>",
+        """<actions><action id="h.a" class="health.A" icon="AllIcons.Toolwindows.ToolWindowPalette"/>""" +
+          """<action id="h.b" class="health.B" icon="AllIcons.Nodes.Plugin"/></actions></idea-plugin>""",
+      ),
+    )
+    assertEquals(Outcome.LOADED, apply(xml).outcome)
+    assertEquals(1, gw.calls.count { it.startsWith("iconLookup:") })
+  }
+
   @Test fun rebuildDoesNotCheckIcons() {
     assertEquals(Outcome.LOADED, apply(withIcon("AllIcons.Nodes.Plugin")).outcome)
     gw.knownIcons.clear()

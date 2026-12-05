@@ -644,8 +644,11 @@ class ApplyPipeline(
     val base = DescriptorContext(id, version, gw.ideBranch(), gw.availablePluginIds(), gw.availableModuleNames(), gw.composeEnabled())
     if (snapshot == null) return base
     val packed = snapshot.files.mapNotNull(::packedResourceName).toSet()
+    // One lookup per set of declarations (one descriptor has one): the gateway finds the class loaders once for all its icons.
+    val lookups = HashMap<Pair<List<String>, List<String>>, (String) -> Boolean>()
     return base.copy(iconExists = { ref, plugins, modules ->
-      if (DescriptorRules.isReflectiveIcon(ref)) gw.iconExists(ref, plugins, modules) else ref.removePrefix("/") in packed
+      if (DescriptorRules.isReflectiveIcon(ref)) lookups.getOrPut(plugins to modules) { gw.iconLookup(plugins, modules) }(ref)
+      else ref.removePrefix("/") in packed
     })
   }
 

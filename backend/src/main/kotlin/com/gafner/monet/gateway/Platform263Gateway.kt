@@ -437,33 +437,22 @@ class Platform263Gateway(
     return ClasspathResult(present, unresolved.distinct(), loaders.toList())
   }
 
-  override fun iconExists(reference: String, declaredPlugins: List<String>, declaredModules: List<String>): Boolean {
-    if (!DescriptorRules.isReflectiveIcon(reference)) return false
+  override fun iconLookup(declaredPlugins: List<String>, declaredModules: List<String>): (String) -> Boolean {
     val core = AllIcons::class.java.classLoader
-    if (reference.startsWith("AllIcons.") || (declaredPlugins.isEmpty() && declaredModules.isEmpty())) return iconLoads(reference, core)
-    // The platform logs a WARN with a stack trace for each loader that lacks the class, so the core loader is not asked first:
-    // every plugin and module class loader also sees the core classes. The declared plugins and modules come as the compile
-    // step finds them, so there is no second lookup of the IDE's plugin set.
-    val declared = compileClasspath(declaredPlugins, declaredModules).loaders.filter { it !== core }
-    if (declared.isEmpty()) return iconLoads(reference, core)
-    // A declared plugin's loader does not see another declared plugin's classes: ask only the loaders that have the class file,
-    // or all of them when none has it (a missing icon may log; a present one does not).
-    return declared.filter { hasIconClass(reference, it) }.ifEmpty { declared }.any { iconLoads(reference, it) }
-  }
-
-  /**
-   * Whether [loader] has a class file the platform could read [reference]'s field from: the part before the field, with each
-   * trailing `.` turned into `$` in turn for nested classes, as the platform tries them. A resource lookup logs nothing.
-   */
-  private fun hasIconClass(reference: String, loader: ClassLoader): Boolean {
-    var name = reference.substringBeforeLast('.', "")
-    while (name.isNotEmpty()) {
-      if (loader.getResource(name.replace('.', '/') + ".class") != null) return true
-      val dot = name.lastIndexOf('.')
-      if (dot < 0) return false
-      name = name.substring(0, dot) + '$' + name.substring(dot + 1)
+    // Found at most once per lookup, and only for an icon outside AllIcons: finding them reads the IDE's plugin layout. They come
+    // as the compile step finds them, so there is no second lookup of the IDE's plugin set. The core loader is left out: every
+    // plugin and module class loader also sees the core classes.
+    val declared by lazy {
+      if (declaredPlugins.isEmpty() && declaredModules.isEmpty()) emptyList()
+      else compileClasspath(declaredPlugins, declaredModules).loaders.filter { it !== core }
     }
-    return false
+    return { reference ->
+      when {
+        !DescriptorRules.isReflectiveIcon(reference) -> false
+        reference.startsWith("AllIcons.") -> iconLoads(reference, core)
+        else -> iconInLoaders(reference, declared, core) { iconLoads(reference, it) }
+      }
+    }
   }
 
   /** The public lookup: a missing class or field gives null (and a WARN in the log), never a placeholder icon. */
@@ -833,4 +822,27 @@ class Platform263Gateway(
 
     private fun jarName(hash12: String): String = "monet-$hash12.jar"
   }
+}
+
+/**
+ * Asks [loads] with the class loaders a reflective icon [reference] may come from: [core] when nothing is declared; otherwise only
+ * the [declared] loaders (plugins or modules) that have the icon's class file, or all of them when none has it. The platform logs
+ * a WARN with a stack trace for each loader that lacks the class, so an icon that exists leaves none.
+ */
+internal fun iconInLoaders(reference: String, declared: List<ClassLoader>, core: ClassLoader, loads: (ClassLoader) -> Boolean): Boolean =
+  if (declared.isEmpty()) loads(core) else declared.filter { hasIconClass(reference, it) }.ifEmpty { declared }.any(loads)
+
+/**
+ * Whether [loader] has a class file the platform could read [reference]'s field from: the part before the field, with each
+ * trailing `.` turned into `$` in turn for nested classes, as the platform tries them. A resource lookup logs nothing.
+ */
+internal fun hasIconClass(reference: String, loader: ClassLoader): Boolean {
+  var name = reference.substringBeforeLast('.', "")
+  while (name.isNotEmpty()) {
+    if (loader.getResource(name.replace('.', '/') + ".class") != null) return true
+    val dot = name.lastIndexOf('.')
+    if (dot < 0) return false
+    name = name.substring(0, dot) + '$' + name.substring(dot + 1)
+  }
+  return false
 }

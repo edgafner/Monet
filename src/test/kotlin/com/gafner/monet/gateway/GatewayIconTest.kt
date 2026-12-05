@@ -8,6 +8,7 @@ import com.intellij.ide.plugins.PluginXmlPathResolver
 import com.intellij.ide.plugins.loadDescriptor
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.extensions.PluginId
+import com.intellij.openapi.util.IconLoader
 import com.intellij.testFramework.LoggedErrorProcessor
 
 /** Whether a reflective icon reference loads in this IDE (spec "The check on Apply"), as `Platform263Gateway.iconExists` answers it. */
@@ -83,12 +84,36 @@ class GatewayIconTest : MonetLightTestCase() {
     assertEquals(emptyList<String>(), warnings.filter { "ProbeIcons" in it })
   }
 
+  /** A declared module is resolved as the compile step resolves it; in a light test its loader is the core one, which has the class. */
+  fun testIconFoundWithADeclaredModule() {
+    assertTrue(gw.iconExists("com.intellij.vcs.git.icons.GitIcons.Worktree", emptyList(), listOf("intellij.platform.jewel.ui")))
+    assertFalse(gw.iconExists("com.intellij.vcs.git.icons.GitIcons.Nope", emptyList(), listOf("intellij.platform.jewel.ui")))
+  }
+
+  /**
+   * Apply accepts `icons/x.svg` and `/icons/x.svg` for a packed `resources/icons/x.svg` (ApplyPipeline.context): this pins that
+   * the platform loads both forms from a plugin's own jar, and nothing for a file the jar lacks.
+   */
+  fun testPlatformLoadsAPluginPathWithOrWithoutTheLeadingSlash() {
+    val loader = loadProbePlugin(resources = mapOf("icons/probe.svg" to SVG))
+    // findIcon answers a path with a lazy icon even for a missing file: only drawing it shows whether the file loads.
+    fun draws(path: String) = IconLoader.findIcon(path, loader)?.let { IconLoader.toImage(it, null) } != null
+    assertTrue(draws("/icons/probe.svg"))
+    assertTrue(draws("icons/probe.svg"))
+    assertFalse(draws("/icons/none.svg"))
+  }
+
   fun testPathIsNotAskedHere() {
     assertFalse(gw.iconExists("/icons/x.svg", emptyList(), emptyList()))
     assertFalse(gw.iconExists("", emptyList(), emptyList()))
   }
 
-  private fun loadProbePlugin(id: String = PROBE_ID, jarName: String = "monet-probe-icons.jar", iconClass: String = "ProbeIcons") {
+  private fun loadProbePlugin(
+    id: String = PROBE_ID,
+    jarName: String = "monet-probe-icons.jar",
+    iconClass: String = "ProbeIcons",
+    resources: Map<String, String> = emptyMap(),
+  ): ClassLoader {
     // monet-*.jar: tearDown deletes the installed copy from the plugins folder; testPluginIds makes it unload the plugin.
     val jar = TestPluginJars(tmpHome.resolve("jars")).jar(
       jarName,
@@ -107,17 +132,20 @@ class GatewayIconTest : MonetLightTestCase() {
           "package com.example.probe; public final class $iconClass { public static final javax.swing.Icon Probe = " +
           "new javax.swing.ImageIcon(new java.awt.image.BufferedImage(16, 16, java.awt.image.BufferedImage.TYPE_INT_ARGB)); }",
       ),
+      resources,
     )
     val descriptor = loadDescriptor(jar, false, PluginXmlPathResolver.DEFAULT_PATH_RESOLVER)!!
     testPluginIds += id
     var loaded = false
     ApplicationManager.getApplication().invokeAndWait { loaded = PluginInstaller.installAndLoadDynamicPlugin(jar, descriptor) }
     assertTrue("the probe plugin $id loads", loaded && PluginManagerCore.isLoaded(PluginId.getId(id)))
+    return PluginManagerCore.getPlugin(PluginId.getId(id))!!.pluginClassLoader!!
   }
 
   private companion object {
     const val PROBE_ID = "com.example.probe"
     const val PROBE_ICON = "com.example.probe.ProbeIcons.Probe"
     const val PROBE2_ID = "com.example.probe2"
+    const val SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16"/></svg>"""
   }
 }
