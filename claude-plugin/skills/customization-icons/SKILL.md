@@ -64,4 +64,5 @@ Never copy icon files. Write the reference:
 ## 5. When Apply refuses an icon
 
 `customization_apply` answers INVALID with `refused: icon "<ref>" on <element> is not an icon of this IDE` when this IDE
-cannot load a reference, or when a path names no file under `resources/`. Fix the reference (step 2 or 3) and apply again.
+cannot load a reference, and with `refused: icon "<ref>" on <element> names no file of this customization's resources/ folder`
+when a path names no packed file. Fix the reference (step 2 or 3) or the path, and apply again.

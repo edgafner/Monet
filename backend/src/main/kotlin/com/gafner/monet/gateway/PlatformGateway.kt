@@ -138,7 +138,10 @@ interface PlatformGateway {
    * Whether the reflective icon [reference] (`AllIcons.Nodes.Plugin`, `com.intellij.vcs.git.icons.GitIcons.Worktree`) loads in
    * this IDE, from the core class loader or the class loader of one of [declaredPlugins] or [declaredModules] (found as
    * [compileClasspath] finds them: enabled only, never ours, aliases resolved). False for a resource path and for an empty
-   * string: those are not asked here. Never throws, except cancellation.
+   * string: those are not asked here. A reference that does not load gives false; reading the declared plugins and modules
+   * can throw, as [compileClasspath] can.
+   *
+   * @throws java.io.IOException when the IDE's plugin layout cannot be read, as [compileClasspath] throws it
    */
   fun iconExists(reference: String, declaredPlugins: List<String>, declaredModules: List<String>): Boolean
 

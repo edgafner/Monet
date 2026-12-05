@@ -62,19 +62,40 @@ class GatewayIconTest : MonetLightTestCase() {
     assertEquals(emptyList<String>(), warnings.filter { "ProbeIcons" in it })
   }
 
+  /**
+   * A declared plugin's class loader does not see another declared plugin's classes, so asking the first one for the second
+   * one's icon would log a WARN although the icon exists.
+   */
+  fun testIconOfTheSecondDeclaredPluginLogsNoWarning() {
+    loadProbePlugin(PROBE2_ID, "monet-probe2-icons.jar", "Probe2Icons")
+    loadProbePlugin()
+    val warnings = mutableListOf<String>()
+    var exists = false
+    LoggedErrorProcessor.executeWith<Throwable>(object : LoggedErrorProcessor() {
+      override fun processWarn(category: String, message: String, t: Throwable?): Boolean {
+        warnings += message
+        return super.processWarn(category, message, t)
+      }
+    }) {
+      exists = gw.iconExists(PROBE_ICON, listOf(PROBE2_ID, PROBE_ID), emptyList())
+    }
+    assertTrue(exists)
+    assertEquals(emptyList<String>(), warnings.filter { "ProbeIcons" in it })
+  }
+
   fun testPathIsNotAskedHere() {
     assertFalse(gw.iconExists("/icons/x.svg", emptyList(), emptyList()))
     assertFalse(gw.iconExists("", emptyList(), emptyList()))
   }
 
-  private fun loadProbePlugin() {
+  private fun loadProbePlugin(id: String = PROBE_ID, jarName: String = "monet-probe-icons.jar", iconClass: String = "ProbeIcons") {
     // monet-*.jar: tearDown deletes the installed copy from the plugins folder; testPluginIds makes it unload the plugin.
     val jar = TestPluginJars(tmpHome.resolve("jars")).jar(
-      "monet-probe-icons.jar",
+      jarName,
       """
         <idea-plugin>
-          <id>$PROBE_ID</id>
-          <name>Probe icons</name>
+          <id>$id</id>
+          <name>$iconClass</name>
           <version>1</version>
           <vendor>Monet</vendor>
           <idea-version since-build="263" until-build="263.*"/>
@@ -82,20 +103,21 @@ class GatewayIconTest : MonetLightTestCase() {
         </idea-plugin>
       """.trimIndent(),
       mapOf(
-        "com/example/probe/ProbeIcons.java" to
-          "package com.example.probe; public final class ProbeIcons { public static final javax.swing.Icon Probe = " +
+        "com/example/probe/$iconClass.java" to
+          "package com.example.probe; public final class $iconClass { public static final javax.swing.Icon Probe = " +
           "new javax.swing.ImageIcon(new java.awt.image.BufferedImage(16, 16, java.awt.image.BufferedImage.TYPE_INT_ARGB)); }",
       ),
     )
     val descriptor = loadDescriptor(jar, false, PluginXmlPathResolver.DEFAULT_PATH_RESOLVER)!!
-    testPluginIds += PROBE_ID
+    testPluginIds += id
     var loaded = false
     ApplicationManager.getApplication().invokeAndWait { loaded = PluginInstaller.installAndLoadDynamicPlugin(jar, descriptor) }
-    assertTrue("the probe plugin loads", loaded && PluginManagerCore.isLoaded(PluginId.getId(PROBE_ID)))
+    assertTrue("the probe plugin $id loads", loaded && PluginManagerCore.isLoaded(PluginId.getId(id)))
   }
 
   private companion object {
     const val PROBE_ID = "com.example.probe"
     const val PROBE_ICON = "com.example.probe.ProbeIcons.Probe"
+    const val PROBE2_ID = "com.example.probe2"
   }
 }

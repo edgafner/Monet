@@ -643,7 +643,7 @@ class ApplyPipeline(
   private fun context(id: CustomizationId, version: Int, snapshot: Snapshot? = null): DescriptorContext {
     val base = DescriptorContext(id, version, gw.ideBranch(), gw.availablePluginIds(), gw.availableModuleNames(), gw.composeEnabled())
     if (snapshot == null) return base
-    val packed = snapshot.files.mapNotNull(PluginPackager::resourceName).toSet()
+    val packed = snapshot.files.mapNotNull(::packedResourceName).toSet()
     return base.copy(iconExists = { ref, plugins, modules ->
       if (DescriptorRules.isReflectiveIcon(ref)) gw.iconExists(ref, plugins, modules) else ref.removePrefix("/") in packed
     })

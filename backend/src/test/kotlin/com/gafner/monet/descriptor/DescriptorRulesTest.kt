@@ -266,6 +266,26 @@ class DescriptorRulesTest {
   private fun refusal(ref: String, element: String) =
     """refused: icon "$ref" on $element is not an icon of this IDE; use an AllIcons reference from https://intellij-icons.jetbrains.design/"""
 
+  private fun pathRefusal(ref: String, element: String) =
+    """refused: icon "$ref" on $element names no file of this customization's resources/ folder (resources/icons/x.svg is """ +
+      """written icon="/icons/x.svg"); or use an AllIcons reference from https://intellij-icons.jetbrains.design/"""
+
+  @Test
+  fun pathIconIsRefusedNamingTheResourcesFolder() {
+    val r = apply(withExtension("""<toolWindow id="H" factoryClass="a.F" icon="/icons/none.svg"/>"""), iconCtx) as Invalid
+    assertEquals(listOf(pathRefusal("/icons/none.svg", "<toolWindow> H")), r.problems)
+  }
+
+  /** The IDE reads `icons/MyIcons.png` as a class field (it contains "Icons."), so Claude is told how a file is written. */
+  @Test
+  fun reflectiveReferenceWithASlashIsToldAboutTheLeadingSlash() {
+    val r = apply(withExtension("""<toolWindow id="H" factoryClass="a.F" icon="icons/MyIcons.png"/>"""), iconCtx) as Invalid
+    assertEquals(
+      listOf(refusal("icons/MyIcons.png", "<toolWindow> H") + """; the IDE reads it as an icon class field: a file of your own is written with a leading / (icon="/icons/x.svg")"""),
+      r.problems,
+    )
+  }
+
   @Test
   fun knownIconPasses() {
     assertIs<Ok>(apply(withExtension("""<toolWindow id="Health" factoryClass="a.F" icon="AllIcons.Nodes.Plugin"/>"""), iconCtx))
@@ -280,17 +300,17 @@ class DescriptorRulesTest {
   @Test
   fun actionGroupAndNestedActionIconsAreChecked() {
     val xml = withChild(
-      """<actions><group id="g" icon="X.G"><action id="a" class="a.A" icon="X.A"/></group>""" +
+      """<actions><group id="g" icon="AllIcons.X.G"><action id="a" class="a.A" icon="AllIcons.X.A"/></group>""" +
         """<action id="b" class="a.B" icon="AllIcons.Nodes.Plugin"/></actions>""",
     )
     val r = apply(xml, iconCtx) as Invalid
-    assertEquals(listOf(refusal("X.G", "<group> g"), refusal("X.A", "<action> a")), r.problems)
+    assertEquals(listOf(refusal("AllIcons.X.G", "<group> g"), refusal("AllIcons.X.A", "<action> a")), r.problems)
   }
 
   @Test
   fun elementWithoutIdIsNamedByTag() {
-    val r = apply(withExtension("""<typeIcon className="a.T" icon="X.T"/>"""), iconCtx) as Invalid
-    assertEquals(listOf(refusal("X.T", "<typeIcon>")), r.problems)
+    val r = apply(withExtension("""<typeIcon className="a.T" icon="AllIcons.X.T"/>"""), iconCtx) as Invalid
+    assertEquals(listOf(refusal("AllIcons.X.T", "<typeIcon>")), r.problems)
   }
 
   @Test
@@ -301,11 +321,11 @@ class DescriptorRulesTest {
 
   @Test
   fun iconProblemsComeAfterTheOthers() {
-    val xml = withChild("""<extensions defaultExtensionNs="com.intellij"><toolWindow id="H" factoryClass="a.F" icon="X.H"/></extensions><depends>x</depends>""")
+    val xml = withChild("""<extensions defaultExtensionNs="com.intellij"><toolWindow id="H" factoryClass="a.F" icon="AllIcons.X.H"/></extensions><depends>x</depends>""")
     val r = apply(xml, iconCtx) as Invalid
     assertEquals(2, r.problems.size)
     assertContains(r.problems[0], "<depends>")
-    assertEquals(refusal("X.H", "<toolWindow> H"), r.problems[1])
+    assertEquals(refusal("AllIcons.X.H", "<toolWindow> H"), r.problems[1])
   }
 
   @Test
@@ -337,5 +357,7 @@ class DescriptorRulesTest {
     assertFalse(DescriptorRules.isReflectiveIcon("AllIcons.X.svg"))
     assertFalse(DescriptorRules.isReflectiveIcon("/AllIcons.Nodes.Plugin"))
     assertFalse(DescriptorRules.isReflectiveIcon("Nope"))
+    // as the platform rule has it: "Icons." and no leading / make a class field reference, even with a file extension
+    assertTrue(DescriptorRules.isReflectiveIcon("icons/MyIcons.png"))
   }
 }

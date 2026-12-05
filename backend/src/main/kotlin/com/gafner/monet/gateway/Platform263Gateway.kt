@@ -445,7 +445,25 @@ class Platform263Gateway(
     // every plugin and module class loader also sees the core classes. The declared plugins and modules come as the compile
     // step finds them, so there is no second lookup of the IDE's plugin set.
     val declared = compileClasspath(declaredPlugins, declaredModules).loaders.filter { it !== core }
-    return if (declared.isEmpty()) iconLoads(reference, core) else declared.any { iconLoads(reference, it) }
+    if (declared.isEmpty()) return iconLoads(reference, core)
+    // A declared plugin's loader does not see another declared plugin's classes: ask only the loaders that have the class file,
+    // or all of them when none has it (a missing icon may log; a present one does not).
+    return declared.filter { hasIconClass(reference, it) }.ifEmpty { declared }.any { iconLoads(reference, it) }
+  }
+
+  /**
+   * Whether [loader] has a class file the platform could read [reference]'s field from: the part before the field, with each
+   * trailing `.` turned into `$` in turn for nested classes, as the platform tries them. A resource lookup logs nothing.
+   */
+  private fun hasIconClass(reference: String, loader: ClassLoader): Boolean {
+    var name = reference.substringBeforeLast('.', "")
+    while (name.isNotEmpty()) {
+      if (loader.getResource(name.replace('.', '/') + ".class") != null) return true
+      val dot = name.lastIndexOf('.')
+      if (dot < 0) return false
+      name = name.substring(0, dot) + '$' + name.substring(dot + 1)
+    }
+    return false
   }
 
   /** The public lookup: a missing class or field gives null (and a WARN in the log), never a placeholder icon. */

@@ -138,6 +138,10 @@ class ApplyPipelineTest {
   private fun refusal(ref: String) =
     """refused: icon "$ref" on <toolWindow> Health is not an icon of this IDE; use an AllIcons reference from https://intellij-icons.jetbrains.design/"""
 
+  private fun pathRefusal(ref: String) =
+    """refused: icon "$ref" on <toolWindow> Health names no file of this customization's resources/ folder (resources/icons/x.svg is """ +
+      """written icon="/icons/x.svg"); or use an AllIcons reference from https://intellij-icons.jetbrains.design/"""
+
   @Test fun unknownIconIsInvalidBeforeCompile() {
     val r = apply(withIcon("AllIcons.Nope.Nope"))
     assertEquals(Outcome.INVALID, r.outcome); assertEquals(listOf(refusal("AllIcons.Nope.Nope")), r.problems)
@@ -157,7 +161,7 @@ class ApplyPipelineTest {
     listOf("/icons/none.svg", "/../plugin.xml", "/icons/../icons/x.svg", "//icons/x.svg", "/icons/X.svg", "/x.svg", "resources/icons/x.svg")
       .forEachIndexed { i, path ->
         val r = apply(withIcon(path), "p$i")
-        assertEquals(Outcome.INVALID, r.outcome, path); assertEquals(listOf(refusal(path)), r.problems, path)
+        assertEquals(Outcome.INVALID, r.outcome, path); assertEquals(listOf(pathRefusal(path)), r.problems, path)
       }
     // A NUL cannot even be written in XML: the parser refuses it before any icon is looked at.
     assertEquals(Outcome.INVALID, apply(withIcon("/icons/x\u0000.svg"), "nul").outcome)

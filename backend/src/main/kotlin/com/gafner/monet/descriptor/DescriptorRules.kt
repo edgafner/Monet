@@ -192,9 +192,7 @@ object DescriptorRules {
     val pluginList = plugins.toList()
     val moduleList = modules.toList()
     for (icon in icons) {
-      if (!ctx.iconExists(icon.ref, pluginList, moduleList)) {
-        problems += "refused: icon \"${icon.ref}\" on ${icon.element} is not an icon of this IDE; use an AllIcons reference from $ICONS_SITE"
-      }
+      if (!ctx.iconExists(icon.ref, pluginList, moduleList)) problems += iconRefusal(icon)
     }
 
     if (problems.isNotEmpty()) return DescriptorResult.Invalid(problems.distinct())
@@ -371,6 +369,18 @@ object DescriptorRules {
 
   /** An `icon` attribute to check, and the element it sits on as `<tag> id` (or `<tag>` when there is no id). */
   private data class IconUse(val ref: String, val element: String)
+
+  /** Claude acts on this text, so a path is told where files come from, and a class field reference with a / how a file is written. */
+  private fun iconRefusal(icon: IconUse): String {
+    val head = "refused: icon \"${icon.ref}\" on ${icon.element}"
+    if (!isReflectiveIcon(icon.ref)) {
+      return "$head names no file of this customization's resources/ folder (resources/icons/x.svg is written " +
+        "icon=\"/icons/x.svg\"); or use an AllIcons reference from $ICONS_SITE"
+    }
+    val refusal = "$head is not an icon of this IDE; use an AllIcons reference from $ICONS_SITE"
+    return if ('/' !in icon.ref) refusal
+    else "$refusal; the IDE reads it as an icon class field: a file of your own is written with a leading / (icon=\"/icons/x.svg\")"
+  }
 
   private fun iconOf(e: Element): IconUse? {
     val ref = e.getAttribute("icon")
